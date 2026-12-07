@@ -21,9 +21,9 @@
 <text x="347" y="57" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="700" fill="#0f172a">CLI</text>
 <text x="347" y="79" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12" fill="#475569">herdr · team · panel</text>
 <rect x="626" y="28" width="266" height="68" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="5 3"/>
-<text x="646" y="57" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="700" fill="#0f172a">Lark</text>
+<text x="646" y="57" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="700" fill="#0f172a">飞书</text>
 <rect x="826" y="40" width="50" height="20" rx="10.0" fill="#f1f5f9" stroke="#e2e8f0" stroke-width="1"/><text x="851.0" y="53.7" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="500" fill="#64748b">可选</text>
-<text x="646" y="79" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12" fill="#475569">LarkAgentX Bridge</text>
+<text x="646" y="79" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12" fill="#475569">LarkAgentX</text>
 <rect x="28" y="150" width="266" height="212" rx="12" fill="#f0f7ff" stroke="#93c5fd" stroke-width="1.4" filter="url(#shadow)"/>
 <rect x="28" y="150" width="266" height="4" fill="#2563eb" clip-path="url(#clip-web-box)"/>
 <text x="48" y="196" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="16" font-weight="700" fill="#0f172a">herdr-super-web</text>
