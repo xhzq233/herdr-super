@@ -327,6 +327,170 @@ class TestChannelInbox(unittest.TestCase):
             1,
         )
 
+    def test_is_thread_false_protection_quote_chain_and_backfill_guard(self):
+        # 1. Explicit is_thread=False must strip root_id/thread_key even if raw payload provides them
+        rec_plain = channel_inbox.record_inbox_event(
+            {
+                "channel": "lark",
+                "source": "飞书群 · Eng",
+                "conversation_id": "chat_grp_1",
+                "chat_id": "chat_grp_1",
+                "is_thread": False,
+                "thread_key": "",
+                "root_id": "",
+                "message_id": "m_main_1",
+                "sender": "Alice",
+                "text": "Can we check staging metrics?",
+            },
+            threads_file=self.threads_file,
+        )
+        self.assertEqual(rec_plain["id"], "e1")
+        self.assertIs(rec_plain["is_thread"], False)
+        self.assertEqual(rec_plain["thread_key"], "")
+        self.assertNotIn("root_id", rec_plain["meta"])
+        self.assertNotIn("thread_key", rec_plain["meta"])
+
+        # Create main-chat Thread t001 via `panel new --ingest e1`
+        t1 = json.loads(self.run_panel("new", "Staging metrics", "--ingest", "e1", "--json").stdout)
+        self.assertEqual(t1["id"], "t001")
+        self.assertEqual(t1["meta"]["conversation_id"], "chat_grp_1")
+        self.assertNotIn("thread_key", t1["meta"])
+        self.assertNotIn("root_id", t1["meta"])
+
+        # Also create an unrelated open topic Thread in the same group to confirm isolation
+        self.run_panel(
+            "new",
+            "Separate topic",
+            "--meta",
+            "channel=lark",
+            "--meta",
+            "conversation_id=chat_grp_1",
+            "--meta",
+            "thread_key=m_topic_root",
+            "--json",
+        )
+
+        # 2. Main-chat quote reply (even with poisoned root_id/anchor/meta.root_id) keeps thread_key=""
+        #    and auto-appends to t001 via quote chain WITHOUT backfilling meta.thread_key / meta.root_id.
+        rec_q1 = channel_inbox.record_inbox_event(
+            {
+                "channel": "lark",
+                "source": "飞书群 · Eng",
+                "conversation_id": "chat_grp_1",
+                "chat_id": "chat_grp_1",
+                "is_thread": False,
+                "anchor": "m_main_1",
+                "thread_key": "m_main_1",
+                "root_id": "m_main_1",
+                "parent_id": "m_main_1",
+                "quote_id": "m_main_1",
+                "meta": {"root_id": "m_main_1", "thread_key": "m_main_1"},
+                "message_id": "m_main_2",
+                "sender": "Bob",
+                "quote": "Alice：Can we check staging metrics?",
+                "text": "CPU spiked at 14:00",
+            },
+            threads_file=self.threads_file,
+        )
+        self.assertEqual(rec_q1["thread_key"], "")
+        self.assertIs(rec_q1["is_thread"], False)
+        self.assertEqual(rec_q1["quote_id"], "m_main_1")
+        self.assertEqual(rec_q1["quote_ids"], ["m_main_1"])
+        self.assertNotIn("root_id", rec_q1["meta"])
+        self.assertNotIn("thread_key", rec_q1["meta"])
+
+        hit1 = channel_inbox.auto_append_to_matching_thread(rec_q1, threads_file=self.threads_file)
+        self.assertEqual(hit1, ("t001", "m-002", True))
+        # Idempotent re-run
+        self.assertEqual(
+            channel_inbox.auto_append_to_matching_thread(rec_q1, threads_file=self.threads_file),
+            ("t001", None, False),
+        )
+
+        # 3. Chained quote reply (m_main_3 quotes m_main_2) also auto-appends to t001
+        rec_q2 = channel_inbox.record_inbox_event(
+            {
+                "channel": "lark",
+                "source": "飞书群 · Eng",
+                "conversation_id": "chat_grp_1",
+                "chat_id": "chat_grp_1",
+                "is_thread": False,
+                "reply_to_message_id": "m_main_2",
+                "message_id": "m_main_3",
+                "sender": "Carol",
+                "quote": "Bob：CPU spiked at 14:00",
+                "text": "Confirmed, GC pause grew",
+            },
+            threads_file=self.threads_file,
+        )
+        hit2 = channel_inbox.auto_append_to_matching_thread(rec_q2, threads_file=self.threads_file)
+        self.assertEqual(hit2, ("t001", "m-003", True))
+
+        # 4. Plain unrelated message in same chat does NOT auto-append
+        rec_unrelated = channel_inbox.record_inbox_event(
+            {
+                "channel": "lark",
+                "source": "飞书群 · Eng",
+                "conversation_id": "chat_grp_1",
+                "is_thread": False,
+                "message_id": "m_other_1",
+                "sender": "Dave",
+                "text": "Anyone up for coffee?",
+            },
+            threads_file=self.threads_file,
+        )
+        self.assertIsNone(channel_inbox.auto_append_to_matching_thread(rec_unrelated, threads_file=self.threads_file))
+
+        # 5. Manual `panel use t001 --ingest` of a legacy quote event (no is_thread, carries root_id)
+        #    MUST NOT backfill meta.thread_key or meta.root_id onto an existing main-chat Thread.
+        rec_legacy = channel_inbox.record_inbox_event(
+            {
+                "channel": "lark",
+                "source": "飞书群 · Eng",
+                "chat_id": "chat_grp_1",
+                "root_id": "m_main_1",
+                "msg_id": "m_legacy_q",
+                "sender": "Bob",
+                "text": "Legacy bridge follow-up",
+            },
+            threads_file=self.threads_file,
+        )
+        self.run_panel("use", "t001", "--ingest", rec_legacy["id"])
+
+        with open(self.threads_file, encoding="utf-8") as fh:
+            store = json.load(fh)
+        t1_after = next(th for th in store["threads"] if th["id"] == "t001")
+        self.assertEqual(t1_after["meta"]["conversation_id"], "chat_grp_1")
+        self.assertNotIn("thread_key", t1_after["meta"])
+        self.assertNotIn("root_id", t1_after["meta"])
+        t1_msgs = thread_store.read_thread_messages("t001", data_path=self.threads_file)
+        self.assertEqual([m["text"] for m in t1_msgs], [
+            "Can we check staging metrics?",
+            "CPU spiked at 14:00",
+            "Confirmed, GC pause grew",
+            "Legacy bridge follow-up",
+        ])
+
+        # 6. Brand-new Thread from an explicit is_thread=False quote never writes root_id/thread_key
+        rec_new_quote = channel_inbox.record_inbox_event(
+            {
+                "channel": "lark",
+                "source": "飞书群 · Eng",
+                "conversation_id": "chat_grp_2",
+                "is_thread": False,
+                "root_id": "m_root_ignored",
+                "parent_id": "m_root_ignored",
+                "message_id": "m_new_q",
+                "sender": "Alice",
+                "text": "New thread starting from main-chat quote",
+            },
+            threads_file=self.threads_file,
+        )
+        t3 = json.loads(self.run_panel("new", "Quote starter", "--ingest", rec_new_quote["id"], "--json").stdout)
+        self.assertEqual(t3["meta"]["conversation_id"], "chat_grp_2")
+        self.assertNotIn("thread_key", t3["meta"])
+        self.assertNotIn("root_id", t3["meta"])
+
 
 if __name__ == "__main__":
     unittest.main()

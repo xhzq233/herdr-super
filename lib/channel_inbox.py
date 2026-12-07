@@ -149,14 +149,55 @@ def _normalize_attachments(raw: Any) -> list[Any]:
     return out
 
 
+def _parse_optional_is_thread(obj: dict[str, Any]) -> bool | None:
+    if isinstance(obj.get("is_thread"), bool):
+        return obj["is_thread"]
+    meta = obj.get("meta")
+    if isinstance(meta, dict) and isinstance(meta.get("is_thread"), bool):
+        return meta["is_thread"]
+    return None
+
+
+def _normalize_quote_ids(
+    payload: dict[str, Any],
+    *,
+    is_thread: bool | None,
+    thread_key: str,
+    msg_ids: list[str],
+) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    self_ids = set(msg_ids)
+
+    def _add(val: Any) -> None:
+        s = str(val or "").strip()
+        if s and s != "0" and s not in self_ids and s not in seen:
+            seen.add(s)
+            out.append(s)
+
+    raw_list = payload.get("quote_ids")
+    if isinstance(raw_list, (list, tuple)):
+        for item in raw_list:
+            _add(item)
+    for key in ("quote_id", "reply_to_message_id"):
+        _add(payload.get(key))
+    if is_thread is False or not thread_key:
+        _add(payload.get("parent_id"))
+    return out
+
+
 def _normalize_record_on_read(rec: dict[str, Any]) -> dict[str, Any]:
     """Ensure records read from disk (including legacy inbox JSON files) expose canonical fields."""
     out = dict(rec)
     ev_id = str(out.get("id") or out.get("event_id") or "").strip()
     if ev_id:
         out["id"] = ev_id
+    is_thread = _parse_optional_is_thread(out)
     conv_id = str(out.get("conversation_id") or out.get("chat_id") or "").strip()
-    thread_key = str(out.get("thread_key") or out.get("root_id") or out.get("anchor") or "").strip()
+    if is_thread is False:
+        thread_key = ""
+    else:
+        thread_key = str(out.get("thread_key") or out.get("root_id") or out.get("anchor") or "").strip()
     msg_ids = _normalize_message_ids(out)
     msg_id = str(out.get("message_id") or out.get("msg_id") or "").strip() or (msg_ids[-1] if msg_ids else "")
     channel = str(out.get("channel") or "").strip()
@@ -174,12 +215,26 @@ def _normalize_record_on_read(rec: dict[str, Any]) -> dict[str, Any]:
     out["quote"] = str(out.get("quote") or "").strip()
     out["attachments"] = _normalize_attachments(out.get("attachments"))
     out["created_at"] = created_at
+    if is_thread is not None:
+        out["is_thread"] = is_thread
+    quote_ids = _normalize_quote_ids(out, is_thread=is_thread, thread_key=thread_key, msg_ids=msg_ids)
+    if quote_ids:
+        out["quote_id"] = quote_ids[0]
+        out["quote_ids"] = quote_ids
+
     meta = dict(out["meta"]) if isinstance(out.get("meta"), dict) else {}
     # Preserve legacy aliases inside meta if the raw record came with them.
     if out.get("chat_id") and "chat_id" not in meta:
         meta["chat_id"] = str(out["chat_id"]).strip()
-    if out.get("root_id") and "root_id" not in meta:
-        meta["root_id"] = str(out["root_id"]).strip()
+    if is_thread is False:
+        meta.pop("root_id", None)
+        meta.pop("thread_key", None)
+        meta.pop("is_thread", None)
+        if "root_id" in out:
+            out["root_id"] = ""
+    else:
+        if out.get("root_id") and "root_id" not in meta:
+            meta["root_id"] = str(out["root_id"]).strip()
     out["meta"] = meta
     if out.get("target_msg_id") and not out.get("target_message_id"):
         out["target_message_id"] = str(out["target_msg_id"]).strip()
@@ -190,12 +245,16 @@ def _normalize_event_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise InboxError("错误：事件数据必须是 JSON 对象")
 
+    is_thread = _parse_optional_is_thread(payload)
     channel = str(payload.get("channel") or "").strip()
     source = str(payload.get("source") or channel or "external").strip() or "external"
     raw_chat_id = str(payload.get("chat_id") or "").strip()
     raw_root_id = str(payload.get("root_id") or "").strip()
     conv_id = str(payload.get("conversation_id") or raw_chat_id).strip()
-    thread_key = str(payload.get("thread_key") or raw_root_id or payload.get("anchor") or "").strip()
+    if is_thread is False:
+        thread_key = ""
+    else:
+        thread_key = str(payload.get("thread_key") or raw_root_id or payload.get("anchor") or "").strip()
     sender = str(payload.get("sender") or payload.get("sender_name") or "").strip()
     quote = str(payload.get("quote") or "").strip()
     text = str(payload.get("text") or "").strip()
@@ -203,14 +262,20 @@ def _normalize_event_payload(payload: dict[str, Any]) -> dict[str, Any]:
     msg_ids = _normalize_message_ids(payload)
     msg_id = str(payload.get("message_id") or payload.get("msg_id") or "").strip() or (msg_ids[-1] if msg_ids else "")
     attachments = _normalize_attachments(payload.get("attachments"))
+    quote_ids = _normalize_quote_ids(payload, is_thread=is_thread, thread_key=thread_key, msg_ids=msg_ids)
 
     meta: dict[str, Any] = {}
     if isinstance(payload.get("meta"), dict):
         meta.update(payload["meta"])
     if raw_chat_id and "chat_id" not in meta:
         meta["chat_id"] = raw_chat_id
-    if raw_root_id and "root_id" not in meta:
-        meta["root_id"] = raw_root_id
+    if is_thread is False:
+        meta.pop("root_id", None)
+        meta.pop("thread_key", None)
+        meta.pop("is_thread", None)
+    else:
+        if raw_root_id and "root_id" not in meta:
+            meta["root_id"] = raw_root_id
     for extra_key in ("chat_name", "chat_type", "at_me"):
         if extra_key in payload and payload[extra_key] is not None and extra_key not in meta:
             meta[extra_key] = payload[extra_key]
@@ -229,6 +294,11 @@ def _normalize_event_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "meta": meta,
         "created_at": created_at,
     }
+    if is_thread is not None:
+        record["is_thread"] = is_thread
+    if quote_ids:
+        record["quote_id"] = quote_ids[0]
+        record["quote_ids"] = quote_ids
     event_kind = str(payload.get("event_kind") or "").strip()
     if event_kind:
         record["event_kind"] = event_kind
@@ -454,22 +524,27 @@ def list_inbox_events(
 def build_ingest_payload(rec: dict[str, Any]) -> dict[str, Any]:
     """Build a normalized ingestion summary (message fields + thread meta patch) from an inbox record."""
     norm = _normalize_record_on_read(rec)
+    is_thread = _parse_optional_is_thread(norm)
     meta_patch: dict[str, Any] = {}
     if norm["channel"]:
         meta_patch["channel"] = norm["channel"]
     if norm["conversation_id"]:
         meta_patch["conversation_id"] = norm["conversation_id"]
-    if norm["thread_key"]:
+    if is_thread is not False and norm["thread_key"]:
         meta_patch["thread_key"] = norm["thread_key"]
     for k, v in norm["meta"].items():
+        if k == "is_thread":
+            continue
+        if is_thread is False and k in ("thread_key", "root_id"):
+            continue
         if v is not None and k not in meta_patch:
             meta_patch[k] = v
-    return {
+    res: dict[str, Any] = {
         "id": norm.get("id", ""),
         "channel": norm["channel"],
         "source": norm["source"],
         "conversation_id": norm["conversation_id"],
-        "thread_key": norm["thread_key"],
+        "thread_key": "" if is_thread is False else norm["thread_key"],
         "message_id": norm["message_id"],
         "sender": norm["sender"],
         "text": norm["text"],
@@ -479,6 +554,9 @@ def build_ingest_payload(rec: dict[str, Any]) -> dict[str, Any]:
         "event_kind": str(norm.get("event_kind") or "").strip(),
         "created_at": norm["created_at"],
     }
+    if is_thread is not None:
+        res["is_thread"] = is_thread
+    return res
 
 
 def _event_dedup_keys(rec: dict[str, Any]) -> list[str]:
@@ -524,9 +602,17 @@ def _record_ingested_keys(thread: dict[str, Any], rec: dict[str, Any]) -> None:
 
 def _merge_event_meta(thread: dict[str, Any], rec: dict[str, Any], *, fill_source: bool = True) -> None:
     payload = build_ingest_payload(rec)
+    rec_is_thread = _parse_optional_is_thread(rec)
     meta = thread.setdefault("meta", {})
+    existing_conv = str(meta.get("conversation_id") or meta.get("chat_id") or "").strip()
+    existing_tkey = str(meta.get("thread_key") or meta.get("root_id") or "").strip()
+    # Guard against mutating an already-bound main-chat Thread into a topic Thread
+    # (or writing thread_key/root_id from an explicit `is_thread=False` event).
+    forbid_thread_keys = (bool(existing_conv) and not existing_tkey) or (rec_is_thread is False)
     for k, v in payload["meta"].items():
         if v is None or v == "":
+            continue
+        if forbid_thread_keys and k in ("thread_key", "root_id"):
             continue
         cur = meta.get(k)
         if cur is None or (isinstance(cur, str) and not cur.strip()):
@@ -700,10 +786,17 @@ def auto_append_to_matching_thread(
     threads_dir: str | None = None,
     super_home: str | None = None,
 ) -> tuple[str, str | None, bool] | None:
-    """If `(conversation_id, thread_key)` uniquely matches a Thread's `meta`, append idempotently.
+    """If `(conversation_id, thread_key)` or main-chat quote chain uniquely matches a Thread, append idempotently.
 
-    - Non-reaction messages match open Threads first; if none match, also match a
-      unique `done` Thread with the same `(conversation_id, thread_key)`, reactivating it.
+    - Non-reaction messages with `thread_key` match open Threads first; if none match,
+      also match a unique `done` Thread with the same `(conversation_id, thread_key)`,
+      reactivating it.
+    - Non-reaction main-chat quote replies (`thread_key == ""` with `quote_id`/`quote_ids`/
+      `reply_to_message_id`) match main-chat Threads (empty `meta.thread_key`/`meta.root_id`,
+      open preferred over done) in the same `(channel, conversation_id)` whose
+      `meta.ingested_events` contains `msg:{conversation_id}:{qref}` for any referenced ID,
+      keeping `meta.thread_key` / `meta.root_id` untouched (empty).
+    - Plain main-chat messages (`thread_key == ""` and no quote refs) return `None`.
     - For `event_kind == 'reaction'`, only open Threads match (never reactivates `done`),
       also allowing `meta.thread_key == target_message_id` or a unique open Thread for
       `conversation_id` with empty `thread_key` when event `thread_key` is empty.
@@ -715,10 +808,11 @@ def auto_append_to_matching_thread(
     thread_key = norm["thread_key"]
     is_reaction = str(norm.get("event_kind") or "").strip() == "reaction"
     target_msg_id = str(norm.get("target_message_id") or norm.get("target_msg_id") or "").strip()
+    quote_refs = list(norm.get("quote_ids") or ())
 
     if not conv_id:
         return None
-    if not is_reaction and not thread_key:
+    if not is_reaction and not thread_key and not quote_refs:
         return None
     if not norm["text"] and not norm["attachments"]:
         return None
@@ -726,6 +820,8 @@ def auto_append_to_matching_thread(
     data_path = resolve_threads_file(threads_file=threads_file, super_home=super_home)
     if not os.path.exists(data_path):
         return None
+
+    quote_event_keys = {f"msg:{conv_id}:{qref}" for qref in quote_refs} if (not is_reaction and not thread_key and quote_refs) else set()
 
     with thread_store.store_lock(data_path, exclusive=True):
         store = thread_store.read_store_unlocked(data_path)
@@ -750,9 +846,14 @@ def auto_append_to_matching_thread(
                     open_matches.append(th)
                 elif not m_tkey:
                     empty_key_matches.append(th)
-            else:
+            elif thread_key:
                 if m_tkey == thread_key:
                     (done_matches if is_done else open_matches).append(th)
+            elif quote_event_keys:
+                if not m_tkey:
+                    ingested = meta.get("ingested_events")
+                    if isinstance(ingested, list) and any(str(k) in quote_event_keys for k in ingested):
+                        (done_matches if is_done else open_matches).append(th)
 
         if is_reaction:
             matches = open_matches

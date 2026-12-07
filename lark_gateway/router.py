@@ -204,14 +204,77 @@ def format_draft_card(draft_id: int, ev: dict[str, Any], summary: str, draft_rep
     )
 
 
+def resolve_thread_anchor(item: dict[str, Any]) -> tuple[bool, str]:
+    """Resolve `(is_thread, effective_anchor)` from a Bridge event or history message.
+
+    Precedence:
+    1. Explicit `is_thread` boolean (authoritative from newer Bridges).
+    2. Explicit `scope` (`"topic"` vs `"chat"`).
+    3. Legacy Bridge safe degradation when neither field is present.
+    """
+    if not isinstance(item, dict):
+        return False, ""
+
+    def _clean_id(val: Any) -> str:
+        s = str(val or "").strip()
+        return "" if s == "0" else s
+
+    raw_anchor = _clean_id(item.get("anchor"))
+    raw_root = _clean_id(item.get("root_id"))
+    raw_parent = _clean_id(item.get("parent_id"))
+    msg_id = _clean_id(item.get("msg_id"))
+
+    # 1. Explicit `is_thread` is authoritative.
+    raw_is_thread = item.get("is_thread")
+    if isinstance(raw_is_thread, bool):
+        if not raw_is_thread:
+            return False, ""
+        eff = raw_anchor or raw_root
+        return (True, eff) if eff else (False, "")
+
+    # 2. Explicit `scope` ("topic" vs "chat").
+    scope = str(item.get("scope") or "").strip().lower()
+    if scope == "chat":
+        return False, ""
+    if scope == "topic":
+        eff = raw_anchor or raw_root
+        return (True, eff) if eff else (False, "")
+
+    # 3. Legacy Bridge safe degradation (when neither `is_thread` nor `scope` is present).
+    try:
+        chat_type = int(item.get("chat_type") or 0)
+    except (TypeError, ValueError):
+        chat_type = 0
+    if chat_type == 1 or not raw_anchor:
+        return False, ""
+    if chat_type == 3:
+        return True, raw_anchor
+
+    raw_pos = item.get("position")
+    try:
+        pos = int(raw_pos) if (raw_pos is not None and raw_pos != "") else 0
+    except (TypeError, ValueError):
+        pos = 0
+    if pos < 0:
+        return True, raw_anchor
+    if msg_id and raw_anchor == msg_id and not raw_root and not raw_parent:
+        return True, raw_anchor
+    if str(item.get("type") or "").strip().lower() == "reaction":
+        return True, raw_anchor
+    if pos == 0 and (not raw_parent or bool(raw_root)):
+        return True, raw_anchor
+    return False, ""
+
+
 def _format_xml_event(ev: dict[str, Any], content_override: str | None = None) -> str:
     t = ev.get("create_time") or 0
     ts = datetime.fromtimestamp(int(t)).strftime("%Y-%m-%d %H:%M:%S") if t else ""
     content = ev.get("content") if content_override is None else content_override
+    _is_thread, eff_anchor = resolve_thread_anchor(ev)
     lines = [
         "<message>",
         f'  <chat id={quoteattr(str(ev.get("chat_id") or ""))} name={quoteattr(str(ev.get("chat_name") or ""))} '
-        f'type={quoteattr(str(ev.get("chat_type_name") or ""))} anchor={quoteattr(str(ev.get("anchor") or ""))}/>',
+        f'type={quoteattr(str(ev.get("chat_type_name") or ""))} anchor={quoteattr(eff_anchor)}/>',
         f'  <sender id={quoteattr(str(ev.get("from_id") or ""))} name={quoteattr(str(ev.get("sender_name") or ""))}/>',
     ]
     if ev.get("msg_id"):
@@ -421,7 +484,7 @@ class LarkGatewayRouter:
             return
 
         chat_type = int(ev.get("chat_type") or 0)
-        anchor = str(ev.get("anchor") or "")
+        _is_thread, anchor = resolve_thread_anchor(ev)
         batch_key = (chat_id, anchor)
         if chat_type == 1:
             if not self.cfg.get("dm_enabled", True):
@@ -447,11 +510,12 @@ class LarkGatewayRouter:
             return "\n\n".join(parts)
 
         chat_id = str(ev["chat_id"])
+        _is_thread, anchor = resolve_thread_anchor(ev)
         try:
             hist = await self.gateway.get_history(
                 chat_id,
                 limit=int(self.cfg.get("history_limit") or 10),
-                anchor=str(ev.get("anchor") or ""),
+                anchor=anchor,
                 remote=False,
             )
         except Exception:
@@ -470,7 +534,8 @@ class LarkGatewayRouter:
 
     async def _finalize_self_chat(self, ev: dict[str, Any], answer: str) -> None:
         chat_id = str(ev.get("chat_id") or "")
-        anchor = (ev.get("anchor") or "") or None
+        _is_thread, eff_anchor = resolve_thread_anchor(ev)
+        anchor = eff_anchor or None
         text = (answer or "").strip()
         if not text:
             self._log(f"[{chat_id}] 自聊未获得有效回复")
@@ -491,6 +556,8 @@ class LarkGatewayRouter:
         ):
             return embedded
         pid = str(ev.get("parent_id") or "").strip()
+        if not pid or pid == "0":
+            pid = str(ev.get("quote_id") or "").strip()
         mid = str(ev.get("msg_id") or "").strip()
         if not pid or pid == "0" or pid == mid:
             return None
@@ -508,7 +575,7 @@ class LarkGatewayRouter:
 
     async def _build_owner_ai_prompt(self, ev: dict[str, Any], ai_prompt: str) -> str:
         chat_id = str(ev["chat_id"])
-        anchor = str(ev.get("anchor") or "")
+        _is_thread, anchor = resolve_thread_anchor(ev)
         try:
             hist = await self.gateway.get_history(
                 chat_id,
@@ -567,20 +634,24 @@ class LarkGatewayRouter:
         return "\n\n".join(parts)
 
     async def _handle_owner_ai(self, ev: dict[str, Any], ai_prompt: str) -> None:
-        prompt = await self._build_owner_ai_prompt(ev, ai_prompt)
+        is_thread, anchor = resolve_thread_anchor(ev)
+        ev_norm = dict(ev)
+        ev_norm["is_thread"] = is_thread
+        ev_norm["anchor"] = anchor
+        prompt = await self._build_owner_ai_prompt(ev_norm, ai_prompt)
         if self._use_resident_super():
-            await self.super_bridge.submit_owner_ai(ev, prompt)
+            await self.super_bridge.submit_owner_ai(ev_norm, prompt)
             return
-        chat_id = str(ev["chat_id"])
-        anchor = str(ev.get("anchor") or "")
+        chat_id = str(ev_norm["chat_id"])
         skey = f"{chat_id}:{anchor}"
         async with self._lock_for(f"ai:{skey}"):
             answer = (await self.agy.run_session(skey, prompt) or "").strip()
-            await self._finalize_owner_ai(ev, answer)
+            await self._finalize_owner_ai(ev_norm, answer)
 
     async def _finalize_owner_ai(self, ev: dict[str, Any], answer: str) -> None:
         chat_id = str(ev.get("chat_id") or "")
-        anchor = (ev.get("anchor") or "") or None
+        _is_thread, eff_anchor = resolve_thread_anchor(ev)
+        anchor = eff_anchor or None
         text = (answer or "").strip()
         if not text:
             self._log(f"[{chat_id}] /ai 未获得有效回复")
@@ -597,10 +668,11 @@ class LarkGatewayRouter:
         chat_id = str(ev.get("chat_id") or "")
         if not chat_id or not self._batches:
             return 0
-        anchor = str(ev.get("anchor") or "")
-        root_id = str(ev.get("root_id") or "")
-        parent_id = str(ev.get("parent_id") or "")
-        ref_ids = {x for x in (anchor, root_id, parent_id) if x}
+        _is_thread, anchor = resolve_thread_anchor(ev)
+        root_id = str(ev.get("root_id") or "").strip()
+        parent_id = str(ev.get("parent_id") or "").strip()
+        quote_id = str(ev.get("quote_id") or "").strip()
+        ref_ids = {x for x in (anchor, root_id, parent_id, quote_id) if x and x != "0"}
         where = str(ev.get("chat_name") or chat_id).strip()
 
         to_cancel = []
@@ -663,7 +735,7 @@ class LarkGatewayRouter:
 
         first = ev_list[0]
         chat_id = str(first.get("chat_id") or "")
-        anchor = str(first.get("anchor") or "")
+        _is_thread, anchor = resolve_thread_anchor(first)
         msg_ids = [str(e.get("msg_id") or "") for e in ev_list if e.get("msg_id")]
         max_pos = max((max(0, int(e.get("position") or 0)) for e in ev_list), default=0)
         max_ts = max((max(0, int(e.get("create_time") or 0)) for e in ev_list), default=0)
@@ -725,7 +797,7 @@ class LarkGatewayRouter:
         chat_id = str(ev.get("chat_id") or "")
         if not chat_id:
             return None
-        anchor = str(ev.get("anchor") or "")
+        _is_thread, anchor = resolve_thread_anchor(ev)
         msg_ids = list(ev.get("batch_msg_ids") or ())
         if not msg_ids and ev.get("msg_id"):
             msg_ids = [str(ev["msg_id"])]
@@ -762,7 +834,7 @@ class LarkGatewayRouter:
             return
 
         chat_id = str(ev.get("chat_id") or "")
-        anchor = str(ev.get("anchor") or "")
+        _is_thread, anchor = resolve_thread_anchor(ev)
         from_id = str(ev.get("from_id") or "")
         batch_key = (chat_id, anchor)
         now = time.monotonic()
@@ -817,8 +889,6 @@ class LarkGatewayRouter:
         chat_id = str(ev.get("chat_id") or "").strip()
         chat_name = str(ev.get("chat_name") or "").strip()
         chat_type = ev.get("chat_type")
-        anchor = str(ev.get("anchor") or "").strip()
-        root_id = str(ev.get("root_id") or "").strip()
         sender_name = str(ev.get("sender_name") or "").strip()
         target_content = str(ev.get("target_content") or "").strip()
 
@@ -827,7 +897,9 @@ class LarkGatewayRouter:
         if not self.storage.mark_reaction_seen(msg_id, from_id, reaction_type):
             return
 
-        anc = anchor or root_id
+        is_thread, anc = resolve_thread_anchor(ev)
+        if not is_thread:
+            anc = ""
         where = (chat_name or chat_id).strip()
         who = (sender_name or from_id).strip()
         threads_file = str(self.cfg.get("threads_file") or "").strip() or os.environ.get("SUPER_THREADS_FILE") or None
@@ -865,6 +937,7 @@ class LarkGatewayRouter:
         ts_raw = ev.get("ts") or ev.get("create_time") or 0
         ts_iso = datetime.fromtimestamp(int(ts_raw)).astimezone().isoformat(timespec="seconds") if ts_raw else ""
         rx_msg_id = f"rx:{msg_id}:{from_id}:{reaction_type}"
+        eff_anc = anc if (is_thread and anc) else ""
         inbox_payload = {
             "channel": "lark",
             "created_at": ts_iso,
@@ -872,9 +945,10 @@ class LarkGatewayRouter:
             "source": source_label,
             "sender": who,
             "conversation_id": chat_id,
-            "thread_key": anc,
+            "is_thread": is_thread,
+            "thread_key": eff_anc,
             "chat_id": chat_id,
-            "root_id": anc,
+            "root_id": eff_anc,
             "target_message_id": msg_id,
             "target_msg_id": msg_id,
             "event_kind": "reaction",
@@ -940,14 +1014,15 @@ class LarkGatewayRouter:
 
         first = ev_list[0]
         chat_id = str(first["chat_id"])
-        anchor = str(first.get("anchor") or "")
+        is_thread, anchor = resolve_thread_anchor(first)
+        eff_anchor = anchor if (is_thread and anchor) else ""
         hist_limit = int(self.cfg.get("triage_history_limit") or 6)
         excluded_ids = {str(e.get("msg_id") or "") for e in ev_list if e.get("msg_id")}
         try:
             hist = await self.gateway.get_history(
                 chat_id,
                 limit=hist_limit + len(ev_list),
-                anchor=anchor,
+                anchor=eff_anchor,
                 remote=False,
             )
         except Exception:
@@ -966,7 +1041,7 @@ class LarkGatewayRouter:
             source_label = f"飞书群 · {chat_name}"
         else:
             source_label = "飞书群"
-        anchor_tag = f", anchor={anchor}" if anchor else ""
+        anchor_tag = f", anchor={eff_anchor}" if eff_anchor else ""
 
         quote_cache: dict[str, Any] = {}
         if len(ev_list) == 1:
@@ -1033,6 +1108,18 @@ class LarkGatewayRouter:
                     seen_paths.add(ps)
                     attachments.append({"type": "image", "path": ps})
 
+        quote_ids: list[str] = []
+        if not is_thread:
+            seen_quotes: set[str] = set()
+            for e in ev_list:
+                e_mid = str(e.get("msg_id") or "").strip()
+                reply_to_obj = e.get("reply_to") if isinstance(e.get("reply_to"), dict) else {}
+                for raw_q in (e.get("quote_id"), e.get("parent_id"), reply_to_obj.get("msg_id")):
+                    q = str(raw_q or "").strip()
+                    if q and q != "0" and q != e_mid and q not in excluded_ids and q not in seen_quotes:
+                        seen_quotes.add(q)
+                        quote_ids.append(q)
+
         inbox_payload: dict[str, Any] = {
             "channel": "lark",
             "created_at": ts_iso,
@@ -1040,9 +1127,10 @@ class LarkGatewayRouter:
             "source": source_label,
             "sender": inbox_sender,
             "conversation_id": chat_id,
-            "thread_key": anchor,
+            "is_thread": is_thread,
+            "thread_key": eff_anchor,
             "chat_id": chat_id,
-            "root_id": anchor,
+            "root_id": eff_anchor,
             "quote": inbox_quote,
             "text": inbox_text,
             "message_id": str(ev_list[-1].get("msg_id") or ""),
@@ -1053,6 +1141,9 @@ class LarkGatewayRouter:
             "chat_type": chat_type,
             "at_me": any(bool(e.get("at_me")) for e in ev_list),
         }
+        if quote_ids:
+            inbox_payload["quote_id"] = quote_ids[0]
+            inbox_payload["quote_ids"] = quote_ids
         if attachments:
             inbox_payload["attachments"] = attachments
         return "\n\n".join(parts), inbox_payload
@@ -1074,7 +1165,10 @@ class LarkGatewayRouter:
             self._log(f"跳过投递（{skip_reason}）[{where}] {who}（{cnt} 条）")
             return
         prompt, inbox_payload = await self._build_triage_prompt_and_payload(ev_list)
+        is_thread, eff_anchor = resolve_thread_anchor(ev_list[0])
         rep = dict(ev_list[-1])
+        rep["is_thread"] = is_thread
+        rep["anchor"] = eff_anchor if (is_thread and eff_anchor) else ""
         rep["batch_msg_ids"] = [str(e.get("msg_id") or "") for e in ev_list if e.get("msg_id")]
         rep["batch_max_position"] = max((int(e.get("position") or 0) for e in ev_list), default=0)
         rep["batch_max_create_time"] = max((int(e.get("create_time") or 0) for e in ev_list), default=0)

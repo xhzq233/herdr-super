@@ -41,7 +41,7 @@ LARK_CTL_BIN = REPO_ROOT / "bin" / "lark-ctl"
 GATEWAY_BIN = REPO_ROOT / "bin" / "herdr-super-lark-gateway"
 BRIDGE_BIN = REPO_ROOT / "bin" / "herdr-super-lark-bridge"
 
-from lib import thread_store
+from lib import channel_inbox, thread_store
 from lark_gateway.agy_runner import AgyRunner, parse_agy_output
 from lark_gateway.bridge_client import BridgeClient, BridgeError
 from lark_gateway.bridge_server import (
@@ -59,7 +59,7 @@ from lark_gateway.media_store import (
     resolve_media_dir,
     sniff_image_ext_and_mime,
 )
-from lark_gateway.router import LarkGatewayRouter
+from lark_gateway.router import LarkGatewayRouter, resolve_thread_anchor
 from lark_gateway.storage import GatewayStorage
 from lark_gateway.super_bridge import SuperDeliveryBridge
 from lark_gateway.super_context import SuperContextProvider
@@ -1385,6 +1385,587 @@ class TestLarkGatewayE2E(unittest.TestCase):
         r_ok = self._run_ctl(ctl_state, "send", "1", "--json")
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
         self.assertTrue(json.loads(r_ok.stdout)["ok"])
+
+    def test_resolve_thread_anchor_contract(self) -> None:
+        # Explicit is_thread is authoritative (overrides root_id / anchor / chat_type)
+        self.assertEqual(
+            resolve_thread_anchor({"is_thread": False, "anchor": "om_x", "root_id": "om_x", "chat_type": 3}),
+            (False, ""),
+        )
+        self.assertEqual(
+            resolve_thread_anchor({"is_thread": True, "anchor": "om_topic_1", "root_id": "om_topic_1"}),
+            (True, "om_topic_1"),
+        )
+        self.assertEqual(
+            resolve_thread_anchor({"is_thread": True, "anchor": "", "root_id": "om_topic_2"}),
+            (True, "om_topic_2"),
+        )
+        self.assertEqual(resolve_thread_anchor({"is_thread": True, "anchor": "", "root_id": ""}), (False, ""))
+
+        # Explicit scope fallback when is_thread is absent
+        self.assertEqual(
+            resolve_thread_anchor({"scope": "chat", "anchor": "om_x", "root_id": "om_x", "chat_type": 3}),
+            (False, ""),
+        )
+        self.assertEqual(resolve_thread_anchor({"scope": "topic", "anchor": "om_t1"}), (True, "om_t1"))
+
+        # Legacy Bridge safe degradation (neither is_thread nor scope present)
+        self.assertEqual(
+            resolve_thread_anchor({"chat_type": 1, "anchor": "om_p2p", "root_id": "om_p2p", "position": -3}),
+            (False, ""),
+        )
+        self.assertEqual(
+            resolve_thread_anchor({"chat_type": 2, "anchor": "", "root_id": "om_q1", "parent_id": "om_q1"}),
+            (False, ""),
+        )
+        self.assertEqual(
+            resolve_thread_anchor({"chat_type": 3, "anchor": "om_tg1", "root_id": "om_tg1", "position": 12}),
+            (True, "om_tg1"),
+        )
+        self.assertEqual(
+            resolve_thread_anchor(
+                {"chat_type": 2, "msg_id": "om_sub_2", "anchor": "om_sub_1", "root_id": "om_sub_1", "parent_id": "om_sub_1", "position": -3}
+            ),
+            (True, "om_sub_1"),
+        )
+        self.assertEqual(
+            resolve_thread_anchor(
+                {"msg_id": "om_root_1", "anchor": "om_root_1", "root_id": "", "parent_id": "", "position": 7}
+            ),
+            (True, "om_root_1"),
+        )
+        self.assertEqual(
+            resolve_thread_anchor({"type": "reaction", "chat_type": 2, "anchor": "om_rx_anc", "root_id": "om_rx_anc"}),
+            (True, "om_rx_anc"),
+        )
+        # Legacy reaction with empty anchor MUST NOT fall back to root_id
+        self.assertEqual(
+            resolve_thread_anchor({"type": "reaction", "chat_type": 2, "anchor": "", "root_id": "om_rx_root"}),
+            (False, ""),
+        )
+        # Locally-saved sent topic reply before echo (position missing/0 + root_id)
+        self.assertEqual(
+            resolve_thread_anchor({"msg_id": "om_sent_1", "anchor": "om_t_root", "root_id": "om_t_root", "parent_id": "om_t_root"}),
+            (True, "om_t_root"),
+        )
+        # Legacy normal-group main-chat quote (position > 0 + root_id/parent_id) -> safely degrades to (False, "")
+        self.assertEqual(
+            resolve_thread_anchor(
+                {"chat_type": 2, "msg_id": "om_q_2", "anchor": "om_q_1", "root_id": "om_q_1", "parent_id": "om_q_1", "position": 9}
+            ),
+            (False, ""),
+        )
+
+    def test_main_chat_quote_vs_real_subthread_batching_and_quote_chain_append(self) -> None:
+        threads_path = self.ws / "state" / "threads.json"
+        threads_path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "next_id": 3,
+                    "threads": [
+                        {
+                            "id": "t001",
+                            "title": "Main chat issue",
+                            "working": False,
+                            "done": False,
+                            "source": "飞书群 · Engineering",
+                            "msg_count": 1,
+                            "total_msg_count": 1,
+                            "unread_count": 1,
+                            "meta": {
+                                "channel": "lark",
+                                "conversation_id": GROUP_ENG,
+                                "ingested_events": [f"msg:{GROUP_ENG}:m_main_root"],
+                            },
+                            "created_at": "2026-12-03T10:00:00+08:00",
+                            "updated_at": "2026-12-03T10:00:00+08:00",
+                        },
+                        {
+                            "id": "t002",
+                            "title": "Real subthread topic",
+                            "working": False,
+                            "done": False,
+                            "source": "飞书群 · Engineering",
+                            "msg_count": 0,
+                            "total_msg_count": 0,
+                            "unread_count": 0,
+                            "meta": {
+                                "channel": "lark",
+                                "conversation_id": GROUP_ENG,
+                                "thread_key": "m_sub_root",
+                            },
+                            "created_at": "2026-12-03T10:00:00+08:00",
+                            "updated_at": "2026-12-03T10:00:00+08:00",
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        calls: list[str] = []
+        daemon, storage, _ = self._build_daemon(
+            ask_fn=lambda p, t: (calls.append(p) or True, "ok"),
+            cfg_overrides={"batch_delay": 0.12, "batch_max_wait": 0.35},
+            state_name="quote_vs_thread_state",
+        )
+
+        async def scenario() -> None:
+            # Seed original main-chat message in history so quote lookup resolves
+            self.backend.push_message(
+                "m_main_root",
+                GROUP_ENG,
+                ALICE,
+                "Prod latency jumped",
+                chat_type=2,
+                chat_name="Engineering",
+                sender_name="Alice",
+                at_me=False,
+                is_thread=False,
+            )
+            await daemon.poll_once()
+
+            # Direct payload check on a single main-chat quote event
+            single_quote_ev = {
+                "type": "message",
+                "chat_id": GROUP_ENG,
+                "chat_name": "Engineering",
+                "chat_type": 2,
+                "msg_id": "m_probe_q",
+                "is_thread": False,
+                "scope": "chat",
+                "anchor": "",
+                "root_id": "m_main_root",
+                "parent_id": "m_main_root",
+                "quote_id": "m_main_root",
+                "from_id": BOB,
+                "sender_name": "Bob",
+                "content": "@Owner checking logs now",
+                "at_me": True,
+                "create_time": int(time.time()),
+            }
+            probe_prompt, probe_payload = await daemon.router._build_triage_prompt_and_payload([single_quote_ev])
+            self.assertNotIn("anchor=", probe_prompt)
+            self.assertIn("引用回复（Alice）：Prod latency jumped", probe_prompt)
+            self.assertIs(probe_payload["is_thread"], False)
+            self.assertEqual(probe_payload["thread_key"], "")
+            self.assertEqual(probe_payload["root_id"], "")
+            self.assertEqual(probe_payload["quote"], "Alice：Prod latency jumped")
+            self.assertEqual(probe_payload["quote_id"], "m_main_root")
+            self.assertEqual(probe_payload["quote_ids"], ["m_main_root"])
+
+            # 1) Main-chat plain @me + main-chat quote reply merge under (GROUP_ENG, "")
+            #    while real sub-thread reply batches separately under (GROUP_ENG, "m_sub_root")!
+            self.backend.push_message(
+                "m_batch_plain",
+                GROUP_ENG,
+                BOB,
+                "@Owner quick follow-up in main",
+                chat_type=2,
+                chat_name="Engineering",
+                sender_name="Bob",
+                at_me=True,
+                is_thread=False,
+            )
+            self.backend.push_message(
+                "m_batch_quote",
+                GROUP_ENG,
+                BOB,
+                "quoting the latency alert",
+                chat_type=2,
+                chat_name="Engineering",
+                sender_name="Bob",
+                at_me=False,
+                is_thread=False,
+                anchor="",
+                root_id="m_main_root",
+                parent_id="m_main_root",
+                quote_id="m_main_root",
+            )
+            self.backend.push_message(
+                "m_sub_reply",
+                GROUP_ENG,
+                CAROL,
+                "@Owner update inside real subthread",
+                chat_type=2,
+                chat_name="Engineering",
+                sender_name="Carol",
+                at_me=True,
+                is_thread=True,
+                anchor="m_sub_root",
+                root_id="m_sub_root",
+                parent_id="m_sub_root",
+                position=-3,
+            )
+            await daemon.poll_once()
+            await daemon.router.wait_idle(timeout=3.0)
+
+            self.assertEqual(len(calls), 2)
+            main_call = next(c for c in calls if "2 条合并" in c and "quick follow-up in main" in c)
+            sub_call = next(c for c in calls if "原话：@Owner update inside real subthread" in c)
+            self.assertIn("2 条合并", main_call)
+            self.assertIn("quoting the latency alert", main_call)
+            self.assertNotIn("anchor=", main_call)
+            self.assertIn("已自动归入 t001", main_call)
+            self.assertIn("anchor=m_sub_root", sub_call)
+            self.assertIn("已自动归入 t002", sub_call)
+
+            # 2) Chained main-chat quote (quoting m_batch_quote) also auto-appends to t001
+            self.backend.push_message(
+                "m_chain_q",
+                GROUP_ENG,
+                ALICE,
+                "@Owner confirmed root cause",
+                chat_type=2,
+                chat_name="Engineering",
+                sender_name="Alice",
+                at_me=True,
+                is_thread=False,
+                anchor="",
+                root_id="m_main_root",
+                parent_id="m_batch_quote",
+                quote_id="m_batch_quote",
+            )
+            await daemon.poll_once()
+            await daemon.router.wait_idle(timeout=3.0)
+            self.assertEqual(len(calls), 3)
+            self.assertIn("已自动归入 t001", calls[2])
+            self.assertNotIn("anchor=", calls[2])
+
+            await daemon.router.shutdown()
+            storage.close()
+
+        asyncio.run(scenario())
+
+        # Verify t001.meta NEVER got root_id / thread_key while t002 kept its thread_key
+        board = json.loads(threads_path.read_text(encoding="utf-8"))
+        t1 = next(th for th in board["threads"] if th["id"] == "t001")
+        t2 = next(th for th in board["threads"] if th["id"] == "t002")
+        self.assertNotIn("thread_key", t1["meta"])
+        self.assertNotIn("root_id", t1["meta"])
+        self.assertEqual(t2["meta"]["thread_key"], "m_sub_root")
+        t1_msgs = thread_store.read_thread_messages("t001", data_path=str(threads_path))
+        self.assertEqual(len(t1_msgs), 2)
+        self.assertIn("confirmed root cause", t1_msgs[1]["text"])
+        t2_msgs = thread_store.read_thread_messages("t002", data_path=str(threads_path))
+        self.assertEqual(len(t2_msgs), 1)
+        self.assertIn("update inside real subthread", t2_msgs[0]["text"])
+
+    def test_legacy_bridge_degradation_owner_ai_quote_and_reaction_on_quote(self) -> None:
+        threads_path = self.ws / "state" / "threads.json"
+        threads_path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "next_id": 3,
+                    "threads": [
+                        {
+                            "id": "t001",
+                            "title": "Topic thread",
+                            "working": False,
+                            "done": False,
+                            "source": "飞书群 · Engineering",
+                            "msg_count": 0,
+                            "total_msg_count": 0,
+                            "unread_count": 0,
+                            "meta": {
+                                "channel": "lark",
+                                "conversation_id": GROUP_ENG,
+                                "thread_key": "om_topic_existing",
+                            },
+                            "created_at": "2026-12-03T10:00:00+08:00",
+                            "updated_at": "2026-12-03T10:00:00+08:00",
+                        },
+                        {
+                            "id": "t002",
+                            "title": "Main chat thread",
+                            "working": False,
+                            "done": False,
+                            "source": "飞书群 · Engineering",
+                            "msg_count": 0,
+                            "total_msg_count": 0,
+                            "unread_count": 0,
+                            "meta": {
+                                "channel": "lark",
+                                "conversation_id": GROUP_ENG,
+                            },
+                            "created_at": "2026-12-03T10:00:00+08:00",
+                            "updated_at": "2026-12-03T10:00:00+08:00",
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        calls: list[str] = []
+
+        def ask_fn(prompt: str, timeout: int) -> tuple[bool, str]:
+            _ = timeout
+            calls.append(prompt)
+            if "【本人 /ai 指令】" in prompt:
+                return True, "Main chat AI answer"
+            return True, "delivered"
+
+        daemon, storage, _ = self._build_daemon(
+            ask_fn=ask_fn,
+            state_name="legacy_and_quote_state",
+        )
+
+        async def scenario() -> None:
+            # 1) Legacy Bridge normal-group quote (no is_thread/scope, position > 0) -> degrades to main chat
+            self.backend.push_message(
+                "m_leg_quote",
+                GROUP_ENG,
+                BOB,
+                "@Owner legacy quote in main",
+                chat_type=2,
+                chat_name="Engineering",
+                sender_name="Bob",
+                at_me=True,
+                anchor="om_q_orig",
+                root_id="om_q_orig",
+                parent_id="om_q_orig",
+                position=9,
+                include_is_thread=False,
+            )
+            # 2) Legacy Bridge normal-group sub-thread (no is_thread/scope, position=-3) -> real topic
+            self.backend.push_message(
+                "m_leg_sub",
+                GROUP_ENG,
+                BOB,
+                "@Owner legacy subthread reply",
+                chat_type=2,
+                chat_name="Engineering",
+                sender_name="Bob",
+                at_me=True,
+                anchor="om_sub_leg",
+                root_id="om_sub_leg",
+                parent_id="om_sub_leg",
+                position=-3,
+                include_is_thread=False,
+            )
+            # 3) Legacy Bridge topic group (chat_type=3, no is_thread/scope, position > 0) -> real topic
+            self.backend.push_message(
+                "m_leg_tg",
+                "chat_topic_grp",
+                CAROL,
+                "@Owner legacy topic group msg",
+                chat_type=3,
+                chat_name="Topic Room",
+                sender_name="Carol",
+                at_me=True,
+                anchor="om_tg_root",
+                root_id="om_tg_root",
+                parent_id="om_tg_root",
+                position=10,
+                include_is_thread=False,
+            )
+            await daemon.poll_once()
+            await daemon.router.wait_idle(timeout=3.0)
+
+            self.assertEqual(len(calls), 3)
+            call_leg_q = next(c for c in calls if "原话：@Owner legacy quote in main" in c)
+            call_leg_sub = next(c for c in calls if "原话：@Owner legacy subthread reply" in c)
+            call_leg_tg = next(c for c in calls if "原话：@Owner legacy topic group msg" in c)
+            self.assertNotIn("anchor=", call_leg_q)
+            self.assertIn("anchor=om_sub_leg", call_leg_sub)
+            self.assertIn("anchor=om_tg_root", call_leg_tg)
+
+            inbox_by_mid = {
+                ev["message_id"]: ev
+                for ev in channel_inbox.list_inbox_events(limit=10, threads_file=str(threads_path))
+            }
+            ev_leg_q = inbox_by_mid["m_leg_quote"]
+            ev_leg_sub = inbox_by_mid["m_leg_sub"]
+            ev_leg_tg = inbox_by_mid["m_leg_tg"]
+            self.assertEqual(ev_leg_q["thread_key"], "")
+            self.assertIs(ev_leg_q["is_thread"], False)
+            self.assertNotIn("root_id", ev_leg_q["meta"])
+            self.assertEqual(ev_leg_q["quote_id"], "om_q_orig")
+            self.assertEqual(ev_leg_sub["thread_key"], "om_sub_leg")
+            self.assertEqual(ev_leg_sub["meta"]["root_id"], "om_sub_leg")
+            self.assertEqual(ev_leg_tg["thread_key"], "om_tg_root")
+            self.assertEqual(ev_leg_tg["meta"]["root_id"], "om_tg_root")
+
+            # 4) Owner /ai quoting a main-chat message -> replies in main chat (root_id=None) with quoted text
+            self.backend.push_message(
+                "m_main_target",
+                GROUP_ENG,
+                ALICE,
+                "Redis memory hit 90%",
+                chat_type=2,
+                chat_name="Engineering",
+                sender_name="Alice",
+                at_me=False,
+                is_thread=False,
+            )
+            self.backend.push_message(
+                "m_owner_ai_q",
+                GROUP_ENG,
+                ME,
+                "/ai explain cause",
+                chat_type=2,
+                chat_name="Engineering",
+                is_thread=False,
+                anchor="",
+                root_id="m_main_target",
+                parent_id="m_main_target",
+                quote_id="m_main_target",
+            )
+            await daemon.poll_once()
+            await daemon.router.wait_idle(timeout=3.0)
+            self.assertEqual(len(calls), 4)
+            self.assertIn("【本人 /ai 指令】", calls[3])
+            self.assertIn("引用回复（Alice）：Redis memory hit 90%", calls[3])
+            self.assertEqual(self.backend.sent[-1]["chat_id"], GROUP_ENG)
+            self.assertIsNone(self.backend.sent[-1]["root_id"])
+
+            # 5) Other's reaction on owner's main-chat quote reply (is_thread=False, anchor="", root_id=colliding topic)
+            #    -> silently archives to main-chat Thread t002 WITHOUT setting root_id/thread_key, never wakes Super!
+            before_calls = len(calls)
+            self.backend.push_reaction(
+                "om_owner_main_q",
+                from_id=BOB,
+                sender_name="Bob",
+                reaction_type="OK",
+                chat_id=GROUP_ENG,
+                chat_name="Engineering",
+                chat_type=2,
+                anchor="",
+                root_id="om_topic_existing",
+                is_thread=False,
+                target_is_own=True,
+                target_content="Fixed the Redis eviction policy",
+            )
+            await daemon.poll_once()
+            await daemon.router.wait_idle(timeout=3.0)
+            self.assertEqual(len(calls), before_calls)
+
+            await daemon.router.shutdown()
+            storage.close()
+
+        asyncio.run(scenario())
+
+        board = json.loads(threads_path.read_text(encoding="utf-8"))
+        t1 = next(th for th in board["threads"] if th["id"] == "t001")
+        t2 = next(th for th in board["threads"] if th["id"] == "t002")
+        self.assertEqual(t1["msg_count"], 0)
+        self.assertEqual(t2["msg_count"], 1)
+        self.assertNotIn("thread_key", t2["meta"])
+        self.assertNotIn("root_id", t2["meta"])
+        t2_msgs = thread_store.read_thread_messages("t002", data_path=str(threads_path))
+        self.assertEqual(len(t2_msgs), 1)
+        self.assertEqual(t2_msgs[0]["text"], "[表情回应] OK")
+        self.assertEqual(t2_msgs[0]["quote"], "Fixed the Redis eviction policy")
+
+    def test_lark_ctl_history_topic_vs_quote_prefixes_and_send_metadata(self) -> None:
+        state_dir = self.root / "ctl_hist_state"
+        cid = "chat_hist_modes"
+        # 1. Plain main-chat message -> no prefix
+        self.backend.push_message("h_plain", cid, ALICE, "Plain main msg", chat_type=2, sender_name="Alice", is_thread=False)
+        # 2. Main-chat quote (new Bridge: is_thread=False, parent_id=...) -> [引用:...]
+        self.backend.push_message(
+            "h_quote",
+            cid,
+            BOB,
+            "Quote in main",
+            chat_type=2,
+            sender_name="Bob",
+            is_thread=False,
+            anchor="",
+            root_id="om_orig_9999",
+            parent_id="om_orig_9999",
+            quote_id="om_orig_9999",
+        )
+        # 3. Real topic (new Bridge: is_thread=True, anchor=...) -> [话题:...]
+        self.backend.push_message(
+            "h_topic",
+            cid,
+            CAROL,
+            "Real topic msg",
+            chat_type=2,
+            sender_name="Carol",
+            is_thread=True,
+            anchor="om_topc_8888",
+            root_id="om_topc_8888",
+            parent_id="om_topc_8888",
+        )
+        # 4. Legacy Bridge (no is_thread): positive position + parent_id -> [引用:...]
+        self.backend.push_message(
+            "h_leg_q",
+            cid,
+            BOB,
+            "Legacy quote msg",
+            chat_type=2,
+            sender_name="Bob",
+            anchor="om_legq_7777",
+            root_id="om_legq_7777",
+            parent_id="om_legq_7777",
+            position=9,
+            include_is_thread=False,
+        )
+        # 5. Legacy Bridge (no is_thread): negative position=-3 -> [话题:...]
+        self.backend.push_message(
+            "h_leg_sub",
+            cid,
+            ALICE,
+            "Legacy subthread msg",
+            chat_type=2,
+            sender_name="Alice",
+            anchor="om_subt_6666",
+            root_id="om_subt_6666",
+            parent_id="om_subt_6666",
+            position=-3,
+            include_is_thread=False,
+        )
+        # 6. Legacy Bridge (no is_thread): topic-group root (anchor==msg_id, empty root_id/parent_id) -> [话题:...]
+        self.backend.push_message(
+            "om_root_5555",
+            cid,
+            CAROL,
+            "Legacy topic root msg",
+            chat_type=3,
+            sender_name="Carol",
+            anchor="om_root_5555",
+            root_id="",
+            parent_id="",
+            position=5,
+            include_is_thread=False,
+        )
+
+        r_hist = self._run_ctl(state_dir, "history", cid, "--limit", "10")
+        self.assertEqual(r_hist.returncode, 0, r_hist.stderr)
+        lines = [ln.strip() for ln in r_hist.stdout.splitlines() if ln.strip()]
+        self.assertEqual(
+            lines,
+            [
+                "Alice: Plain main msg",
+                "[引用:om_orig_] Bob: Quote in main",
+                "[话题:om_topc_] Carol: Real topic msg",
+                "[引用:om_legq_] Bob: Legacy quote msg",
+                "[话题:om_subt_] Alice: Legacy subthread msg",
+                "[话题:om_root_] Carol: Legacy topic root msg",
+            ],
+        )
+
+        # Verify send-chat --quote-id vs --root-id records accurate is_thread/scope/quote_id in history
+        r_qsend = self._run_ctl(state_dir, "send-chat", cid, "Quoted reply", "--quote-id", "h_plain", "--json")
+        self.assertEqual(r_qsend.returncode, 0, r_qsend.stderr)
+        r_tsend = self._run_ctl(state_dir, "send-chat", cid, "Topic reply", "--root-id", "om_topc_8888", "--json")
+        self.assertEqual(r_tsend.returncode, 0, r_tsend.stderr)
+        hist_tail = self.backend.get_history(chat_id=cid, limit=2)
+        self.assertIs(hist_tail[0]["is_thread"], False)
+        self.assertEqual(hist_tail[0]["scope"], "chat")
+        self.assertEqual(hist_tail[0]["quote_id"], "h_plain")
+        self.assertIs(hist_tail[1]["is_thread"], True)
+        self.assertEqual(hist_tail[1]["scope"], "topic")
+        self.assertEqual(hist_tail[1]["quote_id"], "")
 
 
 if __name__ == "__main__":

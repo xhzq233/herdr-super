@@ -320,15 +320,21 @@ class MemoryBridgeBackend(BridgeBackend):
             }
             self.sent.append(rec)
             self.sent_ids.add(mid)
+            has_root = bool(str(payload.get("root_id") or "").strip())
+            eff_root = str(payload.get("root_id") or "").strip()
+            eff_quote = str(payload.get("quote_id") or "").strip() if not has_root else ""
             hist_item = {
                 "msg_id": mid,
                 "chat_id": chat_id,
                 "sender_id": self.my_user_id,
                 "sender_name": self.owner_name,
                 "direction": "out",
-                "anchor": str(payload.get("root_id") or ""),
-                "root_id": str(payload.get("root_id") or ""),
+                "is_thread": has_root,
+                "scope": "topic" if has_root else "chat",
+                "anchor": eff_root,
+                "root_id": eff_root,
                 "parent_id": str(payload.get("quote_id") or payload.get("root_id") or ""),
+                "quote_id": eff_quote,
                 "content": txt_val,
                 "create_time": int(time.time()),
             }
@@ -522,6 +528,10 @@ class MemoryBridgeBackend(BridgeBackend):
         is_bot: bool = False,
         parent_id: str = "",
         root_id: str = "",
+        quote_id: str = "",
+        is_thread: bool | None = None,
+        position: int | None = None,
+        include_is_thread: bool = True,
         reply_to: dict[str, Any] | None = None,
         force_typed_by_owner: bool | None = None,
         msg_type: int = 4,
@@ -541,6 +551,18 @@ class MemoryBridgeBackend(BridgeBackend):
             self.seq += 1
             mtype_name = msg_type_name or {2: "POST", 4: "TEXT", 5: "IMAGE", 6: "SYSTEM"}.get(msg_type, "UNKNOWN")
             now_ts = int(time.time())
+            eff_is_thread = bool(anchor) if is_thread is None else bool(is_thread)
+            eff_anchor = str(anchor or "")
+            eff_root = str(root_id) if root_id else ("" if (eff_anchor and eff_anchor == str(msg_id)) else eff_anchor)
+            eff_parent = (
+                str(parent_id)
+                if parent_id
+                else (str(quote_id) if quote_id else ("" if (eff_anchor and eff_anchor == str(msg_id)) else eff_anchor))
+            )
+            eff_quote_id = str(quote_id or "").strip()
+            if not eff_quote_id and not eff_is_thread and eff_parent and eff_parent != str(msg_id):
+                eff_quote_id = eff_parent
+            eff_pos = self.seq if position is None else int(position)
             ev: dict[str, Any] = {
                 "seq": self.seq,
                 "boot_id": self.boot_id,
@@ -553,9 +575,9 @@ class MemoryBridgeBackend(BridgeBackend):
                 "chat_type": int(chat_type),
                 "chat_type_name": {1: "P2P", 2: "GROUP", 3: "TOPIC_GROUP"}.get(int(chat_type), "UNKNOWN"),
                 "msg_id": str(msg_id),
-                "anchor": str(anchor or ""),
-                "root_id": str(root_id or anchor or ""),
-                "parent_id": str(parent_id or anchor or ""),
+                "anchor": eff_anchor,
+                "root_id": eff_root,
+                "parent_id": eff_parent,
                 "reply_to": reply_to,
                 "from_id": str(from_id),
                 "sender_name": sender_name or (self.owner_name if is_own else str(from_id)),
@@ -563,7 +585,7 @@ class MemoryBridgeBackend(BridgeBackend):
                 "msg_type_name": mtype_name,
                 "content": content,
                 "at_me": bool(at_me),
-                "position": self.seq,
+                "position": eff_pos,
                 "create_time": now_ts,
                 "is_own": is_own,
                 "is_self_chat": is_self_chat,
@@ -571,6 +593,10 @@ class MemoryBridgeBackend(BridgeBackend):
                 "is_bot": bool(is_bot),
                 "stale": bool(stale),
             }
+            if include_is_thread:
+                ev["is_thread"] = eff_is_thread
+                ev["scope"] = "topic" if eff_is_thread else "chat"
+                ev["quote_id"] = eff_quote_id
             if image_keys is not None:
                 ev["image_keys"] = list(image_keys)
             self.events.append(ev)
@@ -580,15 +606,19 @@ class MemoryBridgeBackend(BridgeBackend):
                 "sender_id": str(from_id),
                 "sender_name": ev["sender_name"],
                 "direction": "out" if is_own else "in",
-                "anchor": str(anchor or ""),
-                "root_id": str(root_id or anchor or ""),
-                "parent_id": str(parent_id or anchor or ""),
-                "position": self.seq,
+                "anchor": eff_anchor,
+                "root_id": eff_root,
+                "parent_id": eff_parent,
+                "position": eff_pos,
                 "msg_type": int(msg_type),
                 "msg_type_name": mtype_name,
                 "content": content,
                 "create_time": now_ts,
             }
+            if include_is_thread:
+                hist_entry["is_thread"] = eff_is_thread
+                hist_entry["scope"] = "topic" if eff_is_thread else "chat"
+                hist_entry["quote_id"] = eff_quote_id
             if image_keys is not None:
                 hist_entry["image_keys"] = list(image_keys)
             if reactions is not None:
@@ -610,11 +640,14 @@ class MemoryBridgeBackend(BridgeBackend):
         chat_type: int = 0,
         anchor: str = "",
         root_id: str = "",
+        is_thread: bool | None = None,
+        include_is_thread: bool = True,
         sender_name: str = "",
         target_is_own: bool = False,
         target_content: str = "",
     ) -> dict[str, Any]:
         actor = str(from_id or self.my_user_id)
+        eff_is_thread = bool(anchor) if is_thread is None else bool(is_thread)
         with self._cond:
             self.seq += 1
             ev = {
@@ -638,6 +671,9 @@ class MemoryBridgeBackend(BridgeBackend):
                 "target_is_own": bool(target_is_own),
                 "target_content": str(target_content or ""),
             }
+            if include_is_thread:
+                ev["is_thread"] = eff_is_thread
+                ev["scope"] = "topic" if eff_is_thread else "chat"
             self.events.append(ev)
             self._cond.notify_all()
             return ev

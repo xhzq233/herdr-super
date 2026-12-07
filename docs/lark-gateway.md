@@ -93,19 +93,17 @@ Super、Web 看板+终端、`herdr-super-lark-gateway` 与 LarkAgentX Fork Bridg
 # 只读健康检查（绝不向飞书发消息）
 lark-ctl health --json
 
-# 拉取指定会话历史（只读）
-lark-ctl history <chat_id> --limit 10
+# 拉取指定会话历史（只读；真实话题带 [话题:<anchor>]，主会话引用带 [引用:<msg_id>]，普通消息无前缀）
+lark-ctl history <chat_id> --limit 10 [--anchor <topic_root_id>] [--remote] [--download-media]
 
-# 查看单条消息 / 检查主人是否已读、已回复或已表态
-lark-ctl message <msg_id>
-lark-ctl check-handled <chat_id> --since-ms <ts_ms> --message-id <msg_id>
+# 查看状态与待确认队列（只读）
+lark-ctl status --probe --json
+lark-ctl pending
 
-# 下载附件到安全白名单目录（只读）
-lark-ctl download-media --key <media_key> --type image --message-id <msg_id>
-
-# 发消息 / 表态（需符合工作区私有规则确认后再发）
-lark-ctl send <chat_id> --text "收到，已处理。" [--reply-to <msg_id>] [--markdown] [--image /path/to/a.png]
-lark-ctl react <msg_id> --emoji OK
+# 发消息 / 表态（需符合工作区规则确认后再发）
+# --root-id 回复到真实话题/子线程内；--quote-id 在主会话内引用回复（不进入子话题）
+lark-ctl send-chat <chat_id> "收到，已处理。" [--root-id <topic_root_id>] [--quote-id <msg_id>] [--mention <uid:name>] [-m]
+lark-ctl react <msg_id> OK [--delete]
 ```
 
 ---
@@ -120,17 +118,22 @@ lark-ctl react <msg_id> --emoji OK
 | 方法与路径 | 说明 |
 | --- | --- |
 | `GET /health` | 返回 `{"ok": true, "boot_id": "...", "last_seq": 0, ...}` 健康与游标信息 |
-| `GET /events?since=<seq>&boot_id=<id>` | SSE 实时事件流（新消息 / reaction 事件，含 `seq` 增量游标） |
+| `GET /events?since=<seq>&boot_id=<id>` | SSE 实时事件流（新消息 / reaction 事件，含 `seq` 增量游标及 `is_thread` / `scope` / `anchor` / `quote_id`） |
 | `GET /events/poll?since=<seq>&timeout=<sec>` | SSE 不可用时的长轮询兜底接口 |
-| `POST /send` | 发送文本 / Markdown / 图文 / 文件，支持 `chat_id`、`text`、`markdown`、`reply_to`、`mentions`、`image_keys` |
+| `POST /send` | 发送文本 / Markdown / 图文，支持 `chat_id`、`text`、`markdown`、`root_id`（话题/子线程回复）、`quote_id`（主会话引用回复）、`mentions`、`image_key`/`images` |
 | `POST /self-chat` | 向自己会话发送私密提醒或 `/ai` 进度反馈 |
-| `GET /history?chat_id=<id>&limit=<n>` | 拉取会话近期消息历史（只读） |
-| `GET /message?message_id=<id>` | 查询单条消息详情（含 `reply_to` 父消息与媒体元数据，只读） |
-| `GET /check-handled?chat_id=<id>&since_ms=<ms>&message_id=<id>` | 只读检查主人是否已读 / 已回复 / 已表态（供延迟合并后自动跳过） |
+| `GET /history?chat_id=<id>&limit=<n>&anchor=<id>` | 拉取会话近期消息历史（只读，每条消息含 `is_thread` / `scope` / `anchor` / `quote_id` / `parent_id`） |
+| `GET /message?msg_id=<id>&chat_id=<cid>` | 查询单条消息详情（含 `is_thread` / `scope` / `reply_to` 父消息与媒体元数据，只读） |
+| `POST /check-handled` | 只读检查主人是否已读 / 已回复 / 已表态（供延迟合并后自动跳过） |
 | `POST /media/upload` | 上传本地图片换取 `image_key` |
-| `GET /media/download?key=<k>&type=<t>&message_id=<id>` | 只读下载消息内图片/文件字节流 |
-| `POST /react` | 对指定消息添加表情回复（`message_id`、`emoji`） |
+| `GET /media/download?key=<k>&msg_id=<id>&chat_id=<cid>` | 只读下载消息内图片字节流 |
+| `POST /react` | 对指定消息添加或取消表情回复（`msg_id`、`emoji`、`delete`） |
 | `POST /notify/macos` | 可选：在 Bridge 所在 Mac 上弹系统通知 |
+
+- **话题与引用语义（`is_thread` / `quote_id` / `root_id`）**：
+  - `is_thread: true`（`scope: "topic"`）仅用于话题群消息或普通群真实子话题回复，此时 `anchor` 为非空话题锚点，`POST /send` 传入 `root_id` 可回复至该话题。
+  - `is_thread: false`（`scope: "chat"`）用于主会话普通消息、主会话引用回复及私聊消息，此时 `anchor` 为空，`parent_id` / `quote_id` / `reply_to` 保留引用关系；即使底层飞书协议携带 `root_id`，下游也不得将其视为话题锚点或写入 Thread `thread_key`/`root_id`。主会话引用回复请使用 `POST /send` 的 `quote_id`（而非 `root_id`）。
+  - 对未输出 `is_thread`/`scope` 的旧版 Bridge，路由层按安全降级规则区分真实话题（话题群、负 `position` 子线程回复等）与普通群主会话引用（正 `position` 降级为主会话）。
 
 如需在本地离线联调协议，可运行内置纯标准库参考服务端：
 

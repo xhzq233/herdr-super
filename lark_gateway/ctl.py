@@ -29,6 +29,7 @@ from .media_store import (
     prepare_markdown_images_for_send,
     resolve_media_dir,
 )
+from .router import resolve_thread_anchor
 from .storage import GatewayStorage
 
 _STATUS_LABEL = {
@@ -357,7 +358,18 @@ def cmd_history(args: argparse.Namespace, cfg: dict[str, Any] | None = None) -> 
         for m in items:
             who = m.get("sender_name") or m.get("sender_id") or "?"
             raw_txt = str(m.get("content") or "").strip().replace("\n", " ")
-            anc = f"[话题:{m['anchor'][:8]}]" if m.get("anchor") else ""
+            is_thread, eff_anchor = resolve_thread_anchor(m)
+            raw_quote = str(m.get("quote_id") or "").strip()
+            if not raw_quote or raw_quote == "0":
+                raw_quote = str(m.get("parent_id") or "").strip()
+            quote_ref = "" if raw_quote == "0" else raw_quote
+            msg_id_str = str(m.get("msg_id") or "").strip()
+            if is_thread and eff_anchor:
+                prefix = f"[话题:{eff_anchor[:8]}]"
+            elif quote_ref and quote_ref != msg_id_str:
+                prefix = f"[引用:{quote_ref[:8]}]"
+            else:
+                prefix = ""
             has_local_imgs = bool(m.get("local_images"))
             if has_local_imgs and "![图片](" in raw_txt:
                 txt = raw_txt
@@ -369,7 +381,7 @@ def cmd_history(args: argparse.Namespace, cfg: dict[str, Any] | None = None) -> 
             rx_tag = format_reactions_tag(m.get("reactions") or [])
             if rx_tag:
                 txt = f"{txt} {rx_tag}".strip()
-            print(f"{anc} {who}: {txt}".strip())
+            print(f"{prefix} {who}: {txt}".strip())
         return 0
     except Exception as exc:
         print(f"拉取历史失败: {exc}", file=sys.stderr)
@@ -526,8 +538,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("send-chat", help="向指定会话发送消息（仅限用户明确要求时使用）")
     p.add_argument("chat_id", help="目标会话 chat_id")
     p.add_argument("text", nargs="+", help="消息正文；传 - 时从 stdin 读取")
-    p.add_argument("--root-id", default="", help="可选：回复到指定话题 root_id")
-    p.add_argument("--quote-id", default="", help="可选：引用回复指定消息 id")
+    p.add_argument("--root-id", default="", help="可选：回复到指定话题/子线程 root_id（发入话题内，非主会话引用）")
+    p.add_argument("--quote-id", default="", help="可选：在主会话内引用回复指定消息 id（保持主会话，不进入子话题）")
     p.add_argument(
         "--mention",
         action="append",
