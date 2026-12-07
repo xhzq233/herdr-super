@@ -1,0 +1,24 @@
+# Third-Party Components
+
+`herdr-super` has zero third-party Go modules and zero third-party Python or Node.js packages.
+
+## Adapted Go Code & Browser Integration
+
+- **herdr-tty** (`internal/terminal/`)
+  - Upstream: https://github.com/dark2momo/herdr-tty
+  - License: MIT (see `third_party/herdr-tty.LICENSE`)
+
+## Runtime Dependencies (Installed Separately)
+
+- **ttyd**: https://github.com/tsl0922/ttyd (MIT; includes xterm.js and its frontend dependencies)
+- **Herdr**: https://herdr.dev (persistent terminal sessions and native tabs)
+
+## Embedded Vendored Frontend Assets
+
+- **PhotoSwipe v5.4.4** (`internal/web/assets/vendor/photoswipe/`)
+  - Upstream: https://github.com/dimsemenov/PhotoSwipe
+  - License: MIT (see `third_party/photoswipe.LICENSE`)
+
+- **JetBrains Mono v2.304** (`internal/web/assets/fonts/`)
+  - Upstream: https://github.com/JetBrains/JetBrainsMono
+  - License: SIL Open Font License 1.1 (see `third_party/JetBrainsMono.OFL.txt`)

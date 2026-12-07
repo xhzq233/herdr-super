@@ -1,0 +1,3297 @@
+#!/usr/bin/env python3
+"""Super 团队管理：Super（Router）+ Thread 执行（AGY 无头 -p / Claude PTY pane）+ 巡检。
+
+Thread（tNNN，兼容旧 th-NNN）是唯一的任务单元：看板条目用 bin/panel 建和写，执行用 team run 启动。
+
+  team init [dir]
+      初始化 Workspace 目录（默认 $SUPER_HOME 或 ~/super）：创建目录树，复制 super.json、
+      .gitignore、context/ 模板与 roles/*/AGENTS.local.md 模板；已有文件绝不覆盖（无需运行 herdr）。
+
+  team up [--kind agy|claude] [--model 模型] [--effort 档位] [--fresh] [--replace] [--json]
+      起 Super（agent 名默认 super，支持 agy / claude）。已经在且未传 --replace 时不会重起，只记下它当前的会话。
+      同 CLI 下默认 --resume 续回 state/super-session.json 里上次的 Super 会话；
+      跨 CLI 切换强制 --fresh 新开（清空 super-session.json，绝不传 --resume）；
+      记录失效（本地会话没了）或续不上（退出、报会话不存在、加载成别的会话）就关掉重来，新开会话。
+      --fresh：清掉记录，直接新开会话；--replace：重启已运行的 Super（同 CLI 且未传 --fresh 时先捕会话再续回）。
+      --json：以单行 JSON 输出结构化结果。
+
+  team switch [--kind agy|claude] [--model 模型] [--effort 档位] [--fresh] [--json]
+      team up --replace 的快捷别名，用于切换 Super 的 CLI / 模型 / effort。
+
+  team run <tNNN> --cwd 目录 [--machine 主机] [--level deep|fast] [--kind agy|claude]
+           [--model 模型] [--effort 档位] [--prompt 文本 | --prompt-file 文件 | --stdin]
+           [--replace] [--fresh]
+      启动或续接名为 tNNN 的 Thread 执行，同时将本次指令作为 super_to_thread 记入 threads/tNNN.d/messages.json，
+      并把 cwd/machine/kind/level/model/effort/runner/session_id 写回 Thread 的隐藏 meta，标为进行中（working）。
+      - agy（默认）：经 lib/agy_worker.py 启动无头后台进程（agy --output-format stream-json -p），不开 PTY pane；
+        首条 init 事件即持久化 session_id，流式进度写 threads/tNNN.d/agy-progress.log；本轮完结自动写
+        thread_to_super 到 threads/tNNN.d/messages.json、置 idle、通知 Super 并自动退出（0 残留内存）。
+        若上一轮仍在后台跑：参数变了或 --replace/--fresh 会发 SIGTERM 停止旧进程后重启，否则提示等待完工。
+      - claude：起名为 tNNN 的轻量热窗 PTY pane，配合异步 Stop Hook 自动记录 thread_to_super 并通知 Super；
+        pane 已在跑且参数未变时直接把新任务原文投递，参数变了或 --replace/--fresh 才换窗。
+      同一 CLI/cwd/machine 且未传 --fresh 时自动以 --resume 续回原上下文，并按新配置重新拼接前缀（极简头 + 仅
+      agy+deep 的 run_workflow 提示）后投递；仅 --fresh、跨 CLI/cwd/machine 或续不上时清掉旧会话开全新会话。
+      档位只有两档（可在 $SUPER_HOME/super.json 覆盖）：
+        deep（默认）  复杂/多文件/跨仓；只有 agy 的首条消息附一句 run_workflow 提示
+        fast          轻量查证、小改动；首条消息不加任何策略话
+      旧的 std 自动按 deep。
+
+  team say <tNNN> <消息> | --stdin           向该 Thread 追问（原文，不拼首条头）并记 super_to_thread，标为进行中；
+                                             agy 复用 session_id 起新一轮无头执行，claude 投给热窗 pane（发往 super 时等空闲）
+  team report <tNNN> <类型> <内容>           [过渡兼容] 手动汇报 CLI（写入 threads/tNNN.d/messages.json 的 thread_to_super，
+                                             长回复以 panel show <tNNN> --output <m-NNN> 通知 super 并置 idle）
+  team close <tNNN> ...                      停止运行中的 AGY 无头进程（SIGTERM）或关闭 Claude pane（幂等，保留 session_id）
+
+  team watch [--stale 分钟] [--notify]
+      巡检活跃 Thread（AGY 无头进程存活/卡死；Claude pane 存活/审批框/静默）及同步守护存活：
+      AGY 无头完结退出（idle）或 Claude 热窗（idle）停着都不报。
+      刚起 60 秒内（或最近活动 30 秒内）不报；看着停下或卡在审批框的 pane，隔 4 秒再采一次样，两次一样才报。
+      有异常退出码 1；--notify 有新异常时喊 super。
+      顺手记下 Super 当前的会话（给下次 team up 续接）。
+
+  team job <名字> <消息> [--cwd 目录] [--model 模型] [--effort 档位] [--schema JSON或文件] [--timeout 秒]
+      headless 的 agy（默认模型取自 super.json 的 job_default_model），回复直接打印。同名再调就接着同一个对话。消息写成 @文件 从文件读。
+
+  team ask <名字> <消息> [--timeout 毫秒] [--no-read]
+      给 pane 成员发消息并等它停下，读可见屏提取回复；发往 super 时等它空闲；对方卡在审批框上退出码 2。
+
+  team peek <名字> [--lines N]   看某个成员：pane 读屏幕（默认可见区零滚动）；AGY 无头 Thread 读 agy-progress.log 尾部进度
+  team ls                        列出 pane 成员、运行中的 AGY 无头 Thread（agy-p）与 headless job
+  team down [名字 ...]           关掉 team 起的 pane（不给名字就全关；tNNN 等同 team close）
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import fcntl
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import uuid
+
+BIN_DIR = os.path.dirname(os.path.realpath(__file__))
+ENGINE_DIR = os.path.dirname(BIN_DIR)
+if ENGINE_DIR not in sys.path:
+    sys.path.insert(0, ENGINE_DIR)
+
+from lib import agy_worker, proc_compat, super_config, thread_store
+
+
+def _normalize_levels(raw_levels):
+    out = {}
+    for lvl, mapping in (raw_levels or {}).items():
+        if not isinstance(mapping, dict):
+            continue
+        out[lvl] = {}
+        for kind, pair in mapping.items():
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                out[lvl][kind] = (pair[0], pair[1])
+            elif isinstance(pair, (list, tuple)) and len(pair) == 1:
+                out[lvl][kind] = (pair[0], None)
+    return out
+
+
+CFG = super_config.load_config()
+SUPER = super_config.get_super_home()
+SUPER_AGENT_NAME = str(CFG.get("super_agent_name") or "super")
+LOCAL_MACHINE = str(CFG.get("local_machine") or "local")
+REGISTRY = super_config.registry_file(SUPER)
+JOBS = super_config.jobs_dir(SUPER)
+THREADS_DIR = super_config.threads_dir(SUPER)
+PANEL_BIN = os.path.join(BIN_DIR, "panel")
+AGY_HOME = super_config.agy_home()
+CLAUDE_HOME = super_config.claude_home()
+SESSION_CAPTURE_WAIT = float(os.environ.get("TEAM_SESSION_CAPTURE_WAIT", "3.0"))
+SESSION_CAPTURE_POLL = float(os.environ.get("TEAM_SESSION_CAPTURE_POLL", "0.2"))
+JOB_DEFAULT_MODEL = str(CFG.get("job_default_model") or "gemini-2.5-flash")
+LEVELS = _normalize_levels(CFG.get("levels"))
+DEFAULT_LEVEL = "deep"
+RUN_WORKFLOW_HINT = str(CFG.get("run_workflow_hint") or "")
+LEVEL_ALIASES = {"std": "deep"}
+REPORT_KINDS = ["progress", "waiting", "ready", "blocked", "failed", "dropped"]
+URGENT = {"waiting", "ready", "blocked", "failed"}
+WATCH_STATE = os.path.join(JOBS, "watch-last.txt")
+SYNC_LOCK_PATH = os.path.join(JOBS, "trajectory-sync-state.json.lock")
+MAX_PANES_PER_TAB = 4
+NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+
+
+def _is_local_machine(machine):
+    return super_config.is_local_machine(machine, CFG)
+
+
+def _events_dir():
+    env_dir = (os.environ.get("SUPER_THREAD_EVENTS_DIR") or "").strip()
+    if env_dir:
+        return os.path.abspath(os.path.expanduser(env_dir))
+    return os.path.join(JOBS, "thread-events")
+
+
+def start_agy_worker(spec, wait_init_sec=None):
+    """Hookable launcher for headless AGY worker subprocess (`lib/agy_worker.py`)."""
+    return agy_worker.start_detached_worker(spec, wait_init_sec=wait_init_sec)
+
+
+def _live_agents_safe():
+    try:
+        return live_agents()
+    except (HerdrError, OSError):
+        return {}
+
+
+def _current_super_cfg():
+    """Return effective `super` config dict, merging live `$SUPER_HOME/super.json` on top of module `CFG`."""
+    base = CFG.get("super") if isinstance(CFG.get("super"), dict) else {}
+    scfg = dict(base)
+    cfg_path = os.path.join(SUPER, "super.json")
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                disk = json.load(fh)
+            if isinstance(disk, dict) and isinstance(disk.get("super"), dict):
+                scfg = super_config._deep_merge(scfg, disk["super"])
+        except (OSError, ValueError):
+            pass
+    return scfg
+
+
+def _default_super_model(scfg, target_kind):
+    cfg_kind = str(scfg.get("kind") or "agy").strip().lower()
+    if cfg_kind == target_kind and str(scfg.get("model") or "").strip():
+        return str(scfg["model"]).strip()
+    deep = LEVELS.get("deep") if isinstance(LEVELS, dict) else {}
+    fallback = ("opus", None) if target_kind == "claude" else ("gemini-2.5-pro", None)
+    pair = (deep or {}).get(target_kind) or fallback
+    return str(pair[0])
+
+
+def _profile(role, kind=None):
+    """Build runtime launch profile `(kind, default_model, extra_args)` with rendered roles & hooks."""
+    if role in ("super", "super-agy", "super-claude"):
+        role_dir = super_config.prepare_role_dir("super", super_home=SUPER, engine_dir=ENGINE_DIR)
+        scfg = _current_super_cfg()
+        if role == "super-agy":
+            resolved_kind = "agy"
+        elif role == "super-claude":
+            resolved_kind = "claude"
+        elif kind is not None:
+            resolved_kind = str(kind).strip().lower()
+        else:
+            resolved_kind = str(scfg.get("kind") or "agy").strip().lower()
+        if resolved_kind not in ("agy", "claude"):
+            raise ValueError(f"Unsupported super kind: {resolved_kind!r}")
+        model = _default_super_model(scfg, resolved_kind)
+        if resolved_kind == "claude":
+            super_hooks_path = super_config.prepare_claude_super_hooks(super_home=SUPER, engine_dir=ENGINE_DIR)
+            extra = [
+                "--permission-mode", "bypassPermissions",
+                "--append-system-prompt-file", os.path.join(role_dir, "AGENTS.md"),
+                "--settings", super_hooks_path,
+                "--add-dir", SUPER,
+            ]
+            if isinstance(scfg.get("claude_extra_args"), list):
+                extra.extend(str(x) for x in scfg["claude_extra_args"])
+            return ("claude", model, extra)
+        base_extra = list(scfg.get("extra_args") or ["--dangerously-skip-permissions"])
+        return ("agy", model, [*base_extra, "--add-dir", role_dir])
+    if role == "worker":
+        role_dir = super_config.prepare_role_dir("worker", super_home=SUPER, engine_dir=ENGINE_DIR)
+        return ("agy", LEVELS["deep"]["agy"][0], [
+            "--dangerously-skip-permissions", "--add-dir", role_dir, "--add-dir", SUPER,
+        ])
+    if role == "worker-claude":
+        role_dir = super_config.prepare_role_dir("worker", super_home=SUPER, engine_dir=ENGINE_DIR)
+        hooks_path = super_config.prepare_claude_hooks(super_home=SUPER, engine_dir=ENGINE_DIR)
+        return ("claude", LEVELS["deep"]["claude"][0], [
+            "--permission-mode", "bypassPermissions",
+            "--append-system-prompt-file", os.path.join(role_dir, "AGENTS.md"),
+            "--settings", hooks_path,
+            "--add-dir", SUPER,
+        ])
+    raise KeyError(f"Unknown profile role: {role!r}")
+
+
+# 启动时出现的“是否信任这个目录”提示，自动确认
+TRUST_RE = re.compile(
+    r"trust (?:the (?:files|contents) (?:in|of) )?this (?:folder|directory|workspace|project)|"
+    r"Yes,\s*(?:proceed|I trust)|Do you trust",
+    re.I,
+)
+
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+AGY_PRESENCE_RE = re.compile(r"/presence/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$", re.I)
+AGY_CONV_DB_RE = re.compile(r"/conversations/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.db(?:-wal|-shm)?$", re.I)
+AGY_LOG_FILE_RE = re.compile(r"/log/cli-[^/]+\.log$")
+AGY_LOG_CONV_RE = re.compile(
+    r"(?:Created|Resuming|Streaming)\s+conversation\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b",
+    re.I,
+)
+AGY_LOG_NOT_FOUND_RE = re.compile(
+    r"Conversation\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s+not found,\s*ignoring",
+    re.I,
+)
+RESUME_FAIL_RE = re.compile(
+    r"No conversation found with session ID|"
+    r"warning:\s*conversation\s+\"?[0-9a-f-]+\"?\s+not found|"
+    r"Conversation\s+[0-9a-f-]+\s+not found|"
+    r"session(?:\s+id)?\s+\S+\s+not found|"
+    r"invalid session(?:\s+id)?|"
+    r"could not (?:find|resume|load)\s+(?:session|conversation)|"
+    r"failed to resume",
+    re.I,
+)
+RESUME_FATAL_HERDR_CODES = {"process_exited", "agent_exited", "session_not_found", "resume_failed", "start_failed", "timeout"}
+
+
+class HerdrError(Exception):
+    def __init__(self, code, message):
+        super().__init__(f"{code}: {message}")
+        self.code = code
+
+
+class ResumeFailedError(Exception):
+    """--resume 续接旧会话失败（进程退出、会话不存在或未加载目标会话），触发平滑降级新开。"""
+
+
+def herdr(*args):
+    hbin = os.environ.get("HERDR_BIN") or CFG.get("herdr_bin") or "herdr"
+    env = super_config.build_herdr_env(cfg=CFG)
+    p = subprocess.run([hbin, *args], capture_output=True, text=True, env=env)
+    if p.returncode != 0:
+        raw = (p.stderr or p.stdout).strip()
+        code, msg = "error", raw
+        try:
+            err = json.loads(raw).get("error", {})
+            code, msg = err.get("code", code), err.get("message", msg)
+        except ValueError:
+            pass
+        raise HerdrError(code, msg)
+    out = p.stdout.strip()
+    return json.loads(out) if out[:1] == "{" else out
+
+
+def live_agents():
+    return {a["name"]: a for a in herdr("agent", "list")["result"]["agents"] if a.get("name")}
+
+
+def project_root(cwd):
+    """git 仓库（含 worktree）的主仓库根目录；不是 git 仓库就返回 cwd 本身。"""
+    p = subprocess.run(["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                       capture_output=True, text=True)
+    d = p.stdout.strip()
+    if p.returncode == 0 and d.endswith("/.git"):
+        return d[: -len("/.git")]
+    return cwd
+
+
+def find_workspace(cwd):
+    panes = herdr("pane", "list")["result"]["panes"]
+    for want in dict.fromkeys([cwd, project_root(cwd)]):
+        for p in panes:
+            if p.get("cwd") == want:
+                return p["workspace_id"]
+    return None
+
+
+def new_tab(workspace_id, cwd, label):
+    r = herdr("tab", "create", "--workspace", workspace_id, "--cwd", cwd, "--label", label, "--no-focus")
+    return r["result"]["root_pane"]["pane_id"]
+
+
+def place_in_project(cwd, label):
+    ws = find_workspace(cwd)
+    if ws:
+        return new_tab(ws, cwd, label)
+    r = herdr("workspace", "create", "--cwd", cwd, "--label", os.path.basename(project_root(cwd)) or cwd,
+              "--no-focus")["result"]
+    herdr("tab", "rename", r["tab"]["tab_id"], label)
+    return r["root_pane"]["pane_id"]
+
+
+def place_near(near, cwd, label):
+    lay = herdr("pane", "layout", "--pane", near)["result"]["layout"]
+    panes = lay["panes"]
+    if len(panes) >= MAX_PANES_PER_TAB:
+        return new_tab(lay["workspace_id"], cwd, label)
+    big = max(panes, key=lambda p: p["rect"]["width"] * p["rect"]["height"])
+    w, h = big["rect"]["width"], big["rect"]["height"]
+    direction = "right" if w >= 2.2 * h else "down"
+    r = herdr("pane", "split", big["pane_id"], "--direction", direction, "--cwd", cwd, "--no-focus")
+    return r["result"]["pane"]["pane_id"]
+
+
+CURSOR_RE = re.compile(r"^\s*(?:[│┃║|]\s*)?[❯›>●▸▶]\s*\S")
+YES_RE = re.compile(
+    r"^\s*(?:[│┃║|]\s*)?(?:[❯›>●▸▶]\s*)?(?:\d+[.)]\s*)?Yes\b(?!.*\bNo\b)|"
+    r"\bYes,\s*(?:proceed|I trust)\b",
+    re.I,
+)
+
+
+def keys_to_yes(screen):
+    """在“信任目录”选择框里，算出从当前光标移到“Yes”那一项要按的键。默认项可能是 No, exit。"""
+    lines = screen.splitlines()
+    cur = next((i for i, l in enumerate(lines) if CURSOR_RE.match(l) and re.search(r"\b(Yes|No)\b", l, re.I)), None)
+    yes = next((i for i, l in enumerate(lines) if YES_RE.search(l) and "?" not in l), None)
+    if cur is None or yes is None:
+        return None
+    step = "down" if yes > cur else "up"
+    return [step] * abs(yes - cur) + ["enter"]
+
+
+def wait_ready(name, seconds=45, raise_on_exit=False):
+    """轮询到 idle/done 为止；返回最后看到的状态。agent 退出了就报错退出（或 resume 模式下抛 ResumeFailedError）。"""
+    status = None
+    for _ in range(int(seconds / 1.5)):
+        try:
+            status = herdr("agent", "get", name)["result"]["agent"]["agent_status"]
+        except HerdrError as e:
+            if raise_on_exit:
+                raise ResumeFailedError(f"{name} 启动后退出：{e}")
+            sys.exit(f"{name} 在启动过程中退出了，请看它的 pane")
+        if status in ("idle", "done"):
+            break
+        time.sleep(1.5)
+    return status
+
+
+def _pane_shows_resume_failure(pane, name=None):
+    for cmd in (
+        ("agent", "read", name, "--source", "visible", "--lines", "60") if name else None,
+        ("pane", "read", pane, "--lines", "60") if pane else None,
+    ):
+        if not cmd:
+            continue
+        try:
+            out = herdr(*cmd)
+        except HerdrError:
+            continue
+        if isinstance(out, str) and RESUME_FAIL_RE.search(out):
+            return True
+    return False
+
+
+def settle_startup(name, raise_on_fail=False):
+    """agent 启动时卡在提示框上：是“信任目录”就选 Yes，否则把屏幕打出来交给调用方处理。"""
+    for _ in range(3):
+        ready = wait_ready(name, seconds=3, raise_on_exit=raise_on_fail) in ("idle", "done")
+        try:
+            screen = herdr("agent", "read", name, "--source", "detection", "--lines", "60")
+        except HerdrError as e:
+            if raise_on_fail:
+                raise ResumeFailedError(f"{name} 启动后退出：{e}")
+            raise
+        if raise_on_fail and isinstance(screen, str) and RESUME_FAIL_RE.search(screen):
+            raise ResumeFailedError("终端提示旧会话不存在或无法恢复")
+        if isinstance(screen, str) and TRUST_RE.search(screen):
+            keys = keys_to_yes(screen)
+            if keys:
+                herdr("agent", "send-keys", name, *keys)
+                if wait_ready(name, raise_on_exit=raise_on_fail) in ("idle", "done"):
+                    after = _visible(name, 30)
+                    if not TRUST_RE.search(after):
+                        return
+                continue
+        elif ready:
+            return
+        if raise_on_fail:
+            raise ResumeFailedError("续接启动停在非信任提示上")
+        sys.stderr.write(f"{name} 启动后停在一个提示上，需要人看一下（team peek {name}）：\n{screen}\n")
+        sys.exit(3)
+    if raise_on_fail:
+        raise ResumeFailedError("续接启动后未能就绪")
+    sys.stderr.write(f"{name} 没能就绪，请用 team peek {name} 看一下\n")
+    sys.exit(3)
+
+
+def start(role, name, pane, label, model=None, effort=None, extra_args=None, resume_mode=False):
+    kind, default_model, extra = _profile(role)
+    args = ["--model", model or default_model, *extra]
+    if effort:
+        args += ["--effort", effort]
+    if kind == "claude":
+        args += ["-n", label]
+    if extra_args:
+        args += list(extra_args)
+    for attempt in range(4):
+        try:
+            herdr("agent", "start", name, "--kind", kind, "--pane", pane, "--timeout", "90000", "--", *args)
+            return
+        except HerdrError as e:
+            if e.code == "agent_not_ready":
+                settle_startup(name, raise_on_fail=resume_mode)
+                return
+            if resume_mode and (
+                e.code in RESUME_FATAL_HERDR_CODES
+                or RESUME_FAIL_RE.search(str(e))
+                or _pane_shows_resume_failure(pane, name)
+            ):
+                raise ResumeFailedError(str(e))
+            if attempt == 3:
+                if resume_mode:
+                    raise ResumeFailedError(str(e))
+                raise
+            time.sleep(1.5)  # 新 pane 的 shell 可能还没准备好
+
+
+def spawn(role, name, cwd, label, near=None, pane=None, model=None, effort=None, quiet=False,
+          extra_args=None, resume_mode=False):
+    if not NAME_RE.match(name):
+        sys.exit(f"名字不合法：{name}（只能用小写字母、数字、- 和 _，以字母开头，最长 32）")
+    if name in live_agents():
+        sys.exit(f"名字已经被占用：{name}")
+    cwd = os.path.abspath(os.path.expanduser(cwd))
+    if not os.path.isdir(cwd):
+        sys.exit(f"目录不存在：{cwd}")
+    created_pane = pane is None
+    if pane is None:
+        pane = place_near(near, cwd, label) if near else place_in_project(cwd, label)
+    herdr("pane", "rename", pane, label)
+    try:
+        start(role, name, pane, label, model, effort, extra_args=extra_args, resume_mode=resume_mode)
+    except ResumeFailedError:
+        if created_pane:
+            _close_pane_safe(name, pane)
+        raise
+    info = herdr("pane", "get", pane)["result"]["pane"]
+    out = {"name": name, "role": role, "pane_id": pane, "tab_id": info["tab_id"],
+           "workspace_id": info["workspace_id"], "cwd": cwd, "label": label}
+    os.makedirs(os.path.dirname(os.path.abspath(REGISTRY)), exist_ok=True)
+    with open(REGISTRY, "a", encoding="utf-8") as f:
+        f.write(json.dumps({**out, "at": time.strftime("%Y-%m-%d %H:%M:%S")}, ensure_ascii=False) + "\n")
+    if not quiet:
+        print(json.dumps(out, ensure_ascii=False))
+    return out
+
+
+def _find_super_workspace_panes():
+    panes = herdr("pane", "list")["result"]["panes"]
+    matched = [p for p in panes if p.get("cwd") == SUPER]
+    if matched:
+        return matched
+    wss = herdr("workspace", "list")["result"]["workspaces"]
+    ws_ids = {w["workspace_id"] for w in wss if w.get("label") == SUPER_AGENT_NAME}
+    return [p for p in panes if p.get("workspace_id") in ws_ids]
+
+
+# ---------------------------------------------------------------- Super 会话：team up 默认续回上次
+
+def _super_session_path():
+    return super_config.super_session_file(SUPER)
+
+
+def _flag_value_from_argv(argv, flags):
+    args = [str(x) for x in (argv or [])]
+    for i, tok in enumerate(args):
+        for flag in flags:
+            if tok == flag and i + 1 < len(args):
+                return args[i + 1].strip()
+            if tok.startswith(flag + "="):
+                return tok.split("=", 1)[1].strip()
+    return ""
+
+
+def read_super_session_info():
+    """读取上次记下的 Super 会话元信息；无文件、损坏或无合法 UUID 返回 None。
+    兼容旧格式（仅有 conversation_id 时视作 session_id=conversation_id、kind='agy'）。
+    """
+    try:
+        with open(_super_session_path(), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_sid = str(data.get("session_id") or data.get("conversation_id") or "").strip().lower()
+    if not UUID_RE.match(raw_sid):
+        return None
+    raw_cid = str(data.get("conversation_id") or raw_sid).strip().lower()
+    if not UUID_RE.match(raw_cid):
+        raw_cid = raw_sid
+    raw_kind = str(data.get("kind") or "agy").strip().lower()
+    if raw_kind not in ("agy", "claude"):
+        raw_kind = "agy"
+    return {
+        "session_id": raw_sid,
+        "conversation_id": raw_cid,
+        "kind": raw_kind,
+        "model": str(data.get("model") or "").strip(),
+        "effort": str(data.get("effort") or "").strip(),
+        "pane_id": str(data.get("pane_id") or ""),
+        "via": str(data.get("via") or ""),
+        "at": str(data.get("at") or ""),
+    }
+
+
+def read_super_session():
+    """上次记下的 Super 会话 ID；没有或读不懂返回 None。"""
+    info = read_super_session_info()
+    return info["session_id"] if info else None
+
+
+def write_super_session(sid, pane_id=None, via="", kind="agy", model="", effort=""):
+    norm_sid = str(sid or "").strip().lower()
+    norm_kind = str(kind or "agy").strip().lower()
+    if norm_kind not in ("agy", "claude"):
+        norm_kind = "agy"
+    payload = {
+        "conversation_id": norm_sid,
+        "session_id": norm_sid,
+        "kind": norm_kind,
+        "model": str(model or "").strip(),
+        "effort": str(effort or "").strip(),
+        "pane_id": str(pane_id or ""),
+        "via": str(via or ""),
+        "at": now(),
+    }
+    path = _super_session_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def clear_super_session():
+    try:
+        os.remove(_super_session_path())
+    except FileNotFoundError:
+        pass
+
+
+def _inspect_super_pane(pane_id, kind):
+    """非破坏性探测运行中 Super pane 的进程与当前会话 ID，返回 (proc, sid)。"""
+    if kind == "claude":
+        proc = _find_pane_agent_proc(pane_id, "claude")
+        sid = _claude_session_from_pane(pane_id)
+        return proc, sid
+    proc = _find_pane_agent_proc(pane_id, "agy")
+    sid = _agy_session_from_pid(proc.get("pid")) if proc else None
+    return proc, sid
+
+
+def capture_super_session(pane_id=None, wait_sec=0.0, via="", kind=None, model=None, effort=None):
+    """读 super pane 里 agy/claude 进程持有的会话，和记录不同就记下；读不到不动记录。"""
+    live_agent = None
+    if pane_id is None or kind is None:
+        try:
+            live_agent = live_agents().get(SUPER_AGENT_NAME)
+        except HerdrError:
+            live_agent = None
+    if pane_id is None:
+        pane_id = live_agent.get("pane_id") if live_agent else None
+    if not pane_id:
+        return None
+    resolved_kind = str(kind or (live_agent.get("agent") if live_agent else "") or "").strip().lower()
+    if resolved_kind not in ("agy", "claude"):
+        if _find_pane_agent_proc(pane_id, "claude"):
+            resolved_kind = "claude"
+        else:
+            resolved_kind = "agy"
+
+    deadline = time.monotonic() + max(0.0, float(wait_sec))
+    proc = None
+    sid = None
+    while True:
+        proc, sid = _inspect_super_pane(pane_id, resolved_kind)
+        if sid or time.monotonic() >= deadline:
+            break
+        time.sleep(SESSION_CAPTURE_POLL)
+    if not sid:
+        return None
+
+    prev = read_super_session_info()
+    argv = (proc or {}).get("argv") or []
+    argv_model = _flag_value_from_argv(argv, ("--model", "-m"))
+    argv_effort = _flag_value_from_argv(argv, ("--effort",))
+    scfg = _current_super_cfg()
+    cfg_kind = str(scfg.get("kind") or "agy").strip().lower()
+
+    if model is not None:
+        eff_model = str(model).strip()
+    elif argv_model:
+        eff_model = argv_model
+    elif prev and prev["kind"] == resolved_kind and prev.get("model"):
+        eff_model = prev["model"]
+    elif cfg_kind == resolved_kind:
+        eff_model = str(scfg.get("model") or "").strip()
+    else:
+        eff_model = ""
+
+    if effort is not None:
+        eff_effort = str(effort).strip()
+    elif argv_effort:
+        eff_effort = argv_effort
+    elif argv_model:
+        eff_effort = ""
+    elif prev and prev["kind"] == resolved_kind:
+        eff_effort = prev.get("effort") or ""
+    elif cfg_kind == resolved_kind:
+        eff_effort = str(scfg.get("effort") or "").strip()
+    else:
+        eff_effort = ""
+
+    changed = (
+        prev is None
+        or prev["session_id"] != sid
+        or prev["kind"] != resolved_kind
+        or prev["model"] != eff_model
+        or prev["effort"] != eff_effort
+        or prev["pane_id"] != str(pane_id or "")
+    )
+    if changed:
+        write_super_session(sid, pane_id, via, kind=resolved_kind, model=eff_model, effort=eff_effort)
+    return sid
+
+
+def _super_pane(exclude_pane=None):
+    """给 Super 用的 pane：super 工作区里空着的就用，没有就新开一个标签页，连工作区都没有就建一个。"""
+    panes = _find_super_workspace_panes()
+    free = [
+        p for p in panes
+        if not p.get("agent") and p.get("cwd") == SUPER and p.get("pane_id") != exclude_pane
+    ]
+    if free:
+        return free[0]["pane_id"]
+    if panes:
+        return new_tab(panes[0]["workspace_id"], SUPER, "Super")
+    r = herdr("workspace", "create", "--cwd", SUPER, "--label", SUPER_AGENT_NAME, "--no-focus")["result"]
+    herdr("tab", "rename", r["tab"]["tab_id"], "Super")
+    return r["root_pane"]["pane_id"]
+
+
+def _exec_super_here(pane, resume_sid=None, kind=None, model=None, effort=None):
+    """在要用的这个 pane 里直接运行 team up：herdr 没法往正忙着的 pane 里起 agent，
+    所以就地 exec 成目标 CLI，再让一个后台小进程等它就绪后改名、登记、记下会话。不返回。"""
+    role = "super-claude" if kind == "claude" else ("super-agy" if kind == "agy" else "super")
+    prof_kind, default_model, extra = _profile(role)
+    use_model = model or default_model
+    herdr("pane", "rename", pane, "Super")
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "_adopt", pane],
+                     start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    os.chdir(SUPER)
+    argv = [prof_kind, "--model", use_model, *extra]
+    if effort:
+        argv += ["--effort", effort]
+    if prof_kind == "claude":
+        argv += ["-n", "Super"]
+    if resume_sid:
+        argv += ["--resume", resume_sid]
+    os.execvp(prof_kind, argv)
+
+
+def _super_profile_snapshot(kind="", model="", effort="", pane_id="", session_id=""):
+    return {
+        "kind": str(kind or ""),
+        "model": str(model or ""),
+        "effort": str(effort or ""),
+        "pane_id": str(pane_id or ""),
+        "session_id": str(session_id or ""),
+    }
+
+
+def up(fresh=False, kind=None, model=None, effort=None, replace=False, json_out=False):
+    scfg = _current_super_cfg()
+    cfg_kind = str(scfg.get("kind") or "agy").strip().lower()
+    if cfg_kind not in ("agy", "claude"):
+        cfg_kind = "agy"
+
+    if kind is not None:
+        target_kind = str(kind).strip().lower()
+        if target_kind not in ("agy", "claude"):
+            sys.exit(f"kind 只能是 agy / claude（收到：{kind}）")
+    else:
+        target_kind = cfg_kind
+
+    if model is not None and str(model).strip():
+        target_model = str(model).strip()
+    else:
+        target_model = _default_super_model(scfg, target_kind)
+
+    if effort is not None:
+        target_effort = str(effort).strip()
+    elif cfg_kind == target_kind:
+        target_effort = str(scfg.get("effort") or "").strip()
+    else:
+        target_effort = ""
+
+    override_cfg = (
+        kind is not None
+        or (model is not None and bool(str(model).strip()))
+        or effort is not None
+    )
+
+    agents = live_agents()
+    live_super = agents.get(SUPER_AGENT_NAME)
+    saved_info = read_super_session_info()
+
+    live_kind = ""
+    if live_super:
+        lk = str(live_super.get("agent") or "").strip().lower()
+        if lk in ("agy", "claude"):
+            live_kind = lk
+
+    if live_super and not replace:
+        pane = live_super["pane_id"]
+        sid = capture_super_session(pane, via="up", kind=(live_kind or None))
+        cur_info = read_super_session_info()
+        proc, _ = _inspect_super_pane(pane, live_kind or (cur_info["kind"] if cur_info else cfg_kind))
+        argv = (proc or {}).get("argv") or []
+        eff_kind = live_kind or (cur_info["kind"] if cur_info else cfg_kind)
+        eff_model = (
+            _flag_value_from_argv(argv, ("--model", "-m"))
+            or (cur_info["model"] if cur_info and cur_info["kind"] == eff_kind and cur_info.get("model") else "")
+            or (str(scfg.get("model") or "").strip() if cfg_kind == eff_kind else "")
+        )
+        eff_effort = (
+            _flag_value_from_argv(argv, ("--effort",))
+            or ("" if _flag_value_from_argv(argv, ("--model", "-m")) else (
+                cur_info["effort"] if cur_info and cur_info["kind"] == eff_kind else (
+                    str(scfg.get("effort") or "").strip() if cfg_kind == eff_kind else ""
+                )
+            ))
+        )
+        hint = f"；--fresh 只在新起 Super 时生效，要换新会话先 team down {SUPER_AGENT_NAME}" if fresh else ""
+        msg = f"{SUPER_AGENT_NAME} 已在 {pane}" + (f"（会话 {sid[:8]}）" if sid else "") + hint
+        if json_out:
+            cur = _super_profile_snapshot(
+                kind=eff_kind,
+                model=eff_model,
+                effort=eff_effort,
+                pane_id=pane,
+                session_id=(sid or (cur_info["session_id"] if cur_info and cur_info["kind"] == eff_kind else "")),
+            )
+            print(json.dumps({
+                "ok": True,
+                "action": "already_running",
+                "forced_fresh": False,
+                "fresh": False,
+                "resumed": False,
+                "previous": dict(cur),
+                "current": cur,
+                "message": msg,
+            }, ensure_ascii=False))
+        else:
+            print(msg)
+        return
+
+    prev_kind = live_kind or (saved_info["kind"] if saved_info else "")
+    forced_fresh = bool(prev_kind and target_kind != prev_kind)
+    effective_fresh = bool(fresh or forced_fresh)
+
+    was_alive = bool(live_super)
+    prev_pane = ""
+    prev_model = ""
+    prev_effort = ""
+    prev_sid = ""
+    if live_super:
+        prev_pane = str(live_super.get("pane_id") or "")
+        inspect_kind = live_kind or (saved_info["kind"] if saved_info else cfg_kind)
+        proc, peek_sid = _inspect_super_pane(prev_pane, inspect_kind)
+        argv = (proc or {}).get("argv") or []
+        argv_model = _flag_value_from_argv(argv, ("--model", "-m"))
+        argv_effort = _flag_value_from_argv(argv, ("--effort",))
+        prev_model = (
+            argv_model
+            or (saved_info["model"] if saved_info and saved_info["kind"] == inspect_kind and saved_info.get("model") else "")
+            or (str(scfg.get("model") or "").strip() if cfg_kind == inspect_kind else "")
+        )
+        prev_effort = (
+            argv_effort
+            or ("" if argv_model else (
+                saved_info["effort"] if saved_info and saved_info["kind"] == inspect_kind else (
+                    str(scfg.get("effort") or "").strip() if cfg_kind == inspect_kind else ""
+                )
+            ))
+        )
+        prev_sid = peek_sid or (saved_info["session_id"] if saved_info and saved_info["kind"] == inspect_kind else "")
+        if not effective_fresh:
+            cap_sid = capture_super_session(prev_pane, via="switch", kind=inspect_kind)
+            if cap_sid:
+                prev_sid = cap_sid
+        close_pane_by_name(SUPER_AGENT_NAME)
+    elif saved_info:
+        prev_pane = saved_info.get("pane_id") or ""
+        prev_model = saved_info.get("model") or ""
+        prev_effort = saved_info.get("effort") or ""
+        prev_sid = saved_info.get("session_id") or ""
+
+    previous = _super_profile_snapshot(
+        kind=prev_kind,
+        model=prev_model,
+        effort=prev_effort,
+        pane_id=prev_pane,
+        session_id=prev_sid,
+    )
+
+    saved = None
+    if effective_fresh:
+        clear_super_session()
+    else:
+        saved_info = read_super_session_info()
+        if saved_info:
+            if saved_info["kind"] != target_kind:
+                forced_fresh = True
+                effective_fresh = True
+                clear_super_session()
+            else:
+                saved = saved_info["session_id"]
+                if _local_session_missing(target_kind, saved):
+                    sys.stderr.write(f"上次的 Super 会话 {saved[:8]} 本地已不在，改为新开会话\n")
+                    clear_super_session()
+                    saved = None
+
+    pane = _super_pane(exclude_pane=(os.environ.get("HERDR_PANE_ID") if json_out else None))
+    if not json_out and pane == os.environ.get("HERDR_PANE_ID"):
+        if override_cfg:
+            super_config.save_super_runtime_config(target_kind, target_model, target_effort, super_home=SUPER)
+        _exec_super_here(pane, saved, kind=target_kind, model=target_model, effort=(target_effort or None))
+
+    if target_kind == "claude":
+        role = "super-claude"
+    elif cfg_kind != "agy":
+        role = "super-agy"
+    else:
+        role = "super"
+
+    resumed = False
+    out = None
+    sid = None
+    if saved:
+        try:
+            out = spawn(
+                role, SUPER_AGENT_NAME, SUPER, "Super",
+                pane=pane, model=target_model, effort=(target_effort or None),
+                quiet=True, extra_args=["--resume", saved], resume_mode=True,
+            )
+            if not wait_interactive(SUPER_AGENT_NAME, resume_mode=True) and _agent_info(SUPER_AGENT_NAME) is None:
+                raise ResumeFailedError(f"{SUPER_AGENT_NAME} 续接后进程已退出")
+            _verify_resumed_session(target_kind, SUPER_AGENT_NAME, out["pane_id"], saved)
+            write_super_session(
+                saved, out["pane_id"], "up",
+                kind=target_kind, model=target_model, effort=target_effort,
+            )
+            resumed = True
+            sid = saved
+        except ResumeFailedError as e:
+            sys.stderr.write(f"续接上次的 Super 会话 {saved[:8]} 失败（{e}），改为新开会话\n")
+            clear_super_session()
+            _close_pane_safe(SUPER_AGENT_NAME, pane)
+            pane = _super_pane(exclude_pane=(os.environ.get("HERDR_PANE_ID") if json_out else None))
+            saved = None
+
+    if not resumed:
+        new_claude_sid = str(uuid.uuid4()) if target_kind == "claude" else None
+        extra_args = ["--session-id", new_claude_sid] if new_claude_sid else None
+        out = spawn(
+            role, SUPER_AGENT_NAME, SUPER, "Super",
+            pane=pane, model=target_model, effort=(target_effort or None),
+            quiet=True, extra_args=extra_args,
+        )
+        sid = capture_super_session(
+            out["pane_id"], wait_sec=SESSION_CAPTURE_WAIT, via="up",
+            kind=target_kind, model=target_model, effort=target_effort,
+        )
+        if not sid and new_claude_sid:
+            sid = new_claude_sid
+            write_super_session(
+                sid, out["pane_id"], "up",
+                kind=target_kind, model=target_model, effort=target_effort,
+            )
+
+    if override_cfg:
+        super_config.save_super_runtime_config(target_kind, target_model, target_effort, super_home=SUPER)
+        if not isinstance(CFG.get("super"), dict):
+            CFG["super"] = {}
+        CFG["super"]["kind"] = target_kind
+        CFG["super"]["model"] = target_model
+        CFG["super"]["effort"] = target_effort
+
+    if resumed:
+        msg = f"Super 已续回上次会话 {sid[:8]}（{out['pane_id']}）。去 super 工作区的「Super」pane 里说话。"
+    else:
+        msg = f"Super 就位（新会话{' ' + sid[:8] if sid else ''} · {out['pane_id']}）。去 super 工作区的「Super」pane 里说话。"
+
+    if json_out:
+        if was_alive and replace:
+            action = "switched"
+        elif forced_fresh:
+            action = "switched"
+        elif resumed:
+            action = "resumed"
+        else:
+            action = "started"
+        current = _super_profile_snapshot(
+            kind=target_kind,
+            model=target_model,
+            effort=target_effort,
+            pane_id=out["pane_id"],
+            session_id=(sid or ""),
+        )
+        print(json.dumps({
+            "ok": True,
+            "action": action,
+            "forced_fresh": forced_fresh,
+            "fresh": not resumed,
+            "resumed": resumed,
+            "previous": previous,
+            "current": current,
+            "message": msg,
+        }, ensure_ascii=False))
+    else:
+        print(msg)
+
+
+def adopt(pane):
+    """team up 就地 exec 之后，在后台等 agent 出现，给它起名 super、登记并记下会话。"""
+    for _ in range(90):
+        time.sleep(1)
+        try:
+            a = herdr("agent", "get", pane)["result"]["agent"]
+        except HerdrError:
+            continue
+        if a.get("agent") and a.get("agent_status") in ("idle", "done"):
+            herdr("agent", "rename", pane, SUPER_AGENT_NAME)
+            info = herdr("pane", "get", pane)["result"]["pane"]
+            os.makedirs(os.path.dirname(os.path.abspath(REGISTRY)), exist_ok=True)
+            with open(REGISTRY, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"name": SUPER_AGENT_NAME, "role": "super",
+                                    "pane_id": pane, "tab_id": info["tab_id"], "workspace_id": info["workspace_id"],
+                                    "cwd": SUPER, "label": "Super", "at": time.strftime("%Y-%m-%d %H:%M:%S")},
+                                   ensure_ascii=False) + "\n")
+            capture_super_session(pane, wait_sec=SESSION_CAPTURE_WAIT, via="adopt", kind=a.get("agent"))
+            return
+
+
+SEP_RE = re.compile(r"^\s*[─━-]{20,}\s*$")
+AGY_STATS_RE = re.compile(r"^\s*[\d.]+[kKmM]?\s+in\s*\|\s*[\d.]+[kKmM]?\s+out\b")
+TOOL_LINE_RE = re.compile(r"^\s*[●⎿]\s+")
+
+SUPER_SAFE_WAIT_SEC = float(os.environ.get("TEAM_SUPER_SAFE_WAIT", "180"))
+SUPER_SAFE_POLL_SEC = float(os.environ.get("TEAM_SUPER_SAFE_POLL", "1.5"))
+SUPER_SAFE_SETTLE_SEC = float(os.environ.get("TEAM_SUPER_SAFE_SETTLE", "0.5"))
+ASK_FALLBACK_LINES = 140
+
+
+def _agent_status(name):
+    """查询指定 agent 状态；不存在或异常返回 None。"""
+    try:
+        res = herdr("agent", "get", name)
+    except HerdrError:
+        return None
+    if isinstance(res, dict) and isinstance(res.get("result"), dict):
+        st = (res["result"].get("agent") or {}).get("agent_status")
+        if st:
+            return st
+    try:
+        info = live_agents().get(name)
+        if info:
+            return info.get("agent_status")
+    except HerdrError:
+        pass
+    return None
+
+
+def safe_prompt_super(text, *, wait=False, timeout=None, max_wait=None, poll=None, settle=None, on_send=None):
+    """公共安全投递到 super：串行加锁，等 super 空闲（idle/done）再发 prompt，不在它干活时插话。
+
+    on_send() 在确定要发、真正发出之前调用（还在投递锁里），用来先切好当前工作 Thread。
+    返回 (ok, reason)：ok=True 时已投递；ok=False 时 reason 为 offline / blocked / timeout_<最后看到的状态>（如 timeout_working）。
+    """
+    limit = SUPER_SAFE_WAIT_SEC if max_wait is None else float(max_wait)
+    poll_sec = SUPER_SAFE_POLL_SEC if poll is None else float(poll)
+    settle_sec = SUPER_SAFE_SETTLE_SEC if settle is None else float(settle)
+    deadline = time.monotonic() + max(0.0, limit)
+    lock_path = super_config.prompt_lock_file(SUPER)
+    lock_dir = os.path.dirname(os.path.abspath(lock_path))
+    last_reason = "busy"
+
+    while True:
+        st = _agent_status(SUPER_AGENT_NAME)
+        if st is None:
+            return False, "offline"
+        if st == "blocked":
+            return False, "blocked"
+        if st in ("idle", "done"):
+            os.makedirs(lock_dir, exist_ok=True)
+            lock = open(lock_path, "w")
+            acquired = False
+            try:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                except BlockingIOError:
+                    last_reason = "busy"
+                if acquired:
+                    st2 = _agent_status(SUPER_AGENT_NAME)
+                    if st2 is None:
+                        return False, "offline"
+                    if st2 == "blocked":
+                        return False, "blocked"
+                    if st2 in ("idle", "done"):
+                        if on_send is not None:
+                            on_send()
+                        args = ["agent", "prompt", SUPER_AGENT_NAME, text]
+                        if wait:
+                            args.append("--wait")
+                            if timeout:
+                                args += ["--timeout", str(timeout)]
+                        herdr(*args)
+                        if not wait and settle_sec > 0:
+                            time.sleep(settle_sec)
+                        return True, "ok"
+                    last_reason = st2 or "busy"
+            finally:
+                if acquired:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                lock.close()
+        else:
+            last_reason = st or "busy"
+
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False, f"timeout_{last_reason}"
+        time.sleep(min(poll_sec, rem))
+
+
+def extract_reply_with_anchor(screen, sent):
+    """从屏幕截出“发出去的那条消息”之后、底部输入框之前的纯回复正文，返回 (reply, found_anchor)。"""
+    lines = screen.splitlines()
+    seps = [i for i, l in enumerate(lines) if SEP_RE.match(l)]
+    if len(seps) >= 2:
+        lines = lines[:seps[-2]]
+
+    sent_lines = [l.strip() for l in sent.strip().splitlines() if l.strip()]
+    first_needle = sent_lines[0][:12] if sent_lines else ""
+    last_needle = sent_lines[-1][:16] if sent_lines else ""
+
+    if not first_needle:
+        return "\n".join(lines[-120:]).strip(), True
+
+    start = max((i for i, l in enumerate(lines) if first_needle in l), default=None)
+    if start is None:
+        return "\n".join(lines[-120:]).strip(), False
+
+    j = start + 1
+    if len(sent_lines) > 1 and last_needle:
+        after_last = max((i for i in range(start, len(lines)) if last_needle in lines[i]), default=None)
+        if after_last is not None:
+            j = after_last + 1
+
+    compact = re.sub(r"\s", "", sent)
+    while j < len(lines) and lines[j].strip() and re.sub(r"\s", "", lines[j]) in compact:
+        j += 1  # 跳过 TUI 折行后剩下的消息回显
+
+    body = lines[j:]
+    stats_idxs = [i for i, l in enumerate(body) if AGY_STATS_RE.match(l)]
+    if stats_idxs:
+        body = body[stats_idxs[0] + 1:]
+        cleaned = []
+        in_tool_header = False
+        for l in body:
+            if AGY_STATS_RE.match(l):
+                in_tool_header = False
+                continue
+            if TOOL_LINE_RE.match(l):
+                in_tool_header = ("(ctrl+o to expand)" not in l) and l.lstrip().startswith("●")
+                continue
+            if in_tool_header:
+                if "(ctrl+o to expand)" in l or not l.strip():
+                    in_tool_header = False
+                continue
+            cleaned.append(l)
+        body = cleaned
+
+    non_empty = [l for l in body if l.strip()]
+    if non_empty and all(l.startswith("  ") for l in non_empty):
+        body = [l[2:] if l.startswith("  ") else l for l in body]
+    return "\n".join(body).strip(), True
+
+
+def extract_reply(screen, sent):
+    """从屏幕里截出“发出去的那条消息”之后、底部输入框之前的纯回复正文。"""
+    return extract_reply_with_anchor(screen, sent)[0]
+
+
+def ask(name, text, timeout=None, no_read=False):
+    text = read_text(text)
+    if name == SUPER_AGENT_NAME:
+        ok, reason = safe_prompt_super(text, wait=True, timeout=timeout)
+        if not ok:
+            if reason == "blocked":
+                peek(name)
+                sys.exit(2)
+            if reason == "offline":
+                sys.exit(f"{name} 当前不在线")
+            sys.exit(f"{name} 一直在忙，等待超时未打断（{reason}）")
+    else:
+        st = _agent_status(name)
+        if st is None:
+            sys.exit(f"{name} 当前不在线")
+        if st == "working":
+            sys.exit(f"{name} 正在干活，先别插话（等它停下再发，或用 herdr agent wait {name}）")
+        if st == "blocked":
+            peek(name)
+            sys.exit(2)
+        args = ["agent", "prompt", name, text, "--wait"]
+        if timeout:
+            args += ["--timeout", str(timeout)]
+        herdr(*args)
+    st = _agent_status(name)
+    if not no_read:
+        visible = herdr("agent", "read", name, "--source", "visible")
+        reply, found_anchor = extract_reply_with_anchor(visible if isinstance(visible, str) else "", text)
+        if not found_anchor:
+            screen = herdr("agent", "read", name, "--source", "recent-unwrapped", "--lines", str(ASK_FALLBACK_LINES))
+            reply = extract_reply(screen if isinstance(screen, str) else "", text)
+        print(reply)
+    if st == "blocked":
+        sys.stderr.write(f"\n[{name} 停在审批/提问框上，需要处理]\n")
+        sys.exit(2)
+
+
+def read_text(text):
+    if text.startswith("@") and os.path.isfile(text[1:]):
+        with open(text[1:], encoding="utf-8") as f:
+            return f.read()
+    return text
+
+
+def job(name, text, cwd=None, model=None, effort=None, schema=None, timeout=0):
+    if not NAME_RE.match(name):
+        sys.exit(f"名字不合法：{name}")
+    os.makedirs(JOBS, exist_ok=True)
+    meta_path, log_path = f"{JOBS}/{name}.json", f"{JOBS}/{name}.log.jsonl"
+    lock = open(f"{JOBS}/{name}.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(f"{name} 上一轮还没跑完")
+    meta = {}
+    if os.path.exists(meta_path):
+        with open(meta_path, encoding="utf-8") as f:
+            meta = json.load(f)
+    cwd = os.path.abspath(os.path.expanduser(cwd or meta.get("cwd") or ""))
+    if not cwd or not os.path.isdir(cwd):
+        sys.exit("第一次跑 job 要给 --cwd（一个存在的目录）")
+    model = model or meta.get("model") or JOB_DEFAULT_MODEL
+    prompt = read_text(text)
+    cmd = ["agy"]
+    if meta.get("conversation_id"):
+        cmd += ["-r", meta["conversation_id"]]
+    cmd += ["-p", prompt, "--model", model, "--output-format", "json",
+            "--dangerously-skip-permissions", "--add-dir", SUPER, "--print-timeout", f"{timeout}s"]
+    if effort:
+        cmd += ["--effort", effort]
+    if schema:
+        cmd += ["--json-schema", schema]
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    out = next((l for l in reversed(p.stdout.splitlines()) if l.startswith("{")), None)
+    if not out:
+        sys.exit(f"agy 没有返回 JSON（退出码 {p.returncode}）：\n{p.stdout[-2000:]}\n{p.stderr[-2000:]}")
+    r = json.loads(out)
+    meta.update({"name": name, "cwd": cwd, "model": model,
+                 "conversation_id": r.get("conversation_id") or meta.get("conversation_id"),
+                 "turns": meta.get("turns", 0) + 1, "status": r.get("status"),
+                 "at": time.strftime("%Y-%m-%d %H:%M:%S")})
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=1)
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"at": meta["at"], "prompt": cmd[cmd.index("-p") + 1], **r}, ensure_ascii=False) + "\n")
+    resp = r.get("response")
+    print(resp if isinstance(resp, str) else json.dumps(resp, ensure_ascii=False, indent=1))
+    u = r.get("usage") or {}
+    sys.stdout.flush()
+    sys.stderr.write(f"\n[job {name} · 第{meta['turns']}轮 · {r.get('status')} · "
+                     f"{r.get('duration_seconds', 0):.0f}s · {u.get('total_tokens', '?')} tokens]\n")
+    if r.get("status") != "SUCCESS":
+        sys.exit(1)
+
+
+# ---------------------------------------------------------------- 档位
+
+def resolve_level(kind="agy", level=None, model=None, effort=None):
+    """返回 (level, model, effort)。只有 deep（默认）和 fast；旧的 std 按 deep 处理。"""
+    level = (level or DEFAULT_LEVEL).lower()
+    if level in LEVEL_ALIASES:
+        sys.stderr.write(f"提示：档位 {level} 已并入 {LEVEL_ALIASES[level]}\n")
+        level = LEVEL_ALIASES[level]
+    if level not in LEVELS:
+        sys.exit(f"level 只能是：{' / '.join(LEVELS)}")
+    if kind not in LEVELS[level]:
+        sys.exit(f"kind 只能是：{' / '.join(LEVELS[level])}")
+    default_model, default_effort = LEVELS[level][kind]
+    resolved_effort = (str(effort).strip() or None) if effort is not None else default_effort
+    return level, model or default_model, resolved_effort
+
+
+# ---------------------------------------------------------------- 时间
+
+
+def now():
+    return time.strftime("%Y-%m-%d %H:%M")
+
+
+def now_sec():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _parse_time(s):
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return time.mktime(time.strptime(s, fmt))
+        except (TypeError, ValueError):
+            continue
+    try:  # 看板的 updated_at 是 ISO 8601
+        return datetime.datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------- Thread（tNNN，兼容旧 th-NNN）：看板条目 = 执行单元
+
+TID_RE = re.compile(r"^(?:th-?|t)(\d+)$", re.I)
+
+
+def is_tid(x):
+    return bool(TID_RE.match(x or ""))
+
+
+def norm_tid(tid):
+    m = TID_RE.match(tid or "")
+    if not m:
+        sys.exit(f"Thread 编号不对：{tid}（应该像 t001）")
+    return f"t{int(m.group(1)):03d}"
+
+
+def _tdir(tid):
+    return f"{THREADS_DIR}/{tid}.d"
+
+
+def _live_pane_name(tid, bmeta=None, live=None):
+    """在 herdr 活跃 agent 中定位该 Thread 对应的 pane 名（优先 tid，兼容迁移期仍挂着旧名 th-NNN 的活跃 pane）。"""
+    agents = live_agents() if live is None else live
+    if tid in agents:
+        return tid
+    meta = bmeta if isinstance(bmeta, dict) else {}
+    pane = str(meta.get("pane") or "").strip()
+    if pane and pane in agents:
+        return pane
+    pane_id = str(meta.get("pane_id") or "").strip()
+    if pane_id:
+        for name, info in agents.items():
+            if info.get("pane_id") == pane_id:
+                return name
+    m = TID_RE.match(tid or "")
+    if m:
+        legacy = f"th-{int(m.group(1)):03d}"
+        if legacy in agents:
+            return legacy
+    return None
+
+
+_PANEL_MOD = None
+
+
+def _panel():
+    """复用 bin/panel 的加锁读写（同一把 threads.json.lock，原子替换，未知字段原样保留）。"""
+    global _PANEL_MOD
+    if _PANEL_MOD is None:
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("super_panel_for_team", PANEL_BIN)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        _PANEL_MOD = mod
+    return _PANEL_MOD
+
+
+def _read_board():
+    p = _panel()
+    path = p.threads_file_path()
+    with p.store_lock(path, exclusive=False):
+        return p.read_store_unlocked(path)
+
+
+def board_thread(tid):
+    return _panel().find_thread(_read_board(), tid)
+
+
+def update_board_thread(tid, meta_patch=None, working=None, touch=True):
+    """只改 meta 和「进行中」（working 给了才改），其余字段（消息、草稿）不动。
+    当 working=True 且 Thread 当前为 done 时，同步清掉 done 并刷新 updated_at（done → active 跃迁）；
+    其余情况 touch=False 时不动 updated_at（看板排序不跟着变）。
+    meta_patch 也可以是「当前 meta -> 补丁」的函数，在锁里按最新的值算。"""
+    p = _panel()
+    path = p.threads_file_path()
+    with p.store_lock(path, exclusive=True):
+        store = p.read_store_unlocked(path)
+        th = p.find_thread(store, tid)
+        if th is None:
+            return None
+        p.apply_meta(th, (meta_patch(_thread_meta(th)) if callable(meta_patch) else meta_patch) or {})
+        reactivated = False
+        if working is not None:
+            want_working = bool(working)
+            th["working"] = want_working
+            if want_working and th.get("done") is True:
+                th["done"] = False
+                reactivated = True
+        if touch or reactivated:
+            th["updated_at"] = p.now_iso()
+        p.write_store_atomic_unlocked(path, store)
+    return th
+
+
+def _build_dispatch_msg_meta(action, kind, level, model, effort, cwd, machine, session_id="", resume=False):
+    return {
+        "action": action,
+        "kind": kind,
+        "level": level,
+        "model": model,
+        "effort": effort or "",
+        "cwd": cwd,
+        "machine": machine,
+        "session_id": str(session_id or ""),
+        "resume": bool(resume),
+    }
+
+
+def _record_dispatch_and_update(tid, text, msg_meta, *, meta_patch=None, working=None, touch=True):
+    """原子向 `threads/<tid>.d/messages.json` 追加 `super_to_thread` 并更新 `state/threads.json` 索引与 meta。"""
+    p = _panel()
+    path = p.threads_file_path()
+    with thread_store.store_lock(path, exclusive=True):
+        store = thread_store.read_store_unlocked(path)
+        th = thread_store.find_thread(store, tid)
+        if th is None:
+            return None, None
+        msg = thread_store.append_message_locked(
+            store,
+            th,
+            path,
+            role="super_to_thread",
+            text=text,
+            msg_meta=msg_meta,
+            threads_dir=THREADS_DIR,
+        )
+        if meta_patch is not None:
+            patch = meta_patch(_thread_meta(th)) if callable(meta_patch) else meta_patch
+            thread_store.apply_meta(th, patch or {})
+        reactivated = False
+        if working is not None:
+            want_working = bool(working)
+            th["working"] = want_working
+            if want_working and th.get("done") is True:
+                th["done"] = False
+                reactivated = True
+        if touch or reactivated:
+            th["updated_at"] = thread_store.now_iso()
+        thread_store.write_store_atomic_unlocked(path, store)
+    return th, msg
+
+
+def _update_agy_post_start_fenced(tid, run_id, *, pid=None, pid_token="", init_cid="", cwd="", finished=False):
+    """启动后按 run_id 围栏补写 worker_pid / session_id，不覆盖已结束或已换轮的状态。"""
+    p = _panel()
+    path = p.threads_file_path()
+    if not os.path.exists(path):
+        return
+    with thread_store.store_lock(path, exclusive=True):
+        store = thread_store.read_store_unlocked(path)
+        th = thread_store.find_thread(store, tid)
+        if th is None:
+            return
+        meta = _thread_meta(th)
+        if run_id and meta.get("run_id") and meta.get("run_id") != run_id:
+            return
+        patch = {}
+        if not finished and pid and meta.get("run_state") in ("working", "open"):
+            patch["worker_pid"] = int(pid)
+            if pid_token:
+                patch["worker_pid_token"] = str(pid_token)
+        norm_cid = str(init_cid or "").strip().lower()
+        if norm_cid and meta.get("session_id") != norm_cid:
+            patch["session_id"] = norm_cid
+            patch["session_kind"] = "agy"
+            if cwd:
+                patch["session_cwd"] = cwd
+        if patch:
+            thread_store.apply_meta(th, patch)
+            thread_store.write_store_atomic_unlocked(path, store)
+
+
+def _thread_meta(th):
+    meta = (th or {}).get("meta")
+    return meta if isinstance(meta, dict) else {}
+
+
+def _thread_header(tid, cfg, title):
+    title = " ".join(str(title or "").split()) or "（无标题）"
+    lines = [f"{tid}：{title}"]
+    if cfg.get("machine") and not _is_local_machine(cfg["machine"]):
+        lines.append(f"远端：{cfg['machine']}:{cfg['cwd']}（经 ssh {cfg['machine']} 操作）")
+    lines.append(f"产出目录：{_tdir(tid)}/")
+    return "\n".join(lines)
+
+
+def _thread_first_prompt(tid, cfg, th, prompt, note=""):
+    """新窗或 --resume 续接后的首条消息：极简头 + （仅 agy+deep）一句 run_workflow 提示 + 任务正文。"""
+    parts = [_thread_header(tid, cfg, th.get("title", ""))]
+    if cfg["kind"] == "agy" and cfg["level"] == "deep" and RUN_WORKFLOW_HINT:
+        parts.append(RUN_WORKFLOW_HINT)
+    if note:
+        parts.append(note)
+    task = (prompt or "").strip()
+    if task:
+        parts.append(task)
+    return "\n\n".join(parts)
+
+
+def _thread_followup(tid, prompt):
+    """热窗不变直接追问：新指令原文投递。"""
+    text = (prompt or "").strip()
+    return text or f"继续推进 {tid}。"
+
+
+RESUME_LOST_NOTE = "（原会话续不上，这是新会话；之前的产出和完整消息记录 messages.json 在产出目录里。）"
+
+
+SCREEN_TAIL = 15
+BOOT_RE = re.compile(r"\b(Loading|Initializing|Starting|Connecting|Authenticating|Signing in|Updating|Booting)\b[^\n]*(\.\.\.|…)", re.I)
+EMPTY_CTX_RE = re.compile(r"\bctx\s+0(?:\.0+)?%")
+RUN_READY_WAIT = float(os.environ.get("TEAM_RUN_READY_WAIT", "90"))
+RUN_VERIFY_WAIT = float(os.environ.get("TEAM_RUN_VERIFY_WAIT", "12"))
+RUN_POLL = float(os.environ.get("TEAM_RUN_POLL", "1.0"))
+
+
+def _agent_info(name):
+    try:
+        return herdr("agent", "get", name)["result"]["agent"]
+    except (HerdrError, KeyError, TypeError):
+        return None
+
+
+def _visible(name, lines=SCREEN_TAIL):
+    try:
+        out = herdr("agent", "read", name, "--source", "visible", "--lines", str(lines))
+    except HerdrError:
+        return ""
+    return out if isinstance(out, str) else ""
+
+
+def wait_interactive(name, seconds=None, resume_mode=False):
+    """等到 agent 真能收输入：interactive_ready、状态 idle/done、屏幕不在启动/信任提示上。"""
+    deadline = time.monotonic() + (RUN_READY_WAIT if seconds is None else seconds)
+    while True:
+        a = _agent_info(name)
+        if resume_mode and a is None:
+            raise ResumeFailedError(f"{name} 进程已退出")
+        st = a.get("agent_status") if a else None
+        if a and st in ("idle", "done", "blocked"):
+            screen = _visible(name, 30)
+            if resume_mode and RESUME_FAIL_RE.search(screen):
+                raise ResumeFailedError("终端提示旧会话不存在")
+            if TRUST_RE.search(screen):
+                keys = keys_to_yes(screen)
+                if keys:
+                    herdr("agent", "send-keys", name, *keys)
+            elif st in ("idle", "done") and a.get("interactive_ready", True):
+                if screen.strip() and not BOOT_RE.search("\n".join(screen.splitlines()[-SCREEN_TAIL:])):
+                    return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(RUN_POLL)
+
+
+def _input_box_seps(lines):
+    """底部输入框上下两条分隔线的行号；底下没有输入框返回 None。"""
+    seps = [i for i, l in enumerate(lines) if SEP_RE.match(l)]
+    if len(seps) < 2 or len(lines) - 1 - seps[-1] > 8:
+        return None
+    return seps[-2], seps[-1]
+
+
+def _input_box(screen):
+    """屏幕最底下输入框（最后两条分隔线之间）的纯文本；底部没有输入框返回 ''。"""
+    lines = screen.rstrip().splitlines()
+    seps = _input_box_seps(lines)
+    return "\n".join(lines[seps[0] + 1:seps[1]]) if seps else ""
+
+
+def _above_input_box(screen):
+    """输入框以上的部分（底下状态栏里的额度倒计时不算动静）；没有输入框就是整屏。"""
+    lines = screen.rstrip().splitlines()
+    seps = _input_box_seps(lines)
+    return "\n".join(lines[:seps[0]] if seps else lines)
+
+
+def _needle(text):
+    for line in text.splitlines():
+        s = line.strip()
+        if s:
+            return s[:16]
+    return ""
+
+
+def deliver_prompt(name, text, retries=1, raise_on_exit=False):
+    """发 prompt 并确认对方真收到了（转为 working，或屏幕上出现回显）。没收到就再发一次。"""
+    needle = _needle(text)
+    for attempt in range(retries + 1):
+        before = _agent_info(name) or {}
+        seq0 = before.get("state_change_seq")
+        screen0 = _visible(name, 40)
+        count0 = screen0.count(needle) if needle else 0
+        herdr("agent", "prompt", name, text)
+        deadline = time.monotonic() + RUN_VERIFY_WAIT
+        while True:
+            a = _agent_info(name)
+            if a is None:
+                if raise_on_exit:
+                    raise ResumeFailedError(f"{name} 在派单过程中退出")
+                sys.exit(f"{name} 在派单过程中退出了，请看它的 pane")
+            st = a.get("agent_status")
+            if st in ("working", "blocked"):
+                return True
+            if seq0 is not None and a.get("state_change_seq") not in (None, seq0) and st == "done":
+                return True
+            screen = _visible(name, 40)
+            if raise_on_exit and RESUME_FAIL_RE.search(screen):
+                raise ResumeFailedError("派单时终端提示旧会话不存在")
+            if TRUST_RE.search(screen):
+                keys = keys_to_yes(screen)
+                if keys:
+                    herdr("agent", "send-keys", name, *keys)
+                break
+            if needle and needle in _input_box(screen):
+                herdr("agent", "send-keys", name, "enter")  # 刚发的话停在输入框里没提交
+            elif needle and screen.count(needle) > count0 and not EMPTY_CTX_RE.search(screen):
+                return True
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(RUN_POLL)
+        if attempt < retries:
+            sys.stderr.write(f"{name} 没接住第一条消息，重发一次\n")
+            wait_interactive(name, seconds=20, resume_mode=raise_on_exit)
+    return False
+
+
+# ---------------------------------------------------------------- 会话 ID 捕获与 --resume 校验
+
+def _pane_process_info(pane_id):
+    if not pane_id:
+        return None
+    try:
+        res = herdr("pane", "process-info", "--pane", pane_id)
+    except (HerdrError, KeyError, TypeError, ValueError):
+        return None
+    if isinstance(res, dict) and isinstance(res.get("result"), dict):
+        return res["result"].get("process_info")
+    return None
+
+
+def _find_pane_agent_proc(pane_id, kind):
+    info = _pane_process_info(pane_id)
+    if not isinstance(info, dict):
+        return None
+    for p in info.get("foreground_processes") or []:
+        name = os.path.basename(str(p.get("name") or ""))
+        argv = p.get("argv") or []
+        cmd0 = os.path.basename(str(argv[0])) if argv else ""
+        if name == kind or cmd0 == kind or (kind == "claude" and cmd0.startswith("claude")):
+            return p
+    return None
+
+
+def _session_id_from_argv(argv, flags=("--resume", "-r", "--session-id", "--conversation")):
+    args = [str(x) for x in (argv or [])]
+    for i, tok in enumerate(args):
+        for flag in flags:
+            if tok == flag and i + 1 < len(args):
+                cand = args[i + 1].strip()
+                if UUID_RE.match(cand):
+                    return cand.lower()
+            elif tok.startswith(flag + "="):
+                cand = tok.split("=", 1)[1].strip()
+                if UUID_RE.match(cand):
+                    return cand.lower()
+    return None
+
+
+def _proc_fd_targets(pid):
+    """Cross-platform open-file inspection via `lib.proc_compat.list_open_files`."""
+    return [(str(idx), path) for idx, path in enumerate(proc_compat.list_open_files(pid))]
+
+
+def _agy_log_path_from_pid(pid):
+    if not pid:
+        return None
+    for _, target in _proc_fd_targets(pid):
+        if AGY_LOG_FILE_RE.search(target) and os.path.isfile(target):
+            return target
+    return None
+
+
+def _agy_session_from_log(log_path):
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return None
+    matches = AGY_LOG_CONV_RE.findall(text)
+    return matches[-1].lower() if matches else None
+
+
+def _agy_log_shows_resume_failure(log_path, expected_sid=None):
+    if not log_path or not os.path.isfile(log_path):
+        return False
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return False
+    m = AGY_LOG_NOT_FOUND_RE.search(text)
+    if m:
+        return expected_sid is None or m.group(1).lower() == expected_sid.lower()
+    return False
+
+
+def _ensure_agy_trusted_workspace(cwd):
+    """把目录预先加入 AGY_HOME/settings.json 的 trustedWorkspaces（仅当 settings.json 已存在时），避免新目录弹窗。"""
+    if not cwd:
+        return
+    norm = os.path.abspath(os.path.expanduser(cwd))
+    if norm != "/":
+        norm = norm.rstrip("/")
+    settings_path = os.path.join(AGY_HOME, "settings.json")
+    if not os.path.isfile(settings_path):
+        return
+    lock_path = f"{settings_path}.lock"
+    try:
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            try:
+                with open(settings_path, encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, ValueError):
+                return
+            if not isinstance(data, dict):
+                return
+            tw = data.get("trustedWorkspaces")
+            if tw is None:
+                tw = []
+            elif not isinstance(tw, list):
+                return
+            norm_list = [os.path.abspath(str(x)).rstrip("/") or "/" for x in tw if isinstance(x, str)]
+            if norm in norm_list:
+                return
+            tw.append(norm)
+            data["trustedWorkspaces"] = tw
+            tmp = f"{settings_path}.{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+            try:
+                os.chmod(tmp, os.stat(settings_path).st_mode & 0o777)
+            except OSError:
+                pass
+            os.replace(tmp, settings_path)
+    except OSError:
+        pass
+
+
+def _agy_session_from_pid(pid, allow_conv_db=True):
+    """从运行中 agy 进程打开的文件精确读取会话 ID（优先 presence/*.lock，其次 cli-*.log，最后唯一 conversations/*.db）。"""
+    if not pid:
+        return None
+    targets = _proc_fd_targets(pid)
+    if not targets:
+        return None
+    log_path = None
+    conv_db_ids = set()
+    for _, target in targets:
+        m = AGY_PRESENCE_RE.search(target)
+        if m:
+            return m.group(1).lower()
+        m = AGY_CONV_DB_RE.search(target)
+        if m:
+            conv_db_ids.add(m.group(1).lower())
+        if log_path is None and AGY_LOG_FILE_RE.search(target):
+            log_path = target
+    if log_path and os.path.isfile(log_path):
+        sid = _agy_session_from_log(log_path)
+        if sid:
+            return sid
+    if allow_conv_db and len(conv_db_ids) == 1:
+        return next(iter(conv_db_ids))
+    return None
+
+
+def _agy_session_from_pid_strict(pid):
+    """仅信任 presence/*.lock 与 cli-*.log，不接受后台 summarize 瞬时打开的 conversations/*.db。"""
+    return _agy_session_from_pid(pid, allow_conv_db=False)
+
+
+def _claude_session_from_pane(pane_id):
+    """从运行中 claude 进程读取 sessionId（优先 ~/.claude/sessions/<pid>.json，兜底 argv）。"""
+    proc = _find_pane_agent_proc(pane_id, "claude")
+    if not proc:
+        return None
+    pid = proc.get("pid")
+    if pid:
+        sess_file = os.path.join(CLAUDE_HOME, "sessions", f"{pid}.json")
+        if os.path.isfile(sess_file):
+            try:
+                with open(sess_file, encoding="utf-8") as f:
+                    data = json.load(f)
+                sid = str(data.get("sessionId") or "").strip()
+                if UUID_RE.match(sid):
+                    return sid.lower()
+            except (OSError, ValueError):
+                pass
+    return _session_id_from_argv(proc.get("argv"), ("--resume", "-r", "--session-id"))
+
+
+def _agy_known_ids():
+    """启动前快照本地已有 agy conversation_id 集合，消除多窗口并发竞态。"""
+    ids = set()
+    for sub, suffix in (("conversations", ".db"), ("presence", ".lock")):
+        d = os.path.join(AGY_HOME, sub)
+        if not os.path.isdir(d):
+            continue
+        try:
+            for fn in os.listdir(d):
+                if fn.endswith(suffix):
+                    stem = fn[:-len(suffix)]
+                    if UUID_RE.match(stem):
+                        ids.add(stem.lower())
+        except OSError:
+            pass
+    brain_dir = os.path.join(AGY_HOME, "brain")
+    if os.path.isdir(brain_dir):
+        try:
+            for fn in os.listdir(brain_dir):
+                if UUID_RE.match(fn):
+                    ids.add(fn.lower())
+        except OSError:
+            pass
+    return ids
+
+
+def _agy_transcript_first_line(conv_id):
+    p = os.path.join(AGY_HOME, "brain", conv_id, ".system_generated", "logs", "transcript.jsonl")
+    if not os.path.isfile(p):
+        return ""
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            return f.readline(8192)
+    except OSError:
+        return ""
+
+
+# 首条消息的头一行写明归属；任务正文里可能还会提到别的 Thread，所以头一行/产出目录说了算。
+HEADER_TID_RE = re.compile(
+    r"(?:你负责 Thread\s+|(?:^|<USER_REQUEST>(?:\r?\n|\\n)))\s*((?:th-|t)\d+)(?=[：:\s]|$)"
+    r"|产出目录[：:]\s*\S*?/threads/((?:th-|t)\d+)\.d/",
+    re.I,
+)
+
+
+def _header_tid(text):
+    m = HEADER_TID_RE.search(text or "")
+    if not m:
+        return None
+    return norm_tid(m.group(1) or m.group(2))
+
+
+def _text_matches_thread(text, tid, prompt_text=""):
+    if not text:
+        return False
+    owner = _header_tid(text)
+    if owner:
+        return owner == tid
+    if f"threads/{tid}.d/" in text or f"Thread {tid}" in text or f"team report {tid}" in text:
+        return True
+    if _text_belongs_to_other_thread(text, tid):
+        return False
+    first = next((l.strip() for l in (prompt_text or "").splitlines() if l.strip()), "")
+    if first and len(first) >= 8 and first[:64] in text:
+        return True
+    return False
+
+
+def _text_belongs_to_other_thread(text, tid):
+    if not text:
+        return False
+    owner = _header_tid(text)
+    if owner:
+        return owner != tid
+    for m in re.finditer(r"(?:Thread\s+|threads/)((?:th-|t)\d+)\b", text, re.I):
+        if norm_tid(m.group(1)) != tid:
+            return True
+    return False
+
+
+def _agy_workspace_matches(workspace_uris, pane_cwd):
+    if not pane_cwd or not workspace_uris:
+        return True
+    norm_cwd = os.path.abspath(pane_cwd).rstrip("/")
+    want_uri = f"file://{norm_cwd}"
+    try:
+        uris = json.loads(workspace_uris) if isinstance(workspace_uris, str) else workspace_uris
+    except ValueError:
+        return norm_cwd in str(workspace_uris)
+    if isinstance(uris, list):
+        if not uris:
+            return True
+        return any(str(u).rstrip("/") == want_uri for u in uris)
+    return norm_cwd in str(workspace_uris)
+
+
+def _claimed_agy_sessions(exclude_tid=None):
+    """收集已被其他 Thread 或 Super 占用的 session_id 集合（全小写）。"""
+    claimed = set()
+    want_excl = norm_tid(exclude_tid) if exclude_tid else None
+    try:
+        store = _read_board()
+        threads = store.get("threads") if isinstance(store, dict) else None
+        if isinstance(threads, list):
+            for th in threads:
+                if not isinstance(th, dict):
+                    continue
+                if want_excl and norm_tid(th.get("id")) == want_excl:
+                    continue
+                sid = str(_thread_meta(th).get("session_id") or "").strip().lower()
+                if UUID_RE.match(sid):
+                    claimed.add(sid)
+    except (OSError, ValueError):
+        pass
+    super_sid = read_super_session()
+    if super_sid:
+        claimed.add(super_sid.lower())
+    return claimed
+
+
+def _agy_summary_workspaces(limit=None):
+    sum_db = os.path.join(AGY_HOME, "conversation_summaries.db")
+    out = {}
+    rows = []
+    if not os.path.isfile(sum_db):
+        return out, rows
+    try:
+        con = sqlite3.connect(f"file:{sum_db}?mode=ro", uri=True, timeout=1.0)
+        try:
+            sql = "SELECT conversation_id, preview, workspace_uris FROM conversation_summaries ORDER BY last_modified_time DESC"
+            if limit:
+                sql += f" LIMIT {int(limit)}"
+            rows = con.execute(sql).fetchall()
+        finally:
+            con.close()
+        for cid_raw, _, ws_uris in rows:
+            cid = str(cid_raw or "").lower()
+            if UUID_RE.match(cid):
+                out[cid] = ws_uris
+    except sqlite3.Error:
+        pass
+    return out, rows
+
+
+def _agy_summary_workspace_uris(cid):
+    sum_db = os.path.join(AGY_HOME, "conversation_summaries.db")
+    if not cid or not os.path.isfile(sum_db):
+        return None
+    try:
+        con = sqlite3.connect(f"file:{sum_db}?mode=ro", uri=True, timeout=1.0)
+        try:
+            row = con.execute(
+                "SELECT workspace_uris FROM conversation_summaries WHERE lower(conversation_id) = ? LIMIT 1",
+                (cid.lower(),),
+            ).fetchone()
+        finally:
+            con.close()
+        return row[0] if row else None
+    except sqlite3.Error:
+        return None
+
+
+def _agy_session_valid_for_thread(cid, tid, pane_cwd=None, claimed_ids=None, existing_ids=None):
+    """校验候选 agy session_id 不与启动前会话、其他 Thread/Super、其他项目目录冲突。"""
+    if not cid:
+        return False
+    norm = cid.strip().lower()
+    if not UUID_RE.match(norm):
+        return False
+    if existing_ids is not None and norm in {x.lower() for x in existing_ids}:
+        return False
+    claimed = _claimed_agy_sessions(exclude_tid=tid) if claimed_ids is None else {x.lower() for x in claimed_ids}
+    if norm in claimed:
+        return False
+    line1 = _agy_transcript_first_line(norm)
+    if line1 and _text_belongs_to_other_thread(line1, norm_tid(tid)):
+        return False
+    ws_uris = _agy_summary_workspace_uris(norm)
+    if ws_uris and pane_cwd and not _agy_workspace_matches(ws_uris, pane_cwd):
+        return False
+    return True
+
+
+def _agy_session_from_disk(tid, pane_cwd=None, prompt_text=None, existing_ids=None, since_ts=None, claimed_ids=None):
+    """从 brain transcript、conversation_summaries.db 与新落盘 conversations/*.db 精准匹配 agy conversation_id。"""
+    tid = norm_tid(tid)
+    existing = {x.lower() for x in (existing_ids or ())}
+    claimed = _claimed_agy_sessions(exclude_tid=tid) if claimed_ids is None else {x.lower() for x in claimed_ids}
+    skip = existing | claimed
+    summary_ws, sum_rows = _agy_summary_workspaces(limit=40)
+
+    brain_dir = os.path.join(AGY_HOME, "brain")
+    brain_candidates = []
+    if os.path.isdir(brain_dir):
+        try:
+            for fn in os.listdir(brain_dir):
+                cid = fn.lower()
+                if not UUID_RE.match(cid) or cid in skip:
+                    continue
+                tp = os.path.join(brain_dir, fn, ".system_generated", "logs", "transcript.jsonl")
+                try:
+                    mtime = os.path.getmtime(tp)
+                except OSError:
+                    continue
+                if since_ts is not None and mtime < since_ts - 5:
+                    continue
+                brain_candidates.append((mtime, cid))
+        except OSError:
+            pass
+    for _, cid in sorted(brain_candidates, reverse=True)[:40]:
+        if cid in summary_ws and not _agy_workspace_matches(summary_ws[cid], pane_cwd):
+            continue
+        line1 = _agy_transcript_first_line(cid)
+        if _text_matches_thread(line1, tid, prompt_text or ""):
+            return cid
+
+    for cid_raw, preview, ws_uris in sum_rows:
+        cid = str(cid_raw or "").lower()
+        if not UUID_RE.match(cid) or cid in skip:
+            continue
+        if not _agy_workspace_matches(ws_uris, pane_cwd):
+            continue
+        line1 = _agy_transcript_first_line(cid)
+        if line1 and _text_belongs_to_other_thread(line1, tid):
+            continue
+        if _text_matches_thread(str(preview or ""), tid, prompt_text or ""):
+            return cid
+
+    if existing_ids is not None:
+        conv_dir = os.path.join(AGY_HOME, "conversations")
+        new_dbs = []
+        if os.path.isdir(conv_dir):
+            try:
+                for fn in os.listdir(conv_dir):
+                    if not fn.endswith(".db"):
+                        continue
+                    cid = fn[:-3].lower()
+                    if not UUID_RE.match(cid) or cid in skip:
+                        continue
+                    p = os.path.join(conv_dir, fn)
+                    try:
+                        mtime = os.path.getmtime(p)
+                    except OSError:
+                        continue
+                    if since_ts is not None and mtime < since_ts - 5:
+                        continue
+                    line1 = _agy_transcript_first_line(cid)
+                    if _text_belongs_to_other_thread(line1, tid):
+                        continue
+                    if cid in summary_ws and not _agy_workspace_matches(summary_ws[cid], pane_cwd):
+                        continue
+                    new_dbs.append((mtime, cid))
+            except OSError:
+                pass
+        if len(new_dbs) == 1:
+            return new_dbs[0][1]
+    return None
+
+
+def capture_agy_session(tid, pane_id=None, pane_cwd=None, prompt_text=None,
+                        existing_ids=None, since_ts=None, wait_sec=None, claimed_ids=None):
+    """捕获 agy conversation_id：优先从 pane 进程打开的文件精确读取，再按磁盘 transcript/DB 兜底；禁止跨 Thread/cwd 错绑。"""
+    tid = norm_tid(tid)
+    claimed = _claimed_agy_sessions(exclude_tid=tid) if claimed_ids is None else {x.lower() for x in claimed_ids}
+    limit = SESSION_CAPTURE_WAIT if wait_sec is None else float(wait_sec)
+    deadline = time.monotonic() + max(0.0, limit)
+    while True:
+        proc = _find_pane_agent_proc(pane_id, "agy") if pane_id else None
+        if proc:
+            cid = _agy_session_from_pid(proc.get("pid"))
+            if cid and _agy_session_valid_for_thread(
+                cid, tid, pane_cwd=pane_cwd, claimed_ids=claimed, existing_ids=existing_ids
+            ):
+                return cid.lower()
+        cid = _agy_session_from_disk(
+            tid, pane_cwd=pane_cwd, prompt_text=prompt_text,
+            existing_ids=existing_ids, since_ts=since_ts, claimed_ids=claimed,
+        )
+        if cid and _agy_session_valid_for_thread(
+            cid, tid, pane_cwd=pane_cwd, claimed_ids=claimed, existing_ids=existing_ids
+        ):
+            return cid.lower()
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        time.sleep(min(SESSION_CAPTURE_POLL, rem))
+    proc = _find_pane_agent_proc(pane_id, "agy") if pane_id else None
+    if proc:
+        cid = _session_id_from_argv(proc.get("argv"), ("--resume", "--conversation", "-r"))
+        if cid and _agy_session_valid_for_thread(
+            cid, tid, pane_cwd=pane_cwd, claimed_ids=claimed, existing_ids=existing_ids
+        ):
+            return cid.lower()
+    return None
+
+
+def _capture_live_session(tid, agent, bmeta, wait_sec=0):
+    kind = (agent or {}).get("agent") or bmeta.get("kind")
+    pane_id = (agent or {}).get("pane_id") or bmeta.get("pane_id")
+    machine = bmeta.get("machine") or LOCAL_MACHINE
+    local = _is_local_machine(machine)
+    cwd = bmeta.get("cwd") or (agent or {}).get("cwd")
+    if local and cwd:
+        cwd = os.path.abspath(os.path.expanduser(cwd))
+    pane_cwd = (agent or {}).get("cwd") or (cwd if local else _tdir(tid))
+    sid = None
+    if kind == "agy":
+        claimed = _claimed_agy_sessions(exclude_tid=tid)
+        sid = capture_agy_session(
+            tid, pane_id=pane_id, pane_cwd=pane_cwd, wait_sec=wait_sec, claimed_ids=claimed
+        )
+    elif kind == "claude":
+        sid = _claude_session_from_pane(pane_id)
+    if sid and kind in ("agy", "claude") and cwd:
+        return {"session_id": sid, "session_kind": kind, "session_cwd": cwd}
+    return None
+
+
+def _local_session_missing(kind, session_id):
+    """仅当本地会话存储目录存在且确认找不到该会话文件时返回 True（快速降级，不阻塞等超时）。"""
+    if not session_id:
+        return True
+    if kind == "agy":
+        conv_dir = os.path.join(AGY_HOME, "conversations")
+        if not os.path.isdir(conv_dir):
+            return False
+        if os.path.isfile(os.path.join(conv_dir, f"{session_id}.db")):
+            return False
+        alt_dir = os.path.join(os.path.dirname(AGY_HOME), "antigravity", "conversations")
+        if os.path.isfile(os.path.join(alt_dir, f"{session_id}.db")):
+            return False
+        return True
+    if kind == "claude":
+        proj_root = os.path.join(CLAUDE_HOME, "projects")
+        if not os.path.isdir(proj_root):
+            return False
+        try:
+            for entry in os.listdir(proj_root):
+                if os.path.isfile(os.path.join(proj_root, entry, f"{session_id}.jsonl")):
+                    return False
+        except OSError:
+            return False
+        return True
+    return False
+
+
+def _verify_resumed_session(kind, name, pane_id, expected_sid):
+    """确认 --resume 真把原会话拉起来了（拦截 claude 退出与 agy 打印 warning 后静默开空会话）。"""
+    if _agent_info(name) is None:
+        raise ResumeFailedError(f"{name} 进程已退出")
+    if _pane_shows_resume_failure(pane_id, name):
+        raise ResumeFailedError("终端提示旧会话不存在或无法恢复")
+    if kind == "agy":
+        proc = _find_pane_agent_proc(pane_id, "agy")
+        pid = proc.get("pid") if proc else None
+        if pid and _proc_fd_targets(pid):
+            deadline = time.monotonic() + min(1.5, SESSION_CAPTURE_WAIT)
+            while True:
+                log_path = _agy_log_path_from_pid(pid)
+                if _agy_log_shows_resume_failure(log_path, expected_sid):
+                    raise ResumeFailedError("agy 日志提示旧会话不存在")
+                active = _agy_session_from_pid(pid)
+                if active:
+                    if active.lower() != expected_sid.lower():
+                        raise ResumeFailedError(f"agy 加载了其他会话 {active[:8]}")
+                    return
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(min(SESSION_CAPTURE_POLL, 0.2))
+            screen = _visible(name, 30)
+            if EMPTY_CTX_RE.search(screen):
+                raise ResumeFailedError("agy 启动为空会话（ctx 0%）且未持有目标会话锁")
+    elif kind == "claude":
+        active = _claude_session_from_pane(pane_id)
+        if active and active.lower() != expected_sid.lower():
+            raise ResumeFailedError(f"claude 加载了其他会话 {active[:8]}")
+
+
+def close_pane_by_name(name):
+    """按 agent 名关 pane；已经不在就当成功。返回是否真关了一个。"""
+    a = live_agents().get(name)
+    if not a:
+        return False
+    herdr("pane", "close", a["pane_id"])
+    for _ in range(20):
+        if name not in live_agents():
+            break
+        time.sleep(0.5)
+    return True
+
+
+def _close_pane_safe(name, pane_id=None):
+    """关闭失败/残留的 pane（即使 agent 尚未注册或已退出也不泄漏空标签页）。"""
+    closed = False
+    try:
+        closed = close_pane_by_name(name)
+    except HerdrError:
+        pass
+    if not closed and pane_id:
+        try:
+            herdr("pane", "close", pane_id)
+        except HerdrError:
+            pass
+
+
+def _launch_agy_headless_turn(
+    tid,
+    th,
+    *,
+    action,
+    cfg,
+    pane_cwd,
+    prompt_to_send,
+    fallback_prompt,
+    dispatch_text,
+    can_resume,
+    saved_sid,
+    run_patch,
+    touch,
+):
+    run_id = uuid.uuid4().hex[:12]
+    cwd = cfg["cwd"]
+    machine = cfg["machine"]
+    level = cfg["level"]
+    model = cfg["model"]
+    effort = cfg["effort"]
+
+    session_patch = (
+        {"session_id": saved_sid, "session_kind": "agy", "session_cwd": cwd}
+        if can_resume
+        else {"session_id": None, "session_kind": None, "session_cwd": None}
+    )
+    meta_patch = {
+        **cfg,
+        "runner": "agy-headless",
+        "run_id": run_id,
+        "pane": None,
+        "pane_id": None,
+        "worker_pid": None,
+        "worker_pid_token": None,
+        "report_dir": _tdir(tid),
+        **run_patch,
+        **session_patch,
+    }
+    msg_meta = _build_dispatch_msg_meta(
+        action,
+        "agy",
+        level,
+        model,
+        effort,
+        cwd,
+        machine,
+        session_id=(saved_sid if can_resume else ""),
+        resume=bool(can_resume),
+    )
+    # 先原子写 messages.json + threads.json 再启动子进程（消除极快完结竞态）
+    _record_dispatch_and_update(
+        tid,
+        dispatch_text,
+        msg_meta,
+        meta_patch=meta_patch,
+        working=True,
+        touch=touch,
+    )
+    role_dir = super_config.prepare_role_dir("worker", super_home=SUPER, engine_dir=ENGINE_DIR)
+    spec = {
+        "tid": tid,
+        "run_id": run_id,
+        "action": action,
+        "threads_file": _panel().threads_file_path(),
+        "threads_dir": THREADS_DIR,
+        "events_dir": _events_dir(),
+        "cwd": cwd,
+        "pane_cwd": pane_cwd,
+        "machine": machine,
+        "level": level,
+        "model": model,
+        "effort": effort or "",
+        "role_dir": role_dir,
+        "super_home": SUPER,
+        "agy_bin": agy_worker.agy_bin_path(),
+        "resume_sid": saved_sid if can_resume else "",
+        "allow_resume_fallback": bool(can_resume),
+        "prompt": prompt_to_send,
+        "fallback_prompt": fallback_prompt,
+    }
+    try:
+        pid, pid_token, init_st = start_agy_worker(spec)
+    except Exception:
+        update_board_thread(
+            tid,
+            lambda m: (
+                {"run_state": "ended", "worker_pid": None, "worker_pid_token": None, "run_id": None}
+                if m.get("run_id") == run_id
+                else {}
+            ),
+            touch=False,
+        )
+        raise
+    init_st = init_st if isinstance(init_st, dict) else {}
+    finished = init_st.get("status") in ("done", "error", "cancelled")
+    init_cid = str(init_st.get("conversation_id") or "").strip().lower()
+    _update_agy_post_start_fenced(
+        tid,
+        run_id,
+        pid=pid,
+        pid_token=pid_token,
+        init_cid=init_cid,
+        cwd=cwd,
+        finished=finished,
+    )
+    sid = init_cid or (saved_sid.lower() if can_resume else "")
+    actually_resumed = bool(can_resume and (not init_cid or init_cid == saved_sid.lower()))
+    return pid, pid_token, init_st, sid, actually_resumed
+
+
+def thread_run(tid, cwd=None, machine=None, level=None, kind=None, model=None, effort=None,
+               prompt=None, replace=False, fresh=False):
+    th = board_thread(tid)
+    if th is None:
+        sys.exit(f"看板里没有 {tid}（先 panel new 建 Thread）")
+    bmeta = _thread_meta(th)
+    raw_kind, raw_level, raw_model, raw_effort = kind, level, model, effort
+    prev_kind = bmeta.get("kind")
+    kind = raw_kind or prev_kind or "agy"
+    if kind not in ("agy", "claude"):
+        sys.exit("kind 只能是 agy / claude")
+    prev_level_raw = bmeta.get("level")
+    prev_level = LEVEL_ALIASES.get(str(prev_level_raw).lower(), str(prev_level_raw).lower()) if prev_level_raw else None
+    req_level_raw = raw_level or prev_level_raw
+    req_level_norm = LEVEL_ALIASES.get(str(req_level_raw or DEFAULT_LEVEL).lower(), str(req_level_raw or DEFAULT_LEVEL).lower())
+    if (prev_kind or kind) == kind and (prev_level is None or req_level_norm == prev_level) and ("model" in bmeta or "effort" in bmeta):
+        if raw_model is None and bmeta.get("model"):
+            model = bmeta.get("model")
+        if raw_effort is None:
+            effort = bmeta.get("effort") if bmeta.get("effort") is not None else ""
+    level, model, effort = resolve_level(kind, req_level_raw, model, effort)
+    machine = machine or bmeta.get("machine") or LOCAL_MACHINE
+    local = _is_local_machine(machine)
+    cwd = cwd or bmeta.get("cwd")
+    if not cwd:
+        sys.exit(f"{tid} 还没绑项目目录，第一次 run 要给 --cwd")
+    if local:
+        cwd = os.path.abspath(os.path.expanduser(cwd))
+        if not os.path.isdir(cwd):
+            sys.exit(f"目录不存在：{cwd}")
+    cfg = {"cwd": cwd, "machine": machine, "kind": kind, "level": level, "model": model, "effort": effort}
+    os.makedirs(_tdir(tid), exist_ok=True)
+    started = now_sec()
+    # 每次派单都刷新：turn_started 必须在发 prompt 之前采样，作为自动汇报的水位线；task_file 是旧版留下的，顺手清掉。
+    run_patch = {
+        "run_state": "working",
+        "run_started": started,
+        "turn_started": started,
+        "last_active": started,
+        "task_file": None,
+        "last_idle_reason": None,
+        "last_idle_at": None,
+        "last_idle_session_id": None,
+    }
+
+    prev_cwd = bmeta.get("cwd") or cwd
+    if local and prev_cwd:
+        prev_cwd = os.path.abspath(os.path.expanduser(prev_cwd))
+    prev_machine = bmeta.get("machine") or LOCAL_MACHINE
+    if "model" in bmeta or "effort" in bmeta:
+        prev_model, prev_effort = bmeta.get("model"), (bmeta.get("effort") or None)
+    else:
+        prev_model, prev_effort = LEVELS.get(prev_level or level, {}).get(prev_kind or kind, (model, effort))
+
+    changed_fields = []
+    if (prev_kind or kind) != kind:
+        changed_fields.append("kind")
+    if prev_level is not None and prev_level != level:
+        changed_fields.append("level")
+    if prev_model != model:
+        changed_fields.append("model")
+    if (prev_effort or None) != (effort or None):
+        changed_fields.append("effort")
+    if prev_cwd != cwd:
+        changed_fields.append("cwd")
+    if prev_machine != machine:
+        changed_fields.append("machine")
+    changed = bool(changed_fields)
+    pane_cwd = cwd if local else _tdir(tid)
+
+    # ------------------------------------------------------------ AGY headless worker
+    if kind == "agy":
+        live = _live_agents_safe()
+        pane_name = _live_pane_name(tid, bmeta, live)
+        if pane_name is not None:
+            close_pane_by_name(pane_name)
+            reason = "--fresh" if fresh else ("--replace" if replace else (f"{'/'.join(changed_fields)} 变了" if changed_fields else "切换 headless"))
+            print(f"已替换旧 pane（{reason}）")
+
+        if agy_worker.is_worker_alive(bmeta):
+            if changed or replace or fresh:
+                agy_worker.stop_worker(tid, bmeta, THREADS_DIR)
+                reason = "--fresh" if fresh else ("--replace" if replace else f"{'/'.join(changed_fields)} 变了")
+                print(f"已替换旧进程（{reason}）")
+                fresh_th = board_thread(tid)
+                if fresh_th is not None:
+                    bmeta = _thread_meta(fresh_th)
+            else:
+                pid_show = bmeta.get("worker_pid") or (agy_worker.read_worker_state(tid, THREADS_DIR) or {}).get("pid") or "?"
+                sys.exit(f"{tid} 正在后台执行中（pid={pid_show}），请等本轮完成，或加 --replace/--fresh 重启")
+
+        saved_sid = str(bmeta.get("session_id") or "").strip()
+        saved_kind = str(bmeta.get("session_kind") or "").strip()
+        saved_cwd = str(bmeta.get("session_cwd") or "").strip()
+        if local and saved_cwd:
+            saved_cwd = os.path.abspath(os.path.expanduser(saved_cwd))
+        saved_machine = prev_machine
+
+        note = ""
+        can_resume = (
+            not fresh
+            and bool(saved_sid)
+            and saved_kind == "agy"
+            and saved_cwd == cwd
+            and saved_machine == machine
+        )
+        if can_resume and _local_session_missing("agy", saved_sid):
+            sys.stderr.write(f"{tid} 旧会话 {saved_sid[:8]} 本地文件不存在，已自动降级为新会话\n")
+            update_board_thread(tid, {"session_id": None, "session_kind": None, "session_cwd": None}, touch=False)
+            note = RESUME_LOST_NOTE
+            can_resume = False
+
+        first_prompt = _thread_first_prompt(tid, cfg, th, prompt, note=note)
+        fallback_prompt = _thread_first_prompt(tid, cfg, th, prompt, note=RESUME_LOST_NOTE)
+        dispatch_text = _thread_followup(tid, prompt)
+
+        pid, _, _, sid, actually_resumed = _launch_agy_headless_turn(
+            tid,
+            th,
+            action="run",
+            cfg=cfg,
+            pane_cwd=pane_cwd,
+            prompt_to_send=first_prompt,
+            fallback_prompt=fallback_prompt,
+            dispatch_text=dispatch_text,
+            can_resume=can_resume,
+            saved_sid=saved_sid,
+            run_patch=run_patch,
+            touch=True,
+        )
+        if actually_resumed:
+            print(f"{tid} 已续接（agy/{level} · {model} · resume {sid[:8]} · pid={pid}）")
+        else:
+            print(
+                f"{tid} 已启动（agy/{level} · {model}{' · ' + effort if effort else ''}"
+                f"{' · sid ' + sid[:8] if sid else ''} · pid={pid}）"
+            )
+        return
+
+    # ------------------------------------------------------------ Claude PTY worker
+    if agy_worker.is_worker_alive(bmeta):
+        agy_worker.stop_worker(tid, bmeta, THREADS_DIR)
+        reason = "--fresh" if fresh else ("--replace" if replace else (f"{'/'.join(changed_fields)} 变了" if changed_fields else "切换 claude"))
+        print(f"已替换旧进程（{reason}）")
+
+    live = live_agents()
+    pane_name = _live_pane_name(tid, bmeta, live)
+    alive = pane_name is not None
+    dispatch_text = _thread_followup(tid, prompt)
+    turn_id = uuid.uuid4().hex[:12]
+    claude_runner_patch = {
+        "runner": "claude-pty",
+        "worker_pid": None,
+        "worker_pid_token": None,
+        "run_id": None,
+        "turn_id": turn_id,
+        "turn_output_msg_id": None,
+        "has_pending_bg": None,
+        "bg_tasks": None,
+    }
+
+    if alive and not replace and not fresh and not changed:
+        _say_pane(pane_name, dispatch_text)
+        patch = {"pane": pane_name, "pane_id": live[pane_name]["pane_id"], **claude_runner_patch, **run_patch}
+        if not bmeta.get("session_id"):
+            cap = _capture_live_session(tid, live[pane_name], bmeta, wait_sec=0)
+            if cap:
+                patch.update(cap)
+        eff_sid = str(patch.get("session_id") or bmeta.get("session_id") or "")
+        msg_meta = _build_dispatch_msg_meta("run", "claude", level, model, effort, cwd, machine, session_id=eff_sid, resume=False)
+        msg_meta["turn_id"] = turn_id
+        _record_dispatch_and_update(tid, dispatch_text, msg_meta, meta_patch=patch, working=True, touch=True)
+        print(f"{tid} 已在跑，已把新消息投给它（{live[pane_name].get('agent_status')}）")
+        return
+
+    saved_sid = str(bmeta.get("session_id") or "").strip()
+    saved_kind = str(bmeta.get("session_kind") or "").strip()
+    saved_cwd = str(bmeta.get("session_cwd") or "").strip()
+    if local and saved_cwd:
+        saved_cwd = os.path.abspath(os.path.expanduser(saved_cwd))
+    saved_machine = prev_machine
+    if alive:
+        if not fresh and (prev_kind or kind) == kind and prev_cwd == cwd and prev_machine == machine:
+            cap = _capture_live_session(tid, live[pane_name], bmeta, wait_sec=0)
+            if cap and cap.get("session_id"):
+                saved_sid = str(cap["session_id"]).strip()
+                saved_kind = str(cap.get("session_kind") or kind).strip()
+                saved_cwd = str(cap.get("session_cwd") or cwd).strip()
+                if local and saved_cwd:
+                    saved_cwd = os.path.abspath(os.path.expanduser(saved_cwd))
+        close_pane_by_name(pane_name)
+        reason = "--fresh" if fresh else ("--replace" if replace else f"{'/'.join(changed_fields)} 变了")
+        print(f"已替换旧 pane（{reason}）")
+
+    role = "worker-claude"
+    label = f"{tid} {str(th.get('title', ''))[:20]}"
+
+    note = ""
+    can_resume = (
+        not fresh
+        and bool(saved_sid)
+        and saved_kind == "claude"
+        and saved_cwd == cwd
+        and saved_machine == machine
+    )
+
+    if can_resume:
+        if _local_session_missing("claude", saved_sid):
+            sys.stderr.write(f"{tid} 旧会话 {saved_sid[:8]} 本地文件不存在，已自动降级为新会话\n")
+            update_board_thread(tid, {"session_id": None, "session_kind": None, "session_cwd": None})
+            note = RESUME_LOST_NOTE
+        else:
+            out = None
+            try:
+                out = spawn(role, tid, pane_cwd, label, model=model, effort=effort, quiet=True,
+                            extra_args=["--resume", saved_sid], resume_mode=True)
+                if not wait_interactive(tid, resume_mode=True):
+                    if _agent_info(tid) is None:
+                        raise ResumeFailedError(f"{tid} 续接后进程已退出")
+                    sys.stderr.write(f"{tid} 迟迟没就绪，仍然尝试派单（team peek {tid} 可看屏幕）\n")
+                _verify_resumed_session("claude", tid, out["pane_id"], saved_sid)
+                ok = deliver_prompt(tid, _thread_first_prompt(tid, cfg, th, prompt), raise_on_exit=True)
+                msg_meta = _build_dispatch_msg_meta("run", "claude", level, model, effort, cwd, machine, session_id=saved_sid, resume=True)
+                msg_meta["turn_id"] = turn_id
+                _record_dispatch_and_update(
+                    tid,
+                    dispatch_text,
+                    msg_meta,
+                    meta_patch={
+                        **cfg, **claude_runner_patch, "pane": tid, "pane_id": out["pane_id"],
+                        "report_dir": _tdir(tid), **run_patch,
+                        "session_id": saved_sid, "session_kind": "claude", "session_cwd": cwd,
+                    },
+                    working=True,
+                    touch=True,
+                )
+                tail = "" if ok else "；但没确认它接住了派单，请 team peek " + tid
+                print(f"{tid} 已续接（claude/{level} · resume {saved_sid[:8]} · {out['pane_id']}）{tail}")
+                if not ok:
+                    sys.exit(4)
+                return
+            except ResumeFailedError as e:
+                _close_pane_safe(tid, out["pane_id"] if out else None)
+                update_board_thread(tid, {"session_id": None, "session_kind": None, "session_cwd": None})
+                sys.stderr.write(f"{tid} 续接旧会话 {saved_sid[:8]} 失败（{e}），已自动降级为新会话\n")
+                note = RESUME_LOST_NOTE
+
+    new_sid = str(uuid.uuid4())
+    out = spawn(role, tid, pane_cwd, label, model=model, effort=effort, quiet=True,
+                extra_args=["--session-id", new_sid])
+    if not wait_interactive(tid):
+        sys.stderr.write(f"{tid} 迟迟没就绪，仍然尝试派单（team peek {tid} 可看屏幕）\n")
+    first_prompt = _thread_first_prompt(tid, cfg, th, prompt, note=note)
+    ok = deliver_prompt(tid, first_prompt)
+    msg_meta = _build_dispatch_msg_meta("run", "claude", level, model, effort, cwd, machine, session_id=new_sid, resume=False)
+    msg_meta["turn_id"] = turn_id
+    _record_dispatch_and_update(
+        tid,
+        dispatch_text,
+        msg_meta,
+        meta_patch={
+            **cfg, **claude_runner_patch, "pane": tid, "pane_id": out["pane_id"],
+            "report_dir": _tdir(tid), **run_patch,
+            "session_id": new_sid, "session_kind": "claude", "session_cwd": cwd,
+        },
+        working=True,
+        touch=True,
+    )
+    tail = "" if ok else "；但没确认它接住了派单，请 team peek " + tid
+    print(f"{tid} 已启动（claude/{level} · {model}{' · ' + effort if effort else ''} · {out['pane_id']}）{tail}")
+    if not ok:
+        sys.exit(4)
+
+
+def _say_pane(name, text):
+    if name == SUPER_AGENT_NAME:
+        ok, reason = safe_prompt_super(text)
+        if not ok:
+            sys.exit(f"{SUPER_AGENT_NAME} 暂不可打断（{reason}），未投递")
+        return "idle"
+    st = _agent_status(name)
+    if st is None:
+        sys.exit(f"{name} 没有在跑")
+    if st == "blocked":
+        sys.exit(f"{name} 停在审批或提问框上，先看它的屏幕：team peek {name}")
+    herdr("agent", "prompt", name, text)
+    return st
+
+
+def thread_say(tid, text):
+    text = read_text(text)
+    th = None
+    bmeta = {}
+    try:
+        th = board_thread(tid)
+        bmeta = _thread_meta(th)
+    except (OSError, ValueError):
+        pass
+    is_agy_hint = bmeta.get("kind") == "agy" or bmeta.get("runner") == "agy-headless"
+    live = _live_agents_safe() if is_agy_hint else live_agents()
+    pane_name = _live_pane_name(tid, bmeta, live)
+
+    if is_agy_hint and not pane_name:
+        cwd = bmeta.get("cwd")
+        if not cwd:
+            sys.exit(f"{tid} 还没绑项目目录（先 team run {tid}）")
+        machine = bmeta.get("machine") or LOCAL_MACHINE
+        local = _is_local_machine(machine)
+        if local:
+            cwd = os.path.abspath(os.path.expanduser(cwd))
+            if not os.path.isdir(cwd):
+                sys.exit(f"目录不存在：{cwd}")
+        if agy_worker.is_worker_alive(bmeta):
+            sys.exit(f"{tid} 正在执行中（pid={bmeta.get('worker_pid')}），请等本轮完成或 team close {tid} 取消")
+
+        raw_level = bmeta.get("level") or DEFAULT_LEVEL
+        saved_model = bmeta.get("model")
+        saved_effort = (bmeta.get("effort") or "") if ("model" in bmeta or "effort" in bmeta) else None
+        level, model, effort = resolve_level("agy", raw_level, saved_model, saved_effort)
+        cfg = {"cwd": cwd, "machine": machine, "kind": "agy", "level": level, "model": model, "effort": effort}
+        os.makedirs(_tdir(tid), exist_ok=True)
+        pane_cwd = cwd if local else _tdir(tid)
+
+        saved_sid = str(bmeta.get("session_id") or "").strip()
+        saved_kind = str(bmeta.get("session_kind") or "").strip()
+        saved_cwd = str(bmeta.get("session_cwd") or "").strip()
+        if local and saved_cwd:
+            saved_cwd = os.path.abspath(os.path.expanduser(saved_cwd))
+        can_resume = (
+            bool(saved_sid)
+            and (not saved_kind or saved_kind == "agy")
+            and (not saved_cwd or saved_cwd == cwd)
+        )
+        if can_resume and _local_session_missing("agy", saved_sid):
+            sys.stderr.write(f"{tid} 旧会话 {saved_sid[:8]} 本地文件不存在，已自动降级为新会话\n")
+            saved_sid = ""
+            can_resume = False
+
+        followup = _thread_followup(tid, text)
+        fallback_prompt = _thread_first_prompt(tid, cfg, th or {"title": ""}, followup, note=RESUME_LOST_NOTE)
+        started = now_sec()
+        run_patch = {
+            "run_state": "working",
+            "turn_started": started,
+            "last_active": started,
+            "task_file": None,
+            "last_idle_reason": None,
+            "last_idle_at": None,
+            "last_idle_session_id": None,
+        }
+        if not bmeta.get("run_started"):
+            run_patch["run_started"] = started
+
+        pid, _, _, _, _ = _launch_agy_headless_turn(
+            tid,
+            th or {"id": tid, "title": ""},
+            action="say",
+            cfg=cfg,
+            pane_cwd=pane_cwd,
+            prompt_to_send=followup,
+            fallback_prompt=fallback_prompt,
+            dispatch_text=followup,
+            can_resume=can_resume,
+            saved_sid=saved_sid,
+            run_patch=run_patch,
+            touch=False,
+        )
+        print(f"已投递给 {tid}（agy-headless · pid={pid}）")
+        return
+
+    if not pane_name:
+        sys.exit(f"{tid} 没有在跑（先 team run {tid}）")
+    started = now_sec()  # 在投递之前采样，确保快速回复不会早于 turn_started 水位线
+    st = _say_pane(pane_name, text)
+    try:  # 记录 super_to_thread、标为进行中并刷新隐藏 meta；未从 done 激活时看板时间和排序不动
+        kind = str(bmeta.get("kind") or (live.get(pane_name) or {}).get("agent") or "claude")
+        level = str(bmeta.get("level") or DEFAULT_LEVEL)
+        model = str(bmeta.get("model") or "")
+        effort = str(bmeta.get("effort") or "")
+        cwd = str(bmeta.get("cwd") or (live.get(pane_name) or {}).get("cwd") or "")
+        machine = str(bmeta.get("machine") or LOCAL_MACHINE)
+        sid = str(bmeta.get("session_id") or "")
+        turn_id = uuid.uuid4().hex[:12]
+        msg_meta = _build_dispatch_msg_meta("say", kind, level, model, effort, cwd, machine, session_id=sid, resume=False)
+        msg_meta["turn_id"] = turn_id
+        _record_dispatch_and_update(
+            tid,
+            _thread_followup(tid, text),
+            msg_meta,
+            meta_patch={
+                "run_state": "working",
+                "turn_started": started,
+                "last_active": started,
+                "turn_id": turn_id,
+                "turn_output_msg_id": None,
+                "has_pending_bg": None,
+                "bg_tasks": None,
+                "last_idle_reason": None,
+                "last_idle_at": None,
+                "last_idle_session_id": None,
+            },
+            working=True,
+            touch=False,
+        )
+    except (OSError, ValueError):
+        pass
+    print(f"已投递给 {tid}（它当时是 {st}）")
+
+
+def thread_report(tid, kind, text):
+    if kind not in REPORT_KINDS:
+        sys.exit(f"汇报类型只能是：{' '.join(REPORT_KINDS)}")
+    text = read_text(text).strip()
+    data_path = _panel().threads_file_path()
+    lines = text.splitlines()
+    stamp = now()
+    stamp_sec = now_sec()
+    msg_id = ""
+    try:
+        with thread_store.store_lock(data_path, exclusive=True):
+            store = thread_store.read_store_unlocked(data_path)
+            th = thread_store.find_thread(store, tid)
+            if th is None:
+                sys.exit(f"看板里没有 {tid}，检查 Thread 编号")
+            meta = _thread_meta(th)
+            msg_meta = {"source": "manual", "status": kind}
+            eff_sid = str(meta.get("session_id") or "").strip().lower()
+            if eff_sid:
+                msg_meta["session_id"] = eff_sid
+            msg = thread_store.append_message_locked(
+                store,
+                th,
+                data_path,
+                role="thread_to_super",
+                text=text,
+                msg_meta=msg_meta,
+                threads_dir=THREADS_DIR,
+            )
+            msg_id = str(msg["id"])
+            out = {
+                "last_report": f"{kind} · {stamp} · {lines[0][:80] if lines else ''}",
+                "last_active": stamp_sec,
+                "last_idle_reason": None,
+                "last_idle_at": None,
+                "last_idle_session_id": None,
+            }
+            if kind == "dropped":
+                out["run_state"] = "ended"
+            elif _panel().pane_state(meta):  # 窗口还开着：交了结果留作热窗，progress 说明还在跑
+                out["run_state"] = "idle" if kind in URGENT else "working"
+            thread_store.apply_meta(th, out)
+            thread_store.write_store_atomic_unlocked(data_path, store)
+    except (OSError, ValueError) as e:
+        sys.exit(f"读不了看板（{e}），汇报没记上")
+    msg_path = thread_store.messages_file_path(tid, data_path=data_path, threads_dir=THREADS_DIR)
+    body = thread_store.format_worker_delivery(tid, msg_id, text, msg_path=msg_path)
+    _notify_report(tid, kind, body)
+
+
+def _set_active_thread(tid, by):
+    """切当前工作 Thread；写不了只提醒，不挡投递。"""
+    try:
+        _panel().write_active_thread(tid, by)
+    except OSError as e:
+        print(f"（当前工作 Thread 没切成：{e}）", file=sys.stderr)
+
+
+def _report_tag(tid):
+    """汇报头后面那段精简上下文 [cwd=… | kind=…]，投递那一刻现读看板；读不了就不带。"""
+    try:
+        th = board_thread(tid)
+    except (OSError, ValueError):
+        return ""
+    return _panel().context_tag(th, _panel().REPORT_CONTEXT_KEYS) if th else ""
+
+
+def _notify_report(tid, kind, body, detail=""):
+    """头一行带上精简上下文，发出前把当前工作 Thread 切到它。"""
+    if kind not in URGENT:
+        print("已记录")
+        return
+    if SUPER_AGENT_NAME not in live_agents():
+        print(f"已记录（{SUPER_AGENT_NAME} 当前不在线）")
+        return
+    tag = _report_tag(tid)
+    head = f"【{tid}·{kind}】{tag}\n" if tag else f"【{tid}·{kind}】\n"
+    on_send = lambda: _set_active_thread(tid, "team report")
+    ok, reason = safe_prompt_super(head + body + (f"\n{detail}" if detail else ""), on_send=on_send)
+    print(f"已记录，并通知 {SUPER_AGENT_NAME}" if ok else f"已记录（暂未打断 {SUPER_AGENT_NAME}：{reason}）")
+
+
+def thread_close(tid):
+    live = _live_agents_safe()
+    th = None
+    try:
+        th = board_thread(tid)
+    except (OSError, ValueError):
+        th = None
+    bmeta = _thread_meta(th)
+    stopped_agy = agy_worker.stop_worker(tid, bmeta, THREADS_DIR)
+    pane_name = _live_pane_name(tid, bmeta, live) or tid
+    agent = live.get(pane_name)
+    captured = None
+    if agent and th is not None:
+        if not bmeta.get("session_id"):
+            captured = _capture_live_session(tid, agent, bmeta, wait_sec=0)
+    closed_pane = close_pane_by_name(pane_name) if agent else False
+    if th is not None:
+        try:
+            patch = {
+                "pane_id": None,
+                "worker_pid": None,
+                "worker_pid_token": None,
+                "run_id": None,
+                "run_state": "ended",
+                "turn_output_msg_id": None,
+                "has_pending_bg": None,
+                "bg_tasks": None,
+                "task_file": None,
+                "last_idle_reason": None,
+                "last_idle_at": None,
+                "last_idle_session_id": None,
+            }
+            if captured:
+                patch.update(captured)
+            update_board_thread(tid, patch)
+        except (OSError, ValueError):
+            pass
+    if stopped_agy and closed_pane:
+        print(f"已停止 {tid} 的后台进程并关闭 pane")
+    elif stopped_agy:
+        print(f"已停止 {tid} 的 agy-headless 进程")
+    elif closed_pane:
+        print(f"已关闭 {tid} 的 pane")
+    else:
+        print(f"{tid} 的进程/pane 已经不在（无需关闭）")
+
+
+def open_threads():
+    """看板上仍在运行的 Thread（AGY 无头进程或 Claude PTY pane）：run_state 为 working / idle（旧的 open 算 working）；
+    旧版派的（没有 run_state）看 pane_id 还在不在 meta 里。"""
+    try:
+        store = _read_board()
+    except (OSError, ValueError) as e:
+        sys.stderr.write(f"读不了看板（{e}），本轮跳过 Thread 巡检\n")
+        return []
+    out = []
+    for th in store.get("threads") or []:
+        if not isinstance(th, dict) or not is_tid(str(th.get("id") or "")):
+            continue
+        meta = _thread_meta(th)
+        state = meta.get("run_state")
+        if not _panel().pane_state(meta) and not (state is None and meta.get("pane_id")):
+            continue
+        out.append({
+            "id": norm_tid(th["id"]),
+            "run_state": _panel().pane_state(meta),
+            "runner": meta.get("runner") or "",
+            "meta": meta,
+            "pane": meta.get("pane") or norm_tid(th["id"]),
+            "cwd": meta.get("cwd") or "",
+            "machine": meta.get("machine") or LOCAL_MACHINE,
+            "started": meta.get("run_started") or "",
+            "updated": meta.get("last_active") or meta.get("run_started") or th.get("updated_at") or "",
+            # 旧版的汇报记在 th-NNN.md 里，这里看不到：None 表示不知道，巡检就不追问「没交汇报」
+            "latest": meta.get("last_report", "" if state else None),
+        })
+    return out
+
+
+# ---------------------------------------------------------------- 巡检
+
+def _last_activity(cwd):
+    """项目目录最近一次改动（git 工作区里最新的文件 mtime 或最近提交）。"""
+    if not os.path.isdir(cwd):
+        return None
+    p = subprocess.run(["git", "-C", cwd, "log", "-1", "--format=%ct"], capture_output=True, text=True)
+    t = int(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip() else 0
+    p = subprocess.run(["git", "-C", cwd, "status", "--porcelain", "-uall"], capture_output=True, text=True)
+    for line in p.stdout.splitlines()[:200]:
+        f = os.path.join(cwd, line[3:].split(" -> ")[-1])
+        if os.path.exists(f):
+            t = max(t, int(os.path.getmtime(f)))
+    return t or None
+
+
+WATCH_GRACE_SEC = 60
+WATCH_IDLE_GRACE_SEC = 30
+WATCH_RECHECK_SEC = float(os.environ.get("TEAM_WATCH_RECHECK", "4"))
+BG_RUNNING_RE = re.compile(
+    r"\[\d{1,2}:\d{2}(?::\d{2})?\][^\n]*\brunning\b|\bbackground (?:task|job|shell)s?\b[^\n]*\brunning\b"
+    r"|\b\d+\s+(?:background\s+)?(?:tasks?|shells?|jobs?)\s+running\b|·\s*\d+\s+tasks?\b",
+    re.I,
+)
+
+
+def _pane_sample(pane):
+    """巡检复核的一次采样：状态、状态变化序号、底部 10 行可见区（零滚动）里输入框以上的部分、有没有后台命令。"""
+    a = _agent_info(pane) or {}
+    screen = _visible(pane, 10)
+    return {"status": a.get("agent_status"), "seq": a.get("state_change_seq"),
+            "body": _above_input_box(screen), "bg": bool(BG_RUNNING_RE.search(screen))}
+
+
+def _settled(kind, a, b):
+    """两次采样都一样才算真停下 / 真卡住：状态变化序号没动；停下的还要屏幕没变、没有后台命令在跑。"""
+    if a["seq"] != b["seq"]:
+        return False
+    if kind == "blocked":
+        return a["status"] == b["status"] == "blocked"
+    stopped = ("idle", "done")
+    return a["status"] in stopped and b["status"] in stopped and a["body"] == b["body"] and not (a["bg"] or b["bg"])
+
+
+def _sync_daemon_issue():
+    """若同步守护锁文件存在但未被持有，说明 super-trajectory-sync 已挂掉。锁文件不存在时跳过（如单测）。"""
+    path = SYNC_LOCK_PATH
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError:
+        return None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None  # 锁被同步守护持有：正常在跑
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        hint = proc_compat.service_status_hint("super-trajectory-sync")
+        return f"super-trajectory-sync 未在运行（看板同步与 Thread 自动汇报已中断，请查 {hint}）"
+    finally:
+        os.close(fd)
+
+
+def _watch_one(rid, pane, rec, live, stale_min, started_at=None):
+    """[(问题, 复核)]：复核为 stopped / blocked 的要等二次采样确认，None 直接算。"""
+    issues = []
+    now_ts = time.time()
+    if rec.get("runner") == "agy-headless":
+        if rec.get("run_state") == "idle":
+            return []  # AGY headless 本轮完结自动退出：正常状态
+        meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
+        wstate_raw = agy_worker.read_worker_state(rid, THREADS_DIR) or {}
+        run_id = str(meta.get("run_id") or "")
+        wstate = {} if (run_id and wstate_raw.get("run_id") and wstate_raw.get("run_id") != run_id) else wstate_raw
+        alive = agy_worker.is_worker_alive(meta) or agy_worker.is_worker_alive(wstate)
+        if not alive:
+            if started_at and now_ts - started_at < WATCH_GRACE_SEC:
+                return []
+            return [(f"{rid}：agy headless 进程已退出但未切回 idle", None)]
+        last_ev = wstate.get("last_event_at")
+        if isinstance(last_ev, (int, float)) and last_ev > 0:
+            upd = float(last_ev)
+        else:
+            upd = _parse_time(rec.get("updated", "")) or now_ts
+        idle_min = (now_ts - upd) / 60
+        act = _last_activity(rec.get("cwd", "")) if _is_local_machine(rec.get("machine")) else None
+        act_min = (now_ts - act) / 60 if act else None
+        if idle_min > stale_min and (act_min is None or act_min > stale_min):
+            issues.append((f"{rid}：agy headless 一直在 working，{idle_min:.0f} 分钟没事件，项目目录"
+                           + (f" {act_min:.0f} 分钟没动静" if act_min is not None else "无法检查"), None))
+        return issues
+
+    if started_at and now_ts - started_at < WATCH_GRACE_SEC and pane not in live:
+        return issues  # 刚起，pane 还没登记出来
+    hot = rec.get("run_state") == "idle"  # 热窗：停着是在等人，关了也不用管
+    if not pane:
+        return [(f"{rid}：还没启动", None)]
+    if pane not in live:
+        return [] if hot else [(f"{rid}：{pane} 不在了（pane 关了或进程退出）", None)]
+    st = live[pane]["agent_status"]
+    if st == "blocked":
+        issues.append((f"{rid}：{pane} 卡在审批或提问框上", "blocked"))
+    upd = _parse_time(rec.get("updated", "")) or now_ts
+    idle_sec = now_ts - upd
+    idle_min = idle_sec / 60
+    act = _last_activity(rec.get("cwd", "")) if _is_local_machine(rec.get("machine")) else None
+    act_min = (now_ts - act) / 60 if act else None
+    if st == "working" and idle_min > stale_min and (act_min is None or act_min > stale_min):
+        issues.append((f"{rid}：{pane} 一直在 working，{idle_min:.0f} 分钟没汇报，项目目录"
+                       + (f" {act_min:.0f} 分钟没动静" if act_min is not None else "无法检查"), None))
+    latest = rec.get("latest", "")
+    has_pending_bg = bool((rec.get("meta") or {}).get("has_pending_bg")) if isinstance(rec.get("meta"), dict) else False
+    # 不再耦合具体汇报类型前缀：只要 meta.run_state 仍是 working（非热窗、非旧版无 run_state 数据、非已输出阶段汇报等后台）且已静默超过宽限仍未切回 idle，即告警兜底。
+    if not hot and not has_pending_bg and latest is not None and st in ("idle", "done") and \
+            idle_sec >= WATCH_IDLE_GRACE_SEC and \
+            not (started_at and now_ts - started_at < WATCH_GRACE_SEC):
+        issues.append((f"{rid}：{pane} 已经停下（{st}），但自动汇报未触发（可能被中断或同步异常）", "stopped"))
+    return issues
+
+
+def _confirm(found):
+    """found 是 [(pane, 问题, 复核)]：要复核的 pane 各采一次样，统一等 WATCH_RECHECK_SEC 再采一次，两次一样才报。"""
+    panes = sorted({pane for pane, _, kind in found if kind})
+    if not panes:
+        return [text for _, text, _ in found]
+    first = {p: _pane_sample(p) for p in panes}
+    time.sleep(WATCH_RECHECK_SEC)
+    second = {p: _pane_sample(p) for p in panes}
+    return [text for pane, text, kind in found if not kind or _settled(kind, first[pane], second[pane])]
+
+
+def watch(stale_min=45, notify=False):
+    live = live_agents()
+    if SUPER_AGENT_NAME in live:
+        try:  # 顺手记下 Super 当前的会话，机器重启后 team up 能续回
+            capture_super_session(
+                live[SUPER_AGENT_NAME]["pane_id"],
+                via="watch",
+                kind=live[SUPER_AGENT_NAME].get("agent"),
+            )
+        except OSError:
+            pass
+    found = []
+    sync_err = _sync_daemon_issue()
+    if sync_err:
+        found.append(("", sync_err, None))
+    for t in open_threads():
+        pane = t.get("pane") or t["id"]
+        found += [(pane, text, kind) for text, kind in
+                  _watch_one(t["id"], pane, t, live, stale_min, started_at=_parse_time(t.get("started", "")))]
+    issues = _confirm(found)
+
+    prev = ""
+    if os.path.exists(WATCH_STATE):
+        with open(WATCH_STATE, encoding="utf-8") as f:
+            prev = f.read()
+    report = "\n".join("- " + x for x in issues)
+    if not issues:
+        if notify:
+            os.makedirs(os.path.dirname(WATCH_STATE), exist_ok=True)
+            with open(WATCH_STATE, "w", encoding="utf-8") as f:
+                f.write("")
+        print("巡检正常")
+        return
+    print("巡检发现：\n" + report)
+    if notify and report != prev and SUPER_AGENT_NAME in live:
+        ok, reason = safe_prompt_super(f"【巡检】\n{report}\n（看屏幕或进度用 team peek <名字>）")
+        if ok:
+            os.makedirs(os.path.dirname(WATCH_STATE), exist_ok=True)
+            with open(WATCH_STATE, "w", encoding="utf-8") as f:
+                f.write(report)
+            print(f"已通知 {SUPER_AGENT_NAME}")
+        else:
+            print(f"巡检暂未打断 {SUPER_AGENT_NAME}（{reason}，将在下次巡检重试）")
+    sys.exit(1)
+
+
+def peek(name, lines=None):
+    if is_tid(name):
+        tid = norm_tid(name)
+        bmeta = {}
+        try:
+            bmeta = _thread_meta(board_thread(tid))
+        except (OSError, ValueError):
+            pass
+        if bmeta.get("runner") == "agy-headless":
+            print(agy_worker.format_peek_output(tid, THREADS_DIR, lines=lines, meta=bmeta))
+            return
+        alt = _live_pane_name(tid, bmeta, _live_agents_safe())
+        if alt:
+            if lines is None:
+                print(herdr("agent", "read", alt, "--source", "visible"))
+            else:
+                print(herdr("agent", "read", alt, "--source", "recent-unwrapped", "--lines", str(lines)))
+            return
+        print(agy_worker.format_peek_output(tid, THREADS_DIR, lines=lines, meta=bmeta))
+        return
+    if lines is None:
+        print(herdr("agent", "read", name, "--source", "visible"))
+    else:
+        print(herdr("agent", "read", name, "--source", "recent-unwrapped", "--lines", str(lines)))
+
+
+def ls():
+    agents = herdr("agent", "list")["result"]["agents"]
+    rows = [a for a in agents if a.get("name")]
+    if os.path.isdir(JOBS):
+        jobs = sorted(f for f in os.listdir(JOBS) if f.endswith(".json"))
+        for fn in jobs:
+            try:
+                with open(f"{JOBS}/{fn}", encoding="utf-8") as f:
+                    m = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(m, dict) or m.get("name") != fn[:-len(".json")]:
+                continue  # 不是 team job 的记录（比如轨迹同步的进度文件）
+            print(f"{m['name']:<14} job     {m.get('status') or '':<8} {str(m.get('turns', 0)) + '轮':<8} "
+                  f"{m.get('model', ''):<24} {m.get('cwd', '')}")
+    agy_rows = []
+    try:
+        store = _read_board()
+    except (OSError, ValueError):
+        store = {}
+    for th in store.get("threads") or []:
+        if not isinstance(th, dict) or not is_tid(str(th.get("id") or "")):
+            continue
+        tid = norm_tid(th["id"])
+        meta = _thread_meta(th)
+        if meta.get("runner") != "agy-headless":
+            continue
+        wstate_raw = agy_worker.read_worker_state(tid, THREADS_DIR) or {}
+        run_id = str(meta.get("run_id") or "")
+        wstate = {} if (run_id and wstate_raw.get("run_id") and wstate_raw.get("run_id") != run_id) else wstate_raw
+        alive = agy_worker.is_worker_alive(meta) or agy_worker.is_worker_alive(wstate)
+        rstate = _panel().pane_state(meta)
+        if not alive and rstate != "working":
+            continue
+        status = "idle" if (rstate == "idle" and alive) else "working"
+        pid = meta.get("worker_pid") or wstate.get("pid") or "-"
+        model = meta.get("model") or wstate.get("model") or ""
+        cwd = meta.get("cwd") or wstate.get("cwd") or ""
+        agy_rows.append((tid, status, pid, model, cwd))
+    for tid, status, pid, model, cwd in agy_rows:
+        print(f"{tid:<14} {'agy-p':<7} {status:<8} {'pid=' + str(pid):<12} {model:<24} {cwd}")
+    if not rows and not agy_rows:
+        print("还没有 pane 成员。先运行 team up。")
+        return
+    if rows:
+        labels = {p["pane_id"]: p.get("label") or "" for p in herdr("pane", "list")["result"]["panes"]}
+        for a in rows:
+            print(f"{a['name']:<14} {a.get('agent') or '':<7} {a.get('agent_status') or '':<8} "
+                  f"{a['pane_id']:<8} {labels.get(a['pane_id'], ''):<24} {a.get('cwd') or ''}")
+
+
+def down(names):
+    spawned = {}
+    if os.path.exists(REGISTRY):
+        with open(REGISTRY, encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    r = json.loads(line)
+                    spawned[r["name"]] = r["pane_id"]
+    agents = live_agents()
+    targets = names or [n for n in spawned if n in agents]
+    for n in targets:
+        if is_tid(n):
+            thread_close(norm_tid(n))
+        elif n not in spawned:
+            print(f"跳过 {n}：不是 team 起的")
+        elif n not in agents or agents[n]["pane_id"] != spawned[n]:
+            print(f"跳过 {n}：已经不在了")
+        else:
+            if n == SUPER_AGENT_NAME:
+                try:  # 下次 team up 据此续回
+                    capture_super_session(
+                        spawned[n],
+                        via="down",
+                        kind=(agents.get(n) or {}).get("agent"),
+                    )
+                except OSError:
+                    pass
+            herdr("pane", "close", spawned[n])
+            print(f"已关闭 {n}（{spawned[n]}）")
+
+
+def _read_prompt(a):
+    given = [x for x in (a.prompt is not None, a.prompt_file is not None, a.stdin) if x]
+    if len(given) > 1:
+        sys.exit("--prompt / --prompt-file / --stdin 只能选一个")
+    if a.prompt_file:
+        with open(a.prompt_file, encoding="utf-8") as f:
+            return f.read()
+    if a.stdin:
+        return sys.stdin.read()
+    return read_text(a.prompt) if a.prompt else None
+
+
+def _level_arg(p, default=None):
+    p.add_argument("--level", choices=[*LEVELS, *LEVEL_ALIASES], default=default,
+                   help="deep（默认，复杂任务）/ fast（轻量）")
+    p.add_argument("--kind", choices=["agy", "claude"], default=None)
+    p.add_argument("--model")
+    p.add_argument("--effort")
+
+
+def init_cmd(target_dir=None):
+    """初始化 Workspace 目录与模板文件（绝不覆盖已有文件，无需 herdr 运行）。"""
+    try:
+        res = super_config.init_workspace(target_dir, engine_dir=ENGINE_DIR)
+    except ValueError as e:
+        sys.exit(str(e))
+    ws = res["workspace"]
+    created_dirs = res["created_dirs"]
+    skipped_dirs = res["skipped_dirs"]
+    created_files = res["created_files"]
+    skipped_files = res["skipped_files"]
+    print(f"Workspace: {ws}")
+    for d in created_dirs:
+        print(f"  [create dir]  {d}/")
+    for f in created_files:
+        print(f"  [create file] {f}")
+    for d in skipped_dirs:
+        print(f"  [skip dir]    {d}/")
+    for f in skipped_files:
+        print(f"  [skip file]   {f}")
+    print(
+        f"完成：新建目录 {len(created_dirs)}，新建文件 {len(created_files)}，"
+        f"跳过已有目录 {len(skipped_dirs)}，跳过已有文件 {len(skipped_files)}。"
+    )
+    return res
+
+
+def _add_super_up_args(p):
+    p.add_argument("--kind", choices=["agy", "claude"], default=None, help="Super 运行 CLI（agy / claude）")
+    p.add_argument("--model", default=None, help="Super 模型名")
+    p.add_argument("--effort", default=None, help="Super 推理强度（传空字符串 \"\" 表示清除）")
+    p.add_argument("--fresh", action="store_true", help="不续接上次的 Super 会话，直接新开")
+    p.add_argument("--replace", action="store_true", help="若 Super 已在运行，关闭旧 pane 并按目标配置重启")
+    p.add_argument("--json", dest="json_out", action="store_true", help="以单行 JSON 输出结果")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="team", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True,
+                            metavar="{init,up,switch,run,say,report,close,ls,ask,job,peek,watch,down}")
+    ini = sub.add_parser(
+        "init",
+        help="初始化 Workspace 目录、super.json、context/ 模板与 AGENTS.local.md 模板（不覆盖已有文件）",
+    )
+    ini.add_argument(
+        "dir",
+        nargs="?",
+        default=None,
+        help="目标 Workspace 目录（默认 $SUPER_HOME / $SUPER_DIR / ~/super）",
+    )
+    upp = sub.add_parser("up")
+    _add_super_up_args(upp)
+    sw = sub.add_parser("switch", help="切换 Super 的 CLI/模型/effort（等价于 team up --replace）")
+    _add_super_up_args(sw)
+    rn = sub.add_parser("run")
+    rn.add_argument("tid")
+    rn.add_argument("--cwd")
+    rn.add_argument("--machine")
+    _level_arg(rn)
+    rn.add_argument("--prompt")
+    rn.add_argument("--prompt-file")
+    rn.add_argument("--stdin", action="store_true")
+    rn.add_argument("--replace", action="store_true")
+    rn.add_argument("--fresh", action="store_true", help="强制开启全新会话（不续接旧 session_id）")
+    sy = sub.add_parser("say"); sy.add_argument("tid"); sy.add_argument("text", nargs="?")
+    sy.add_argument("--stdin", action="store_true")
+    rp = sub.add_parser("report"); rp.add_argument("tid"); rp.add_argument("kind"); rp.add_argument("text")
+    cl = sub.add_parser("close"); cl.add_argument("tids", nargs="+")
+    sub.add_parser("ls")
+    ak = sub.add_parser("ask")
+    ak.add_argument("name")
+    ak.add_argument("text")
+    ak.add_argument("--timeout", type=int)
+    ak.add_argument("--no-read", action="store_true")
+    jb = sub.add_parser("job")
+    jb.add_argument("name")
+    jb.add_argument("text")
+    jb.add_argument("--cwd")
+    jb.add_argument("--model")
+    jb.add_argument("--effort")
+    jb.add_argument("--schema")
+    jb.add_argument("--timeout", type=int, default=0)
+    ad = sub.add_parser("_adopt", help=argparse.SUPPRESS); ad.add_argument("pane")
+    ad.add_argument("legacy", nargs="?", help=argparse.SUPPRESS)  # 旧版 team up 传的 kind
+    pk = sub.add_parser("peek"); pk.add_argument("name"); pk.add_argument("--lines", type=int, default=None)
+    wt = sub.add_parser("watch")
+    wt.add_argument("--stale", type=int, default=45)
+    wt.add_argument("--notify", action="store_true")
+    dp = sub.add_parser("down")
+    dp.add_argument("names", nargs="*")
+    a = ap.parse_args()
+    try:
+        if a.cmd == "init":
+            init_cmd(a.dir)
+        elif a.cmd == "up":
+            up(fresh=a.fresh, kind=a.kind, model=a.model, effort=a.effort, replace=a.replace, json_out=a.json_out)
+        elif a.cmd == "switch":
+            up(fresh=a.fresh, kind=a.kind, model=a.model, effort=a.effort, replace=True, json_out=a.json_out)
+        elif a.cmd == "run":
+            thread_run(norm_tid(a.tid), cwd=a.cwd, machine=a.machine, level=a.level, kind=a.kind,
+                       model=a.model, effort=a.effort, prompt=_read_prompt(a), replace=a.replace, fresh=a.fresh)
+        elif a.cmd == "say":
+            if a.stdin == (a.text is not None):
+                sys.exit("消息要么写在参数里，要么 --stdin，二选一")
+            text = sys.stdin.read() if a.stdin else a.text
+            if is_tid(a.tid):
+                thread_say(norm_tid(a.tid), text)
+            else:
+                st = _say_pane(a.tid, read_text(text))
+                print(f"已投递给 {a.tid}（它当时是 {st}）")
+        elif a.cmd == "report":
+            thread_report(norm_tid(a.tid), a.kind, a.text)
+        elif a.cmd == "close":
+            for t in a.tids:
+                if is_tid(t):
+                    thread_close(norm_tid(t))
+                else:
+                    down([t])
+        elif a.cmd == "ls":
+            ls()
+        elif a.cmd == "down":
+            down(a.names)
+        elif a.cmd == "ask":
+            ask(a.name, a.text, a.timeout, no_read=a.no_read)
+        elif a.cmd == "job":
+            job(a.name, a.text, a.cwd, a.model, a.effort, a.schema, a.timeout)
+        elif a.cmd == "peek":
+            peek(a.name, a.lines)
+        elif a.cmd == "_adopt":
+            adopt(a.pane)
+        elif a.cmd == "watch":
+            watch(a.stale, a.notify)
+    except HerdrError as e:
+        sys.exit(f"herdr 出错：{e}")
+
+
+if __name__ == "__main__":
+    main()

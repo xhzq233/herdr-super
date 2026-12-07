@@ -1,0 +1,32 @@
+# Build artifacts
+bin/herdr-super-web
+bin/herdr-super-web-*
+bin/super-web
+bin/super-web-*
+dist/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local workspace / runtime state (never commit user state into engine repo)
+/state/
+/threads/
+/jobs/
+/context/
+/team.jsonl
+/super.json
+/roles/*/AGENTS.local.md
+
+# OS / editor noise
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Local-only private sanitization denylist, test coverage & ad-hoc logs
+.sanitize-private-rules.json
+coverage.out
+*.log

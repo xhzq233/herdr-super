@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.herdr-super.trajectory-sync</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__PYTHON_BIN__</string>
+    <string>__ENGINE_DIR__/scripts/super-trajectory-sync.py</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>__SUPER_HOME__</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>SUPER_HOME</key>
+    <string>__SUPER_HOME__</string>
+    <key>SUPER_ENGINE_DIR</key>
+    <string>__ENGINE_DIR__</string>
+    <key>PATH</key>
+    <string>__PATH__</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+    <key>PYTHONUTF8</key>
+    <string>1</string>
+    <key>LANG</key>
+    <string>en_US.UTF-8</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+
+  <!-- 0077 octal = 63 decimal -->
+  <key>Umask</key>
+  <integer>63</integer>
+
+  <key>StandardOutPath</key>
+  <string>__SUPER_HOME__/jobs/super-trajectory-sync.stdout.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>__SUPER_HOME__/jobs/super-trajectory-sync.stderr.log</string>
+</dict>
+</plist>

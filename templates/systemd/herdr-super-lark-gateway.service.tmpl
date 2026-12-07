@@ -1,0 +1,33 @@
+# herdr-super built-in toggleable Lark Gateway (herdr-super-lark-gateway)
+#
+# Disabled by default (`lark_gateway.enabled: false` in $SUPER_HOME/super.json ->
+# exits 0 cleanly without restarting). Enable in $SUPER_HOME/super.json and start:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now herdr-super-lark-gateway.service
+# Logs:
+#   journalctl --user -u herdr-super-lark-gateway -f
+#
+# Supports both:
+#   - `bridge.transport = "direct"`     (single-machine Linux/Mac or VPN Bridge URL)
+#   - `bridge.transport = "ssh_tunnel"` (cross-machine split: auto-reconnecting SSH tunnel)
+
+[Unit]
+Description=herdr-super Lark Gateway daemon (with optional SSH tunnel)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__SUPER_HOME__
+Environment=SUPER_HOME=__SUPER_HOME__
+Environment=SUPER_ENGINE_DIR=__ENGINE_DIR__
+Environment=PATH=__PATH__
+Environment=PYTHONUNBUFFERED=1
+Environment=LANG=C.UTF-8
+ExecStart=__ENGINE_DIR__/bin/herdr-super-lark-gateway
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+UMask=0077
+
+[Install]
+WantedBy=default.target

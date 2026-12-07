@@ -1,0 +1,31 @@
+# Herdr Super personal workspace ($SUPER_HOME) .gitignore
+#
+# Tracked in your private workspace repo:
+#   super.json, context/, roles/*/AGENTS.local.md, .gitignore
+# Ignored (runtime state, outputs, symlinks, backups, local noise):
+
+# Runtime state & outputs
+/state/
+/threads/
+/jobs/
+/team.jsonl
+
+# Symlinked CLI wrappers & migration backups
+/bin/
+/.migration-backup-*/
+
+# Secrets & local credentials (never commit plaintext secrets)
+*.key
+*.pem
+.env
+.env.*
+
+# Python / OS / editor noise
+__pycache__/
+*.py[cod]
+.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

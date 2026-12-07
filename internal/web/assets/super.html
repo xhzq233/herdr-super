@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN" data-base-path="__BASE_PATH__" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#111419">
+  <link rel="manifest" href="__MANIFEST__">
+  <link rel="apple-touch-icon" href="__ICON__">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <title>__TITLE__</title>
+  <script>(function(){try{var p=localStorage.getItem("herdr-super-theme");if(p!=="light"&&p!=="dark")p="system";var r=p==="system"?(window.matchMedia&&window.matchMedia("(prefers-color-scheme: light)").matches?"light":"dark"):p;var d=document.documentElement;d.setAttribute("data-theme",r);d.setAttribute("data-theme-pref",p);var m=document.querySelector('meta[name="theme-color"]');if(m)m.setAttribute("content",r==="light"?"#f5f6f8":"#111419");}catch(e){document.documentElement.setAttribute("data-theme","dark");}})();</script>
+  <link rel="preload" as="font" type="font/woff2" href="__FONT_REGULAR__" crossorigin>
+  <link rel="stylesheet" href="__ASSET_CSS__">
+</head>
+<body class="sv sv-page" data-mobile-view="list">
+  <div class="sv-edge" aria-hidden="true"></div>
+  <div id="super-shell" class="sv-shell">
+  <header class="sv-topbar">
+    <div class="sv-brand">
+      <span class="sv-brand-mark" aria-hidden="true">S</span>
+      <h1 id="brand-name" class="sv-brand-name">Super <span>Agent</span></h1>
+    </div>
+    <span id="sync-status" class="sv-sync" data-state="idle" role="status" aria-live="polite" title="连接中…">
+      <i class="sv-sync-dot" aria-hidden="true"></i>
+      <span id="sync-text" class="sv-sync-text">连接中…</span>
+    </span>
+    <button id="super-statusline" class="sv-agy-bar" type="button" hidden aria-expanded="false" aria-haspopup="dialog" aria-label="Super 运行配置与额度详情"></button>
+    <div class="sv-topbar-actions">
+      <button id="new-thread-btn" class="sv-icon-btn sv-new-btn" type="button" title="新建 Thread" aria-label="新建 Thread" aria-expanded="false"><svg class="sv-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5.5v13M5.5 12h13"/></svg><span class="sv-new-btn-label">新建</span></button>
+      <button id="theme-toggle-btn" class="sv-icon-btn sv-theme-btn" type="button" data-theme-pref="system" title="主题：跟随系统，点击切换浅色" aria-label="主题：跟随系统，点击切换浅色"><svg class="sv-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></button>
+      <button id="refresh-btn" class="sv-icon-btn" type="button" title="立即刷新" aria-label="立即刷新"><svg class="sv-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/></svg></button>
+      <a id="terminal-link" class="sv-icon-btn sv-terminal-link" href="/" title="返回终端" hidden><svg class="sv-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 8 4 4-4 4M12 17h7"/></svg><span>终端</span></a>
+    </div>
+  </header>
+
+  <main class="sv-workspace">
+    <aside id="list-pane" class="sv-list-pane" aria-label="Thread 列表">
+      <div class="sv-list-head">
+        <div class="sv-search-wrap">
+          <svg class="sv-ico sv-search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16.2 16.2 4.3 4.3"/></svg>
+          <input id="thread-search" class="sv-search-input" type="search" placeholder="搜索 Thread…" aria-label="搜索 Thread" autocomplete="off" spellcheck="false">
+          <kbd id="thread-search-kbd" class="sv-search-kbd" aria-hidden="true">⌘K</kbd>
+          <button id="thread-search-clear" class="sv-search-clear" type="button" hidden title="清除搜索 (Esc)" aria-label="清除搜索"><svg class="sv-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+        </div>
+        <nav id="filter-bar" class="sv-seg" aria-label="状态筛选"></nav>
+      </div>
+      <div id="thread-list" class="sv-list sv-list-scroll" role="list"></div>
+    </aside>
+
+    <section id="detail-pane" class="sv-detail-pane" aria-label="Thread 详情">
+      <div id="detail-empty" class="sv-detail-empty">
+        <div class="sv-empty-hub">
+          <div class="sv-empty-hero">
+            <div class="sv-empty-mark" aria-hidden="true">S</div>
+            <h2 class="sv-empty-title">有什么需要 Super 推进的？</h2>
+            <p class="sv-empty-sub">直接输入任务并回车，将自动新建 Thread 并交给 Super 调度。</p>
+          </div>
+          <form id="empty-compose-form" class="sv-empty-compose" autocomplete="off" novalidate>
+            <div class="sv-empty-card">
+              <input id="empty-title-input" class="sv-empty-title-input" type="text" maxlength="120" placeholder="标题（可选，留空自动从首行提取）" aria-label="标题（可选）" autocomplete="off" enterkeyhint="next" spellcheck="false">
+              <textarea id="empty-body-input" class="sv-input sv-empty-body-input" rows="2" placeholder="输入任务、问题或想法，Enter 直接交给 Super…" aria-label="任务内容" enterkeyhint="send"></textarea>
+              <div class="sv-empty-toolbar">
+                <button id="empty-attach-btn" class="sv-attach sv-empty-attach" type="button" title="添加图片（也可以粘贴或拖进来）" aria-label="添加图片"><svg class="sv-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5.5v13M5.5 12h13"/></svg></button>
+                <span class="sv-empty-status"><span id="empty-compose-feedback" class="sv-feedback" role="status" aria-live="polite"></span></span>
+                <span class="sv-empty-hint" aria-hidden="true">Enter 发送 · Shift+Enter 换行</span>
+                <button id="empty-send-btn" class="sv-send sv-empty-send" type="submit" title="发送（Enter）" aria-label="发送"><svg class="sv-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
+              </div>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <div id="compose-view" class="sv-detail sv-compose" hidden>
+        <header class="sv-detail-head">
+          <button id="compose-back-btn" class="sv-icon-btn sv-back" type="button" aria-label="返回列表"><svg class="sv-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button>
+          <div class="sv-detail-titles">
+            <h2 class="sv-detail-title">新建 Thread</h2>
+            <div class="sv-detail-meta"><span class="sv-compose-sub">交给 Super 的新事项</span></div>
+          </div>
+        </header>
+        <div class="sv-detail-scroll sv-compose-scroll">
+          <div id="compose-host" class="sv-compose-host"></div>
+        </div>
+      </div>
+
+      <div id="detail-view" class="sv-detail" hidden>
+        <header class="sv-detail-head">
+          <button id="mobile-back-btn" class="sv-icon-btn sv-back" type="button" aria-label="返回列表"><svg class="sv-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button>
+          <div class="sv-detail-titles">
+            <h2 id="detail-title" class="sv-detail-title"></h2>
+            <div class="sv-detail-meta">
+              <span id="detail-status" class="sv-status" hidden><i class="sv-dot" aria-hidden="true"></i><span class="sv-status-label"></span></span>
+              <button id="detail-id" class="sv-id-chip" type="button" title="复制 Thread ID"></button>
+              <span id="detail-runtime" class="sv-rt" hidden></span>
+            </div>
+          </div>
+          <button id="detail-files-btn" class="sv-icon-btn sv-files-btn" type="button" aria-pressed="false" aria-controls="files-pane" aria-label="文件浏览器" title="文件浏览器"><svg class="sv-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5A2 2 0 0 1 5.5 4.5h4.2l2 2h6.8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2Z"/></svg><span class="sv-files-label">文件</span></button>
+        </header>
+
+        <div class="sv-detail-split">
+          <div class="sv-detail-chat">
+            <div class="sv-detail-body">
+              <div id="detail-scroll" class="sv-detail-scroll">
+                <div id="detail-messages" class="sv-stream"></div>
+              </div>
+              <button id="scroll-bottom-btn" class="sv-scroll-bottom" type="button" hidden aria-label="回到底部" title="回到底部"><svg class="sv-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg></button>
+            </div>
+
+            <form id="reply-form" class="sv-composer" autocomplete="off">
+              <div class="sv-composer-inner">
+                <div class="sv-composer-box">
+                  <textarea id="reply-input" class="sv-input" rows="1" placeholder="回复 Super…" aria-label="回复内容" enterkeyhint="send"></textarea>
+                  <button id="reply-send-btn" class="sv-send" type="submit" title="发送（Enter）" aria-label="发送"><svg class="sv-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
+                </div>
+                <div class="sv-composer-foot">
+                  <span id="reply-feedback" class="sv-feedback" role="status" aria-live="polite"></span>
+                </div>
+              </div>
+            </form>
+          </div>
+
+          <div id="files-backdrop" class="sv-files-backdrop" hidden></div>
+          <aside id="files-pane" class="sv-files-pane" hidden aria-label="文件浏览器"></aside>
+        </div>
+      </div>
+    </section>
+  </main>
+  </div>
+
+  <script>window.__SUPER_CONFIG__=__SUPER_CONFIG_JSON__;if(window.__SUPER_CONFIG__&&window.__SUPER_CONFIG__.title){var b=document.getElementById("brand-name");if(b)b.textContent=window.__SUPER_CONFIG__.title;}</script>
+  <script defer src="__ASSET_JS__"></script>
+</body>
+</html>

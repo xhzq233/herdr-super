@@ -1,0 +1,71 @@
+{
+  "local_machine": "local",
+  "herdr_session": "",
+  "herdr_bin": "herdr",
+  "super_agent_name": "super",
+  "super": {
+    "kind": "agy",
+    "model": "gemini-2.5-pro",
+    "effort": "",
+    "extra_args": ["--dangerously-skip-permissions"],
+    "models": {
+      "agy": ["gemini-2.5-pro"],
+      "claude": ["opus", "sonnet"]
+    },
+    "efforts": {
+      "agy": ["", "low", "medium", "high", "xhigh", "max"],
+      "claude": ["", "low", "medium", "high", "xhigh", "max"]
+    },
+    "model_filter": {
+      "include_overflow": false,
+      "include_lightweight": false,
+      "exclude_patterns": [],
+      "include_models": []
+    }
+  },
+  "levels": {
+    "deep": {
+      "agy": ["gemini-2.5-pro", null],
+      "claude": ["opus", "max"]
+    },
+    "fast": {
+      "agy": ["gemini-2.5-flash", null],
+      "claude": ["sonnet", "high"]
+    }
+  },
+  "job_default_model": "gemini-2.5-flash",
+  "run_workflow_hint": "遇到多文件、跨仓或可并行的任务，先读 run-workflow skill，用 run_workflow（Dynamic workflow）编排；单点小改直接做。",
+  "context_files": [
+    "context/README.md",
+    "context/projects/README.md",
+    "context/infra/README.md"
+  ],
+  "board": {
+    "title": "Herdr Super",
+    "timezone": "Asia/Shanghai",
+    "extra_context_keys": [],
+    "extra_image_roots": ["state/media"]
+  },
+  "inbox": {
+    "dir": "state/inbox",
+    "legacy_dirs": [],
+    "max_events": 200
+  },
+  "lark_gateway": {
+    "enabled": false,
+    "state_dir": "~/.local/share/herdr-super/lark-gateway",
+    "media_dir": "state/media",
+    "bridge": {
+      "repo": "https://github.com/xhzq233/LarkAgentX",
+      "transport": "direct",
+      "url": "",
+      "token_file": "",
+      "ssh": {
+        "host": "",
+        "local_port": 18766,
+        "remote_host": "127.0.0.1",
+        "remote_port": 8766
+      }
+    }
+  }
+}

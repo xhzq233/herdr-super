@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+"""安全投递看板回复到 Super 终端。
+
+用法:
+  panel-deliver <thread_id> <msg_id>
+
+并发与安全约束:
+1. 通过 panel-deliver.lock 串行排队多条回复，避免并发打架；排队也算在同一个期限里（默认 300 秒），
+   所以总能在网关 6 分钟的硬超时之前自己结束、把结果写回看板。
+2. 投递前等 `herdr agent get super` 为 idle/done 再发，不读屏；Super 停在审批或提问框上直接记失败，
+   不在线或一直在忙就等到期限。
+3. 投递瞬间与 `team` 共用 `jobs/super-prompt.lock` 防止跨来源撞车；发出前把当前工作 Thread 切到这条
+   （state/active-thread.json），投递头附一行精简上下文：【看板回复】tNNN [cwd=… | kind=… | pane=…]。
+4. 投递成功后按锁序（threads.json.lock → messages.json.lock）原子更新 threads/<tid>.d/messages.json 与 state/threads.json：
+   把本次同 Thread 聚合送达的消息全部标为 delivered=true（清掉 delivery_error / retried_at）并刷新索引统计；
+   失败（超时、Super 停在审批框、herdr 出错、被 SIGTERM 中止）记 delivery_error 一句原因并刷新索引统计，看板显示「未送达 · 点此重试」。
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+BIN_DIR = os.path.dirname(os.path.realpath(__file__))
+ENGINE_DIR = os.path.dirname(BIN_DIR)
+if ENGINE_DIR not in sys.path:
+    sys.path.insert(0, ENGINE_DIR)
+
+from lib import super_config, thread_store
+
+DEFAULT_TARGET = "super"
+
+# delivery_error 的说法：reason 是 safe_prompt_target 的结果（timeout_<最后的状况> 或直接的原因）。
+FAIL_TEXT = {
+    "busy": "Super 一直在忙",
+    "working": "Super 一直在忙",
+    "offline": "Super 不在线",
+    "blocked": "Super 停在审批或提问框上",
+    "queue": "前面还有消息没投完",
+    "interrupted": "投递被中止",
+}
+
+_MODS = {}
+
+
+def _load(name, filename):
+    """复用同目录的 bin/panel（当前工作 Thread、精简上下文）。"""
+    if name not in _MODS:
+        loader = importlib.machinery.SourceFileLoader(name, os.path.join(BIN_DIR, filename))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        _MODS[name] = mod
+    return _MODS[name]
+
+
+def panel_mod():
+    return _load("super_panel_for_deliver", "panel")
+
+
+class Interrupted(Exception):
+    """SIGTERM：网关或守护管理器叫停。"""
+
+
+class HerdrError(Exception):
+    def __init__(self, code, message):
+        super().__init__(f"{code}: {message}")
+        self.code = code
+
+
+def threads_file_path():
+    return super_config.threads_file()
+
+
+def deliver_lock_path():
+    return super_config.deliver_lock_file(threads_path=threads_file_path())
+
+
+def prompt_lock_path():
+    return super_config.prompt_lock_file(threads_path=threads_file_path())
+
+
+def herdr_bin():
+    return os.environ.get("PANEL_DELIVER_HERDR") or super_config.load_config()["herdr_bin"]
+
+
+def build_herdr_env(base_env=None):
+    return super_config.build_herdr_env(base_env=base_env)
+
+
+def herdr(*args):
+    p = subprocess.run([herdr_bin(), *args], capture_output=True, text=True, env=build_herdr_env())
+    if p.returncode != 0:
+        raw = (p.stderr or p.stdout).strip()
+        code, msg = "error", raw
+        try:
+            err = json.loads(raw).get("error", {})
+            code, msg = err.get("code", code), err.get("message", msg)
+        except ValueError:
+            pass
+        raise HerdrError(code, msg)
+    out = p.stdout.strip()
+    if out.startswith("{"):
+        try:
+            return json.loads(out)
+        except ValueError:
+            return out
+    return out
+
+
+def get_agent_status(target):
+    try:
+        res = herdr("agent", "get", target)
+    except HerdrError:
+        return None
+    if isinstance(res, dict) and isinstance(res.get("result"), dict):
+        agent = res["result"].get("agent")
+        if isinstance(agent, dict):
+            return agent.get("agent_status")
+    return None
+
+
+@contextlib.contextmanager
+def file_lock(path, exclusive=True, nonblocking=False):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        flags = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | (fcntl.LOCK_NB if nonblocking else 0)
+        fcntl.flock(fd, flags)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+read_store_unlocked = thread_store.read_store_unlocked
+write_store_atomic_unlocked = thread_store.write_store_atomic_unlocked
+
+
+def _find_msg(messages, msg_id):
+    for msg in messages or []:
+        if msg.get("id") == msg_id:
+            return msg
+    return None
+
+
+def load_target(data_path, thread_id, msg_id):
+    with thread_store.store_lock(data_path, exclusive=False):
+        store = thread_store.read_store_unlocked(data_path)
+        th = thread_store.find_thread(store, thread_id)
+        if th is None:
+            return None, None
+        tid = th["id"]
+        mp = thread_store.messages_file_path(tid, data_path=data_path)
+        if not os.path.exists(mp):
+            return th, None
+        with thread_store.messages_lock(mp, exclusive=False):
+            doc = thread_store.read_messages_unlocked(mp, tid=tid)
+        return th, _find_msg(doc["messages"], msg_id)
+
+
+def mark_batch_delivered(data_path, thread_id, msg_ids):
+    """加锁原子标记同一批消息为已送达（清掉 delivery_error / retried_at）并刷新 v2 索引统计。"""
+    targets = set(msg_ids)
+    if not targets:
+        return False
+    with thread_store.store_lock(data_path, exclusive=True):
+        store = thread_store.read_store_unlocked(data_path)
+        th = thread_store.find_thread(store, thread_id)
+        if th is None:
+            return False
+        tid = th["id"]
+        mp = thread_store.messages_file_path(tid, data_path=data_path)
+        if not os.path.exists(mp):
+            return False
+        with thread_store.messages_lock(mp, exclusive=True):
+            doc = thread_store.read_messages_unlocked(mp, tid=tid)
+            changed = False
+            for msg in doc["messages"]:
+                if msg.get("id") in targets:
+                    if msg.get("delivered") is not True or "delivery_error" in msg or "retried_at" in msg:
+                        msg["delivered"] = True
+                        msg.pop("delivery_error", None)
+                        msg.pop("retried_at", None)
+                        changed = True
+            if not changed:
+                return False
+            thread_store.write_messages_atomic_unlocked(mp, doc)
+            thread_store.refresh_thread_index_stats(th, doc["messages"])
+        thread_store.write_store_atomic_unlocked(data_path, store)
+        return True
+
+
+def mark_delivered(data_path, thread_id, msg_id):
+    return mark_batch_delivered(data_path, thread_id, [msg_id])
+
+
+def mark_batch_failed(data_path, thread_id, msg_ids, text):
+    """加锁记下没送达的原因并刷新 v2 索引统计；已经送达的（别的进程抢先投了）不动。"""
+    targets = set(msg_ids)
+    if not targets:
+        return False
+    with thread_store.store_lock(data_path, exclusive=True):
+        store = thread_store.read_store_unlocked(data_path)
+        th = thread_store.find_thread(store, thread_id)
+        if th is None:
+            return False
+        tid = th["id"]
+        mp = thread_store.messages_file_path(tid, data_path=data_path)
+        if not os.path.exists(mp):
+            return False
+        with thread_store.messages_lock(mp, exclusive=True):
+            doc = thread_store.read_messages_unlocked(mp, tid=tid)
+            changed = False
+            for msg in doc["messages"]:
+                if msg.get("id") in targets:
+                    if msg.get("delivered") is True or msg.get("delivery_error") == text:
+                        continue
+                    msg["delivery_error"] = text
+                    changed = True
+            if not changed:
+                return False
+            thread_store.write_messages_atomic_unlocked(mp, doc)
+            thread_store.refresh_thread_index_stats(th, doc["messages"])
+        thread_store.write_store_atomic_unlocked(data_path, store)
+        return True
+
+
+def mark_failed(data_path, thread_id, msg_id, text):
+    """记下没送达的原因；已经送达的（别的进程抢先投了）不动。"""
+    return mark_batch_failed(data_path, thread_id, [msg_id], text)
+
+
+def describe_failure(reason, waited_sec):
+    """看板上那句「未送达」的原因，如「Super 一直在忙，等了 5 分钟没投出去」。"""
+    timeout = reason.startswith("timeout_")
+    code = reason[len("timeout_"):] if timeout else reason
+    text = FAIL_TEXT.get(code) or (code[len("error: "):] if code.startswith("error: ") else f"投递出错（{code}）")
+    if timeout:
+        mins = waited_sec / 60
+        text += f"，等了 {mins:.0f} 分钟没投出去" if mins >= 1 else f"，等了 {max(1, round(waited_sec))} 秒没投出去"
+    return text[:200]
+
+
+def _short_ts(ts):
+    raw = str(ts or "").strip()
+    if not raw:
+        return ""
+    if "T" in raw:
+        time_part = raw.split("T", 1)[1]
+        for sep in ("+", "-", "Z"):
+            if sep in time_part:
+                time_part = time_part.split(sep, 1)[0]
+        return time_part[:8]
+    return raw[:19]
+
+
+def format_delivery_payload(thread_id, text, tag="", messages=None):
+    """【看板回复】tNNN [cwd=… | kind=…]（tag 为空就只有编号），单条保持原样，多条按时间顺序分段聚合。"""
+    header = f"【看板回复】{thread_id}{(' ' + tag) if tag else ''}"
+    if messages is None or len(messages) <= 1:
+        body = messages[0].get("text", "") if messages else text
+        return f"{header}\n{body}"
+    blocks = [f"（连续 {len(messages)} 条待投递回复已合并，按时间顺序）"]
+    for idx, msg in enumerate(messages, start=1):
+        ts_label = _short_ts(msg.get("ts"))
+        prefix = f"[{idx}] ({ts_label})" if ts_label else f"[{idx}]"
+        blocks.append(f"{prefix}\n{msg.get('text', '')}")
+    return f"{header}\n" + "\n\n".join(blocks)
+
+
+def collect_pending_batch(messages, msg_id):
+    """收集同一 Thread 内按时间顺序待投递的 user 消息；仅目标 msg_id 自身允许带旧 delivery_error 重投。"""
+    batch = []
+    for m in messages or []:
+        if m.get("role") != "user":
+            continue
+        if m.get("delivered") is True:
+            continue
+        if m.get("id") == msg_id or not m.get("delivery_error"):
+            batch.append(m)
+    return batch
+
+
+def current_batch_payload(data_path, thread_id, msg_id, batch_ids=None):
+    """发出那一刻现读看板：聚合同一 Thread 当前所有待投递消息，并记录本批纳入的 msg_id。"""
+    with thread_store.store_lock(data_path, exclusive=False):
+        store = thread_store.read_store_unlocked(data_path)
+        th = thread_store.find_thread(store, thread_id)
+        msgs = []
+        if th is not None:
+            tid = th["id"]
+            mp = thread_store.messages_file_path(tid, data_path=data_path)
+            if os.path.exists(mp):
+                with thread_store.messages_lock(mp, exclusive=False):
+                    msgs = thread_store.read_messages_unlocked(mp, tid=tid)["messages"]
+    msg = _find_msg(msgs, msg_id)
+    actual_id = th["id"] if th is not None and th.get("id") else thread_id
+    tag = panel_mod().context_tag(th) if th is not None else ""
+    batch = collect_pending_batch(msgs, msg_id)
+    if not batch and msg is not None and msg.get("delivered") is not True:
+        batch = [msg]
+    if batch_ids is not None:
+        batch_ids[:] = [m["id"] for m in batch if m.get("id")]
+        if not batch_ids:
+            batch_ids.append(msg_id)
+    return format_delivery_payload(actual_id, (msg or {}).get("text", ""), tag, messages=batch or None)
+
+
+def current_payload(data_path, thread_id, msg_id):
+    """发出那一刻现读看板：执行窗口刚开或刚关也带得上。"""
+    return current_batch_payload(data_path, thread_id, msg_id)
+
+
+def set_active_thread(thread_id):
+    try:
+        panel_mod().write_active_thread(thread_id, "panel-deliver")
+    except OSError as e:
+        sys.stderr.write(f"panel-deliver: 当前工作 Thread 没切成：{e}\n")
+
+
+def acquire_until(path, deadline, poll_sec):
+    """排他锁，等到 deadline 为止；拿到返回 fd，超时返回 None。"""
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                os.close(fd)
+                return None
+            time.sleep(min(max(0.05, poll_sec), left))
+        except BaseException:
+            os.close(fd)
+            raise
+
+
+def release(fd):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def safe_prompt_target(target, payload, *, deadline, poll_sec, settle_sec, p_lock_path, on_send=None, sent=None):
+    """等 target 空闲（idle/done）再投；payload 可以是字符串或 () -> 字符串（发出那一刻再拼）。
+
+    返回 (ok, reason)。on_send() 在发出前调用；sent 是个 list：开始调 herdr agent prompt 时放 "trying"，
+    它成功返回后再放 "sent"（中途被打断时据此判断：宁可让用户重试一遍，也不把没送到的标成已送达）。
+    """
+    last_reason = "busy"
+
+    while True:
+        st = get_agent_status(target)
+        if st is None:
+            last_reason = "offline"
+        elif st == "blocked":
+            return False, "blocked"
+        elif st in ("idle", "done"):
+            try:
+                with file_lock(p_lock_path, exclusive=True, nonblocking=True):
+                    st2 = get_agent_status(target)
+                    if st2 is None:
+                        last_reason = "offline"
+                    elif st2 == "blocked":
+                        return False, "blocked"
+                    elif st2 in ("idle", "done"):
+                        text = payload() if callable(payload) else payload
+                        if on_send is not None:
+                            on_send()
+                        if sent is not None:
+                            sent.append("trying")
+                        herdr("agent", "prompt", target, text)
+                        if sent is not None:
+                            sent.append("sent")
+                        if settle_sec > 0:
+                            time.sleep(settle_sec)
+                        return True, "ok"
+                    else:
+                        last_reason = st2 or "busy"
+            except BlockingIOError:
+                last_reason = "busy"
+        else:
+            last_reason = st or "busy"
+
+        if time.monotonic() >= deadline:
+            return False, f"timeout_{last_reason}"
+        time.sleep(max(0.05, min(poll_sec, max(0.0, deadline - time.monotonic()))))
+
+
+def _delivery_skip_reason(cfg, data_path):
+    """Return a non-empty skip reason before touching locks or invoking host herdr."""
+    if super_config._is_truthy_env(os.environ.get("SUPER_NO_DELIVER")):
+        return "SUPER_NO_DELIVER/SUPER_TEST_MODE"
+
+    explicit_herdr_bin = (os.environ.get("PANEL_DELIVER_HERDR") or "").strip()
+    if explicit_herdr_bin:
+        return ""
+
+    if super_config._is_truthy_env(os.environ.get("SUPER_TEST_MODE")):
+        return "SUPER_NO_DELIVER/SUPER_TEST_MODE"
+
+    cur_sock = (os.environ.get("HERDR_SOCKET_PATH") or "").strip()
+    if super_config._is_truthy_env(os.environ.get("HERDR_NO_HOST_DISCOVERY")) or super_config._is_disabled_sentinel(cur_sock):
+        return "HERDR_NO_HOST_DISCOVERY/HERDR_SOCKET_PATH disabled"
+
+    has_valid_sock = bool(cur_sock and super_config._is_unix_socket(cur_sock))
+    has_cfg_session = bool(str((cfg or {}).get("herdr_session") or "").strip())
+    allow_tmp_host = (os.environ.get("SUPER_ALLOW_TMP_HOST_HERDR") or "").strip() == "1"
+    if not has_valid_sock and not has_cfg_session and not allow_tmp_host:
+        home = (os.environ.get("HOME") or os.path.expanduser("~")).strip()
+        super_home = super_config.get_super_home()
+        if super_config.is_isolated_temp_workspace(super_home, home) or (
+            not super_config._has_explicit_home_env()
+            and super_config.is_isolated_temp_workspace(os.path.dirname(data_path), home)
+        ):
+            return "isolated temp workspace; refusing host herdr delivery"
+    return ""
+
+
+def deliver(thread_id, msg_id, *, target=None, max_wait=None, poll_sec=None, settle_sec=None):
+    if super_config._is_truthy_env(os.environ.get("SUPER_NO_DELIVER")) or (
+        super_config._is_truthy_env(os.environ.get("SUPER_TEST_MODE"))
+        and not (os.environ.get("PANEL_DELIVER_HERDR") or "").strip()
+    ):
+        sys.stderr.write("panel-deliver: skipped (SUPER_NO_DELIVER/SUPER_TEST_MODE)\n")
+        return 0
+
+    data_path = threads_file_path()
+    cfg = super_config.load_config()
+    skip_reason = _delivery_skip_reason(cfg, data_path)
+    if skip_reason:
+        sys.stderr.write(f"panel-deliver: skipped ({skip_reason})\n")
+        return 0
+
+    target = target or os.environ.get("PANEL_DELIVER_TARGET") or cfg.get("super_agent_name") or DEFAULT_TARGET
+    max_wait = float(os.environ.get("PANEL_DELIVER_MAX_WAIT", "300")) if max_wait is None else float(max_wait)
+    poll_sec = float(os.environ.get("PANEL_DELIVER_POLL", "1.5")) if poll_sec is None else float(poll_sec)
+    settle_sec = float(os.environ.get("PANEL_DELIVER_SETTLE", "0.5")) if settle_sec is None else float(settle_sec)
+    started = time.monotonic()
+    deadline = started + max(0.0, max_wait)
+    sent = []
+    attempted_ids = []
+    actual_tid = thread_id
+
+    def fail(reason, target_ids=None):
+        text = describe_failure(reason, time.monotonic() - started)
+        ids = target_ids if target_ids else [msg_id]
+        try:
+            mark_batch_failed(data_path, actual_tid, ids, text)
+        except (OSError, ValueError) as e:
+            sys.stderr.write(f"panel-deliver: 失败原因没写回看板：{e}\n")
+        sys.stderr.write(f"panel-deliver: failed to deliver {actual_tid}/{','.join(ids)}: {reason}\n")
+        return 1
+
+    lock = None
+    try:
+        th, msg = load_target(data_path, thread_id, msg_id)
+        if th is None:
+            sys.stderr.write(f"panel-deliver: thread not found: {thread_id}\n")
+            return 2
+        actual_tid = th.get("id") or thread_id
+        if msg is None:
+            sys.stderr.write(f"panel-deliver: message not found: {thread_id}/{msg_id}\n")
+            return 2
+        if msg.get("delivered") is True:
+            return 0
+        initial_error = msg.get("delivery_error")
+        lock = acquire_until(deliver_lock_path(), deadline, poll_sec)
+        if lock is None:
+            return fail("timeout_queue")
+        # 排队期间可能已经被前一个进程（同 Thread batch 或重试）投出去了。
+        th, msg = load_target(data_path, actual_tid, msg_id)
+        if th is None or msg is None:
+            sys.stderr.write(f"panel-deliver: message not found: {thread_id}/{msg_id}\n")
+            return 2
+        actual_tid = th.get("id") or actual_tid
+        if msg.get("delivered") is True:
+            return 0
+        if not initial_error and msg.get("delivery_error"):
+            sys.stderr.write(f"panel-deliver: skipped {thread_id}/{msg_id}, batch already failed in queue\n")
+            return 1
+        try:
+            ok, reason = safe_prompt_target(
+                target,
+                lambda: current_batch_payload(data_path, actual_tid, msg_id, attempted_ids),
+                deadline=deadline,
+                poll_sec=poll_sec,
+                settle_sec=settle_sec,
+                p_lock_path=prompt_lock_path(),
+                on_send=lambda: set_active_thread(actual_tid),
+                sent=sent,
+            )
+        except HerdrError as e:
+            failed_ids = attempted_ids if "trying" in sent and attempted_ids else [msg_id]
+            if "trying" in sent:  # prompt 本身报错：可能已经送进去了一部分，交给人看过再重试
+                return fail(f"error: herdr 投递时出错（{e.code}），可能已送达，请先看 Super 终端再重试", failed_ids)
+            return fail(f"error: herdr 出错（{e.code}）", failed_ids)
+        if not ok:
+            return fail(reason)
+        mark_batch_delivered(data_path, actual_tid, attempted_ids or [msg_id])
+        return 0
+    except Interrupted:
+        if "sent" in sent:
+            mark_batch_delivered(data_path, actual_tid, attempted_ids or [msg_id])
+            return 0
+        failed_ids = attempted_ids if "trying" in sent and attempted_ids else [msg_id]
+        return fail("interrupted", failed_ids)
+    finally:
+        if lock is not None:
+            release(lock)
+
+
+def _on_term(signum, frame):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)  # 只认第一次：收尾（写回失败原因）别再被打断
+    raise Interrupted()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="panel-deliver", description="安全投递看板回复到 Super 终端")
+    parser.add_argument("thread_id", help="Thread ID（如 t001，兼容旧 th-001）")
+    parser.add_argument("msg_id", help="消息 ID（如 m-001）")
+    parser.add_argument("--target", default=None, help="目标 agent 名称（默认 super）")
+    parser.add_argument("--max-wait", type=float, default=None, help="最长等待秒数（排队加等 Super 空闲，默认 300）")
+    parser.add_argument("--poll", type=float, default=None, help="轮询间隔秒数")
+    parser.add_argument("--settle", type=float, default=None, help="投递后等待秒数")
+    args = parser.parse_args(argv)
+    signal.signal(signal.SIGTERM, _on_term)
+    rc = deliver(
+        args.thread_id,
+        args.msg_id,
+        target=args.target,
+        max_wait=args.max_wait,
+        poll_sec=args.poll,
+        settle_sec=args.settle,
+    )
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()

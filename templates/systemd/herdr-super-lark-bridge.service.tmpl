@@ -1,0 +1,33 @@
+# herdr-super optional local Lark Bridge supervisor (herdr-super-lark-bridge)
+#
+# Supervises an external zero-LLM LarkAgentX gateway-mode Fork process
+# (https://github.com/xhzq233/LarkAgentX, e.g. `lark gateway --host 127.0.0.1 --port 8766`)
+# on Linux for single-machine deployment. Configure `lark_gateway.bridge_server.command` in
+# $SUPER_HOME/super.json or pass `--command`.
+#
+# Manual enable:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now herdr-super-lark-bridge.service
+# Logs:
+#   journalctl --user -u herdr-super-lark-bridge -f
+
+[Unit]
+Description=herdr-super local Lark Bridge supervisor
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__SUPER_HOME__
+Environment=SUPER_HOME=__SUPER_HOME__
+Environment=SUPER_ENGINE_DIR=__ENGINE_DIR__
+Environment=PATH=__PATH__
+Environment=PYTHONUNBUFFERED=1
+Environment=LANG=C.UTF-8
+ExecStart=__ENGINE_DIR__/bin/herdr-super-lark-bridge
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+UMask=0077
+
+[Install]
+WantedBy=default.target

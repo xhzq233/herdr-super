@@ -1,0 +1,1001 @@
+#!/usr/bin/env python3
+"""Super 专用看板 CLI：维护 $SUPER_HOME/state/threads.json（v2 轻量索引）与 threads/<tid>.d/messages.json。
+
+只有 Super 允许调用本 CLI 写入看板；Thread 执行者不写看板。
+
+Thread 只有一个系统状态「进行中」（"working": true）：team run / say、用户在看板上回复时置上；
+super-trajectory-sync 把 Super 这一轮的回复写进来时，执行窗口不在跑（meta.run_state 不是 working / open）就清掉。
+看板上的 Done（"done"）是用户自己的归档开关：--json 不输出，但当 Thread 重新进入进行中（working on / team run / team say）
+或有新外部消息进入（note --role incoming / use --ingest 非表情回应）时，自动清掉 done 并刷新更新时间回到活跃；
+收尾交还（--hand-back）、working off、纯切换（use 无 --ingest）、pin/update、内部记录（super_to_thread / thread_to_super）不动 done。
+
+每条 Thread 带隐藏的 meta（channel / conversation_id / thread_key / cwd / machine / kind / level / model / effort / pane_id ...），
+网页不展示，网关回写时原样保留。写命令默认只打一行回执，加 --json 才输出轻量索引 JSON。
+
+长文本不要塞进 shell 参数：
+  panel note t001 --stdin < 正文.md
+  panel note t001 --stdin --draft-file 拟回复.md
+  panel note t001 --json-stdin <<'JSON'
+  {"text": "...", "draft": "...", "quote": "...", "reports": ["/abs/report.md"], "meta": {"thread_key": "tk_x"}}
+  JSON
+  panel working t001 on|off              # 手动标上 / 去掉「进行中」：不动更新时间、不投递
+  panel pin t012 / panel unpin t012      # 置顶 / 取消置顶：只改看板摆放，不动更新时间、不投递
+  panel use t012 / panel use --none      # 切换 / 清空当前工作 Thread；panel use 不带参数只查看
+  panel show t012 [--all] [--output [m-NNN]] [--json]
+  panel export t012 [--format md|json] [--scope all|visible] [-o FILE]
+  panel inbox add --stdin [--auto-append] # 外部渠道插件入库收件箱事件（可选自动归入匹配的 Thread）
+  panel inbox ls [--limit 20]            # 查看最近的收件箱事件
+
+当前工作 Thread 记在 threads.json 旁边的 active-thread.json：panel-deliver 投递【看板回复】、自动汇报
+投递【tNNN·…】前会自动切过去。super-trajectory-sync 按「这一轮」认 Thread：本轮调过 panel use 的以它为准
+（--none 表示本轮只留终端），否则看触发本轮的那条输入是不是【看板回复】tNNN 或【tNNN·…】（兼容旧 th-NNN）。
+置顶只在 Thread 上记 "pinned": true，取消即去掉该字段；new / update / note 也可带 --pin / --unpin。
+已读水位 "read_msg_id" 只由看板推进（用户点开、回复、新建），本 CLI 不写它、所有命令原样保留；
+它之后不是用户自己发出的可见消息就是未读，ls / show 标出未读条数。
+用户消息投递失败时 panel-deliver 记 "delivery_error"（一句原因），看板显示「未送达 · 点此重试」。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+
+ENGINE_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if ENGINE_DIR not in sys.path:
+    sys.path.insert(0, ENGINE_DIR)
+
+from lib import channel_inbox, super_config, thread_store
+
+VALID_NOTE_ROLES = ("super", "incoming", "super_to_thread", "thread_to_super")
+WORKING_LABEL = "进行中"
+THREAD_ID_RE = thread_store.THREAD_ID_RE
+THREAD_ID_INPUT_RE = thread_store.THREAD_ID_INPUT_RE
+MSG_ID_RE = thread_store.MSG_ID_RE
+JSON_STDIN_KEYS = {"text", "draft", "quote", "reports", "meta", "sender", "role", "summary", "source", "title", "pinned"}
+
+apply_meta = thread_store.apply_meta
+normalize_flags = thread_store.normalize_flags
+lock_file_path = thread_store.lock_file_path
+now_iso = thread_store.now_iso
+default_store = thread_store.default_store
+store_lock = thread_store.store_lock
+messages_lock = thread_store.messages_lock
+read_store_unlocked = thread_store.read_store_unlocked
+write_store_atomic_unlocked = thread_store.write_store_atomic_unlocked
+thread_id_candidates = thread_store.thread_id_candidates
+find_thread = thread_store.find_thread
+
+
+def parse_meta_args(pairs, meta_json):
+    """--meta k=v（可重复，值为空表示删除该键）与 --meta-json '{...}'（null 表示删除）合成补丁。"""
+    patch = {}
+    if meta_json:
+        try:
+            obj = json.loads(meta_json)
+        except ValueError as e:
+            sys.exit(f"错误：--meta-json 不是合法 JSON：{e}")
+        if not isinstance(obj, dict):
+            sys.exit("错误：--meta-json 必须是 JSON 对象")
+        patch.update(obj)
+    for pair in pairs or []:
+        key, sep, val = pair.partition("=")
+        key = key.strip()
+        if not sep or not key:
+            sys.exit(f"错误：--meta 需要 key=val 形式：{pair}")
+        patch[key] = val if val != "" else None
+    return patch
+
+
+def read_text_file(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+    except OSError as e:
+        sys.exit(f"错误：读不了 {path}：{e}")
+
+
+def read_json_stdin():
+    try:
+        obj = json.loads(sys.stdin.read())
+    except ValueError as e:
+        sys.exit(f"错误：--json-stdin 不是合法 JSON：{e}")
+    if not isinstance(obj, dict):
+        sys.exit("错误：--json-stdin 必须是 JSON 对象")
+    unknown = set(obj) - JSON_STDIN_KEYS
+    if unknown:
+        sys.exit(f"错误：--json-stdin 不认识的字段：{', '.join(sorted(unknown))}")
+    if "meta" in obj and obj["meta"] is not None and not isinstance(obj["meta"], dict):
+        sys.exit("错误：--json-stdin 的 meta 必须是对象")
+    if "reports" in obj and obj["reports"] is not None and not isinstance(obj["reports"], list):
+        sys.exit("错误：--json-stdin 的 reports 必须是数组")
+    if obj.get("role") is not None and obj["role"] not in VALID_NOTE_ROLES:
+        sys.exit(f"错误：role 只能是 {'/'.join(VALID_NOTE_ROLES)}")
+    if obj.get("pinned") is not None and not isinstance(obj["pinned"], bool):
+        sys.exit("错误：pinned 只能是 true 或 false")
+    return obj
+
+
+def merge_inputs(args, text_attr):
+    """把位置参数 / --stdin / --json-stdin / --draft-file 合并回 args（JSON 字段优先于同名命令行参数）。"""
+    sources = [bool(getattr(args, text_attr, None)), bool(args.stdin), bool(args.json_stdin)]
+    if sum(sources) > 1:
+        sys.exit("错误：正文只能来自一处：参数、--stdin、--json-stdin 三选一")
+    if args.stdin:
+        setattr(args, text_attr, sys.stdin.read())
+    args.meta_patch = parse_meta_args(getattr(args, "meta", None), getattr(args, "meta_json", None))
+    if args.json_stdin:
+        obj = read_json_stdin()
+        if "text" in obj:
+            setattr(args, text_attr, obj["text"] if obj["text"] is not None else "")
+        for key in ("draft", "quote", "sender", "role", "summary", "source", "title", "pinned"):
+            if obj.get(key) is not None and hasattr(args, key):
+                setattr(args, key, obj[key])
+        if obj.get("reports"):
+            args.report = list(args.report or []) + [str(r) for r in obj["reports"]]
+        if obj.get("meta"):
+            args.meta_patch.update(obj["meta"])
+    if getattr(args, "draft_file", None):
+        args.draft = read_text_file(args.draft_file)
+
+
+def is_pinned(th):
+    return th.get("pinned") is True
+
+
+def set_pinned(th, pinned):
+    """置顶记 "pinned": true，取消置顶去掉该字段（网关同样 omitempty）。返回 Thread 是否有变化。"""
+    before = th.get("pinned")
+    if pinned:
+        th["pinned"] = True
+    else:
+        th.pop("pinned", None)
+    return th.get("pinned") != before
+
+
+def unread_count(th):
+    """读取 v2 索引记录上的未读条数（由 thread_store.refresh_thread_index_stats 维护）。"""
+    if not isinstance(th, dict):
+        return 0
+    val = th.get("unread_count")
+    if isinstance(val, int) and not isinstance(val, bool):
+        return max(0, val)
+    return 0
+
+
+def public_thread(th):
+    """--json 输出的轻量 Thread 索引：done 是用户自己的归档开关，pending_msgs 供看板内部用，不给 Super。"""
+    return {k: v for k, v in th.items() if k not in ("done", "pending_msgs", "messages")}
+
+
+def working_tag(th):
+    return f" [{WORKING_LABEL}]" if th.get("working") is True else ""
+
+
+def receipt(th, action, extra=""):
+    line = f"{th.get('id')}{working_tag(th)} {action}"
+    return line + (f" {extra}" if extra else "")
+
+
+def emit(args, th, action, extra=""):
+    if getattr(args, "json", False):
+        print(json.dumps(public_thread(th), ensure_ascii=False))
+    else:
+        print(receipt(th, action, extra))
+
+
+def threads_file_path():
+    return super_config.threads_file()
+
+
+# ---------------------------------------------------------------- 当前工作 Thread 与精简上下文
+
+ACTIVE_FILE_NAME = "active-thread.json"
+# 投递头和 panel use 里给 Super 看的字段：只放非空的，路径缩成 ~/…，远端机器带前缀。
+BASE_CONTEXT_KEYS = ("cwd", "kind", "pane", "channel", "conversation_id", "thread_key")
+BOARD_CONTEXT_KEYS = BASE_CONTEXT_KEYS
+REPORT_CONTEXT_KEYS = ("cwd", "kind")
+_CONTEXT_MAX = 160
+_HOME_RE = re.compile(r"^(?:/home/[^/]+|/Users/[^/]+|/root)(?=/|$)")
+
+
+def board_context_keys(cfg=None):
+    resolved_cfg = cfg if cfg is not None else super_config.load_config()
+    board_cfg = resolved_cfg.get("board") if isinstance(resolved_cfg.get("board"), dict) else {}
+    extras = board_cfg.get("extra_context_keys")
+    out = list(BASE_CONTEXT_KEYS)
+    if isinstance(extras, list):
+        for k in extras:
+            s = str(k or "").strip()
+            if s and s not in out:
+                out.append(s)
+    return tuple(out)
+
+
+def pane_state(meta):
+    """执行 pane 还开着时的状态（meta.run_state）：working 在跑，idle 交完汇报留着热窗；关了（ended）或没派过返回 ""。
+
+    team run / say 置 working，ready/waiting/blocked/failed 汇报置 idle，close / dropped 置 ended。
+    旧数据里的 open（当时没分在跑和热窗）按 working 算，下一次汇报或关窗就换成新值。
+    """
+    st = meta.get("run_state") if isinstance(meta, dict) else None
+    if st == "open":
+        return "working"
+    return st if st in ("working", "idle") else ""
+
+
+def active_thread_path():
+    """跟着看板数据走：测试换了 SUPER_THREADS_FILE，当前工作 Thread 也换到同一个目录。"""
+    return super_config.active_thread_file(threads_path=threads_file_path())
+
+
+def read_active_thread():
+    """{"thread_id": "t012" | None, "by": "...", "at": "..."}；没设过或文件坏了返回 None。"""
+    try:
+        with open(active_thread_path(), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    tid = data.get("thread_id")
+    return {
+        "thread_id": tid if isinstance(tid, str) and THREAD_ID_RE.match(tid) else None,
+        "by": str(data.get("by") or ""),
+        "at": str(data.get("at") or ""),
+    }
+
+
+def write_active_thread(thread_id, by):
+    """原子写盘（临时文件 + rename），thread_id 为 None 表示清空。"""
+    path = active_thread_path()
+    parent = os.path.dirname(path)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    payload = json.dumps({"thread_id": thread_id, "by": by, "at": now_iso()}, ensure_ascii=False) + "\n"
+    fd, tmp_path = tempfile.mkstemp(prefix=".active-thread.", suffix=".tmp", dir=parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _context_value(meta, key, cfg=None):
+    if key == "cwd":
+        cwd = meta.get("cwd")
+        if not isinstance(cwd, str) or not cwd.strip():
+            return ""
+        cwd = _HOME_RE.sub("~", cwd.strip().rstrip("/") or "/", count=1)
+        machine = meta.get("machine")
+        if isinstance(machine, str) and machine.strip() and not super_config.is_local_machine(machine, cfg):
+            return f"{machine.strip()}:{cwd}"
+        return cwd
+    if key == "pane":  # 只报窗口还开着的：pane=working / pane=idle
+        return pane_state(meta)
+    if key == "conversation_id":
+        return meta.get("conversation_id") or meta.get("chat_id")
+    if key == "thread_key":
+        return meta.get("thread_key") or meta.get("root_id")
+    return meta.get(key)
+
+
+def context_fields(th, keys=None, cfg=None):
+    """["cwd=~/super", "kind=agy", ...]：只取非空的字符串，换行、竖线、方括号和控制字符都去掉。"""
+    resolved_cfg = cfg if cfg is not None else super_config.load_config()
+    eff_keys = board_context_keys(resolved_cfg) if keys is None else keys
+    meta = th.get("meta") if isinstance(th.get("meta"), dict) else {}
+    out = []
+    for key in eff_keys:
+        val = _context_value(meta, key, cfg=resolved_cfg)
+        if not isinstance(val, str):
+            continue
+        val = " ".join("".join(ch if ch.isprintable() else " " for ch in val if ch not in "|[]").split())
+        if val:
+            out.append(f"{key}={val[:_CONTEXT_MAX]}")
+    return out
+
+
+def context_tag(th, keys=None, cfg=None):
+    """投递头里的一行精简上下文，如 [cwd=~/super | kind=agy | pane=working]；什么都没有时返回 ""。"""
+    fields = context_fields(th, keys=keys, cfg=cfg)
+    return f"[{' | '.join(fields)}]" if fields else ""
+
+
+def next_thread_id(store):
+    max_num = max(0, int(store.get("next_id", 1)) - 1)
+    for th in store.get("threads", []):
+        m = THREAD_ID_RE.match(str(th.get("id", "")))
+        if m:
+            max_num = max(max_num, int(m.group(1)))
+    num = max_num + 1
+    store["next_id"] = num + 1
+    return f"t{num:03d}"
+
+
+def sort_threads_display(threads):
+    """进行中的在前，其余按更新时间倒序。"""
+    by_time = sorted(threads, key=lambda t: t.get("updated_at", ""), reverse=True)
+    return sorted(by_time, key=lambda t: t.get("working") is not True)
+
+
+def compute_counts(threads):
+    return {
+        "working": sum(1 for th in threads if th.get("working") is True),
+        "unread": sum(1 for th in threads if unread_count(th)),
+        "total": len(threads),
+    }
+
+
+def normalize_reports(reports):
+    seen = set()
+    out = []
+    for item in reports or []:
+        p = str(item).strip()
+        if not p or p in seen:
+            continue
+        seen.add(p)
+        out.append(p)
+    return out
+
+
+def latest_preview(th):
+    prev = th.get("preview")
+    if isinstance(prev, dict):
+        text = str(prev.get("text") or "").strip()
+        if text:
+            who = str(prev.get("who") or "").strip()
+            return f"{who}: {text}" if who else text
+    elif isinstance(prev, str) and prev.strip():
+        return prev.strip()
+    return str(th.get("summary") or "").strip()
+
+
+def cmd_new(args):
+    ingest_ref = getattr(args, "ingest", None)
+    if ingest_ref is not None and any([
+        getattr(args, "incoming", None),
+        getattr(args, "stdin", False),
+        getattr(args, "json_stdin", False),
+    ]):
+        sys.exit("错误：--ingest 不能与 --incoming / --stdin / --json-stdin 同时使用")
+    merge_inputs(args, "incoming")
+    title = args.title.strip()
+    if not title:
+        sys.exit("错误：title 不能为空")
+    data_path = threads_file_path()
+    inbox_rec = None
+    if ingest_ref is not None:
+        try:
+            inbox_rec = channel_inbox.load_inbox_event(ingest_ref, threads_file=data_path)
+        except channel_inbox.InboxError as exc:
+            sys.exit(str(exc))
+    with store_lock(data_path, exclusive=True):
+        store = read_store_unlocked(data_path)
+        tid = next_thread_id(store)
+        ts = now_iso()
+        if inbox_rec is not None:
+            fallback_source = str(inbox_rec.get("source") or inbox_rec.get("channel") or "external").strip() or "external"
+            resolved_source = (args.source or "").strip() or fallback_source
+        else:
+            resolved_source = (args.source or "本地").strip() or "本地"
+        thread = {
+            "id": tid,
+            "title": title,
+            "working": False,
+            "done": False,
+            "source": resolved_source,
+            "summary": (args.summary or "").strip(),
+            "draft": args.draft if args.draft is not None else "",
+            "reports": normalize_reports(args.report),
+            "created_at": ts,
+            "updated_at": ts,
+        }
+        if args.pinned:
+            thread["pinned"] = True
+        thread["meta"] = {}
+        if inbox_rec is not None:
+            try:
+                channel_inbox.append_inbox_to_thread_unlocked(
+                    thread, inbox_rec, data_path=data_path, fill_source=False, ts=ts
+                )
+            except channel_inbox.InboxError as exc:
+                sys.exit(str(exc))
+        else:
+            doc = thread_store.default_messages_doc(tid)
+            incoming_text = (args.incoming or "").strip()
+            if incoming_text:
+                msg = {
+                    "id": thread_store.next_message_id_from_doc(doc),
+                    "role": "incoming",
+                    "text": incoming_text,
+                    "ts": ts,
+                }
+                if args.sender and args.sender.strip():
+                    msg["sender"] = args.sender.strip()
+                if args.quote and args.quote.strip():
+                    msg["quote"] = args.quote.strip()
+                doc["messages"].append(msg)
+            mp = thread_store.messages_file_path(tid, data_path=data_path)
+            with messages_lock(mp, exclusive=True):
+                thread_store.write_messages_atomic_unlocked(mp, doc)
+                thread_store.refresh_thread_index_stats(thread, doc["messages"])
+        apply_meta(thread, args.meta_patch)
+        store["threads"].append(thread)
+        write_store_atomic_unlocked(data_path, store)
+    if inbox_rec is not None:
+        write_active_thread(thread["id"], "panel new")
+    emit(args, thread, "已新建", title)
+    if inbox_rec is not None and not args.json:
+        print(f"已切到工作 Thread {_thread_line(thread)}")
+        tag = context_tag(thread)
+        if tag:
+            print(tag)
+
+
+def cmd_update(args):
+    meta_patch = parse_meta_args(args.meta, args.meta_json)
+    draft = read_text_file(args.draft_file) if args.draft_file else args.draft
+    data_path = threads_file_path()
+    with store_lock(data_path, exclusive=True):
+        store = read_store_unlocked(data_path)
+        th = find_thread(store, args.id)
+        if th is None:
+            sys.exit(f"错误：未找到 Thread {args.id}")
+        stats_dirty = False
+        if args.title is not None:
+            title = args.title.strip()
+            if not title:
+                sys.exit("错误：title 不能为空")
+            th["title"] = title
+        if args.source is not None:
+            th["source"] = args.source.strip() or "本地"
+        if args.summary is not None:
+            th["summary"] = args.summary.strip()
+            stats_dirty = True
+        if args.clear_draft:
+            th["draft"] = ""
+            stats_dirty = True
+        elif draft is not None:
+            th["draft"] = draft
+            stats_dirty = True
+        reports = list(th.get("reports") or [])
+        if args.add_report:
+            reports.extend(args.add_report)
+        if args.rm_report:
+            rm_set = {r.strip() for r in args.rm_report}
+            reports = [r for r in reports if r not in rm_set]
+        th["reports"] = normalize_reports(reports)
+        if meta_patch:
+            apply_meta(th, meta_patch)
+        if args.pinned is not None:
+            set_pinned(th, args.pinned)
+        if stats_dirty:
+            mp = thread_store.messages_file_path(th["id"], data_path=data_path)
+            if os.path.exists(mp):
+                with messages_lock(mp, exclusive=False):
+                    all_msgs = thread_store.read_messages_unlocked(mp, tid=th["id"])["messages"]
+            else:
+                all_msgs = []
+            thread_store.refresh_thread_index_stats(th, all_msgs)
+        # 只改置顶时不动 updated_at：置顶只是摆放，取消后回到原来的时间顺序。
+        touched = (args.pinned is None or args.clear_draft or args.add_report or args.rm_report or meta_patch
+                   or any(v is not None for v in (args.title, args.source, args.summary, draft)))
+        if touched:
+            th["updated_at"] = now_iso()
+        write_store_atomic_unlocked(data_path, store)
+    emit(args, th, "已更新")
+
+
+def cmd_note(args):
+    merge_inputs(args, "text")
+    text = (args.text or "").strip()
+    if not text:
+        sys.exit("错误：消息内容不能为空")
+    data_path = threads_file_path()
+    with store_lock(data_path, exclusive=True):
+        store = read_store_unlocked(data_path)
+        th = find_thread(store, args.id)
+        if th is None:
+            sys.exit(f"错误：未找到 Thread {args.id}")
+        ts = now_iso()
+        reports = normalize_reports(args.report)
+        msg = thread_store.append_message_locked(
+            store,
+            th,
+            data_path,
+            role=args.role,
+            text=text,
+            ts=ts,
+            sender=args.sender or "",
+            quote=args.quote or "",
+            draft=args.draft or "",
+            reports=reports or None,
+        )
+        if args.meta_patch:
+            apply_meta(th, args.meta_patch)
+        # --hand-back：Super 这一轮说完了，执行窗口又不在跑，就不再「进行中」。
+        # 在同一把锁里按当时的 run_state 判断，刚 team run 起来的不会被清掉。
+        meta = th.get("meta") if isinstance(th.get("meta"), dict) else {}
+        if args.hand_back and meta.get("run_state") not in ("working", "open"):
+            th["working"] = False
+        # 新外部消息（incoming/user）进来时把已 Done 的 Thread 自动拉回活跃；Super 收尾/内部记录不动 done。
+        if args.role in ("incoming", "user") and th.get("done") is True:
+            th["done"] = False
+        if args.pinned is not None:
+            set_pinned(th, args.pinned)
+        if thread_store.is_visible_role(args.role):
+            th["updated_at"] = ts
+        write_store_atomic_unlocked(data_path, store)
+    emit(args, th, "已追加", msg["id"])
+
+
+def cmd_working(args):
+    want = args.state == "on"
+    data_path = threads_file_path()
+    with store_lock(data_path, exclusive=True):
+        store = read_store_unlocked(data_path)
+        th = find_thread(store, args.id)
+        if th is None:
+            sys.exit(f"错误：未找到 Thread {args.id}")
+        # 标上「进行中」若当前处于 Done，同时拉回活跃并刷新更新时间；去掉「进行中」不动 done 与 updated_at。
+        changed = False
+        if th.get("working") is not want:
+            th["working"] = want
+            changed = True
+        if want and th.get("done") is True:
+            th["done"] = False
+            th["updated_at"] = now_iso()
+            changed = True
+        if changed:
+            write_store_atomic_unlocked(data_path, store)
+    emit(args, th, f"已标为{WORKING_LABEL}" if want else f"已去掉{WORKING_LABEL}")
+
+
+def cmd_pin(args):
+    pinned = args.cmd == "pin"
+    data_path = threads_file_path()
+    with store_lock(data_path, exclusive=True):
+        store = read_store_unlocked(data_path)
+        th = find_thread(store, args.id)
+        if th is None:
+            sys.exit(f"错误：未找到 Thread {args.id}")
+        # 置顶只是看板上的摆放：不动 updated_at、不投递；没变化就不写盘。
+        if set_pinned(th, pinned):
+            write_store_atomic_unlocked(data_path, store)
+    emit(args, th, "已置顶" if pinned else "已取消置顶")
+
+
+def _thread_line(th):
+    return f"{th['id']}{working_tag(th)} {th.get('title', '')}"
+
+
+def cmd_use(args):
+    """切换 / 清空 / 查看当前工作 Thread。切换、清空的头一行是 super-trajectory-sync 认的回执，查看用另一种措辞。"""
+    ingest_ref = getattr(args, "ingest", None)
+    if args.none and (args.id or ingest_ref is not None):
+        sys.exit("错误：panel use 只能二选一：<Thread ID> 或 --none")
+    if args.none:
+        write_active_thread(None, "panel use")
+        print("已清空当前工作 Thread：本轮回复只留终端，不上看板")
+        return
+    if ingest_ref is not None and not args.id:
+        sys.exit("错误：--ingest 需要指定 <Thread ID>，或改用 panel new \"<标题>\" --ingest")
+    data_path = threads_file_path()
+    if args.id:
+        if ingest_ref is not None:
+            try:
+                inbox_rec = channel_inbox.load_inbox_event(ingest_ref, threads_file=data_path)
+            except channel_inbox.InboxError as exc:
+                sys.exit(str(exc))
+            with store_lock(data_path, exclusive=True):
+                store = read_store_unlocked(data_path)
+                th = find_thread(store, args.id)
+                if th is None:
+                    sys.exit(f"错误：未找到 Thread {args.id}")
+                try:
+                    msg_id, added = channel_inbox.append_inbox_to_thread_unlocked(
+                        th, inbox_rec, data_path=data_path, fill_source=True
+                    )
+                except channel_inbox.InboxError as exc:
+                    sys.exit(str(exc))
+                write_store_atomic_unlocked(data_path, store)
+            write_active_thread(th["id"], "panel use")
+            print(f"已切到工作 Thread {_thread_line(th)}")
+            tag = context_tag(th)
+            if tag:
+                print(tag)
+            ev_id = inbox_rec.get("id") or inbox_rec.get("event_id") or ""
+            if added:
+                print(f"已导入 {ev_id} -> {msg_id}")
+            else:
+                print(f"已跳过重复导入 {ev_id}（Thread 内已存在）")
+            return
+        with store_lock(data_path, exclusive=False):
+            store = read_store_unlocked(data_path)
+        th = find_thread(store, args.id)
+        if th is None:
+            sys.exit(f"错误：未找到 Thread {args.id}")
+        write_active_thread(th["id"], "panel use")
+        print(f"已切到工作 Thread {_thread_line(th)}")
+        tag = context_tag(th)
+        if tag:
+            print(tag)
+        return
+    cur = read_active_thread()
+    if not cur or not cur["thread_id"]:
+        print("当前没有工作 Thread" + (f"（{cur['by']} 于 {cur['at']} 清空）" if cur and cur["by"] else ""))
+        return
+    with store_lock(data_path, exclusive=False):
+        store = read_store_unlocked(data_path)
+    th = find_thread(store, cur["thread_id"])
+    if th is None:
+        print(f"当前工作 Thread {cur['thread_id']} 已不在看板上（{cur['by']} 于 {cur['at']} 设置）")
+        return
+    print(f"当前工作 Thread：{_thread_line(th)}（{cur['by']} 于 {cur['at']} 设置）")
+    tag = context_tag(th)
+    if tag:
+        print(tag)
+
+
+def cmd_ls(args):
+    data_path = threads_file_path()
+    with store_lock(data_path, exclusive=False):
+        store = read_store_unlocked(data_path)
+    all_threads = store["threads"]
+    counts = compute_counts(all_threads)
+    ordered = sort_threads_display(all_threads)
+    if args.json:
+        print(json.dumps({"threads": [public_thread(t) for t in ordered], "counts": counts}, ensure_ascii=False))
+        return
+    if not ordered:
+        print("(空)")
+        return
+    for th in ordered:
+        src = th.get("source", "")
+        preview = latest_preview(th)
+        pending = int(th.get("pending_count") or 0)
+        failed = int(th.get("failed_count") or 0)
+        extra = f" [待投递:{pending}]" if pending else ""
+        if failed:
+            extra += f" [未送达:{failed}]"
+        unread = unread_count(th)
+        if unread:
+            extra += f" [未读:{unread}]"
+        working = f"  [{WORKING_LABEL}]" if th.get("working") is True else ""
+        pin = "  [置顶]" if is_pinned(th) else ""
+        line = f"{th['id']}{working}{pin}  ({src})  {th['title']}{extra}"
+        if preview:
+            line += f" — {preview}"
+        print(line)
+
+
+def cmd_show(args):
+    data_path = threads_file_path()
+    if args.output is not None:
+        msg_id = None if args.output == "__LATEST__" else args.output
+        try:
+            _, msg = thread_store.get_worker_output(data_path, args.id, msg_id)
+        except KeyError as exc:
+            sys.exit(f"错误：{exc.args[0]}")
+        if msg is None:
+            if msg_id:
+                sys.exit(f"错误：Thread {args.id} 中未找到输出消息 {msg_id}")
+            sys.exit(f"错误：Thread {args.id} 暂无 Thread 执行输出")
+        if args.json:
+            print(json.dumps(msg, ensure_ascii=False, indent=2))
+        else:
+            print(str(msg.get("text") or ""))
+        return
+    with store_lock(data_path, exclusive=False):
+        store = read_store_unlocked(data_path)
+        th = find_thread(store, args.id)
+        if th is None:
+            sys.exit(f"错误：未找到 Thread {args.id}")
+        scope = "all" if args.all else "visible"
+        msgs = thread_store.read_thread_messages(th["id"], data_path=data_path, scope=scope)
+    if args.json:
+        out = public_thread(th)
+        out["messages"] = msgs
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+    print(f"{th['id']} · {th['title']}")
+    pin = " | 已置顶" if is_pinned(th) else ""
+    unread = unread_count(th)
+    if unread:
+        pin += f" | 未读 {unread}"
+    working = "是" if th.get("working") is True else "否"
+    print(f"{WORKING_LABEL}: {working} | 来源: {th.get('source', '')} | 更新: {th.get('updated_at', '')}{pin}")
+    if th.get("summary"):
+        print(f"摘要: {th['summary']}")
+    if th.get("draft"):
+        print(f"草稿:\n{th['draft']}")
+    if th.get("meta"):
+        print("meta: " + json.dumps(th["meta"], ensure_ascii=False))
+    if th.get("reports"):
+        print("报告:")
+        for r in th["reports"]:
+            print(f"  - {r}")
+    if msgs:
+        print("时间线:")
+        for m in msgs:
+            role_raw = m.get("role")
+            if role_raw == "incoming":
+                role = m.get("sender") or "对方原话"
+            elif role_raw == "super":
+                role = "Super"
+            elif role_raw == "super_to_thread":
+                role = "Super → Thread"
+            elif role_raw == "thread_to_super":
+                role = "Thread → Super"
+            else:
+                role = "我"
+            state = ""
+            if role_raw == "user":
+                if m.get("delivered"):
+                    state = " [已发给 Super]"
+                elif m.get("delivery_error"):
+                    state = f" [未送达：{m['delivery_error']}]"
+                else:
+                    state = " [排队投递中]"
+            meta_tag = ""
+            m_meta = m.get("meta")
+            if isinstance(m_meta, dict) and m_meta:
+                meta_inline = thread_store._format_meta_inline(m_meta) or json.dumps(m_meta, ensure_ascii=False)
+                meta_tag = f" [{meta_inline}]"
+            print(f"  [{m.get('ts', '')}] {role} ({m.get('id', '')}){state}{meta_tag}: {m.get('text', '')}")
+            if m.get("quote"):
+                print(f"    引用: {m['quote']}")
+            if m.get("draft"):
+                print(f"    拟回复: {m['draft']}")
+            if m.get("reports"):
+                for r in m["reports"]:
+                    print(f"    报告: {r}")
+
+
+def cmd_export(args):
+    data_path = threads_file_path()
+    with store_lock(data_path, exclusive=False):
+        store = read_store_unlocked(data_path)
+        th = find_thread(store, args.id)
+        if th is None:
+            sys.exit(f"错误：未找到 Thread {args.id}")
+        all_msgs = thread_store.read_thread_messages(th["id"], data_path=data_path, scope="all")
+    if args.format == "json":
+        content = json.dumps(
+            thread_store.build_export_json(th, all_msgs, scope=args.scope),
+            ensure_ascii=False,
+            indent=2,
+        ) + "\n"
+    else:
+        content = thread_store.format_export_markdown(th, all_msgs, scope=args.scope)
+        if content and not content.endswith("\n"):
+            content += "\n"
+    if args.out_file:
+        out_path = os.path.abspath(os.path.expanduser(args.out_file))
+        parent = os.path.dirname(out_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(content)
+    else:
+        sys.stdout.write(content)
+
+
+def cmd_rm(args):
+    data_path = threads_file_path()
+    with store_lock(data_path, exclusive=True):
+        store = read_store_unlocked(data_path)
+        th = find_thread(store, args.id)
+        if th is None:
+            sys.exit(f"错误：未找到 Thread {args.id}")
+        removed_id = th["id"]
+        store["threads"] = [t for t in store["threads"] if t.get("id") != removed_id]
+        write_store_atomic_unlocked(data_path, store)
+    print(json.dumps({"ok": True, "removed": removed_id}, ensure_ascii=False))
+
+
+def cmd_inbox_add(args):
+    if not args.stdin:
+        sys.exit("错误：panel inbox add 需要通过 --stdin 传入 JSON 对象")
+    try:
+        payload = json.loads(sys.stdin.read())
+    except ValueError as e:
+        sys.exit(f"错误：stdin 不是合法 JSON：{e}")
+    if not isinstance(payload, dict):
+        sys.exit("错误：收件箱事件必须是 JSON 对象")
+    data_path = threads_file_path()
+    try:
+        rec = channel_inbox.record_inbox_event(payload, threads_file=data_path)
+    except channel_inbox.InboxError as exc:
+        sys.exit(str(exc))
+
+    auto_info = None
+    if args.auto_append:
+        res = channel_inbox.auto_append_to_matching_thread(rec, threads_file=data_path)
+        if res is not None:
+            tid, msg_id, added = res
+            auto_info = {"thread_id": tid, "msg_id": msg_id, "added": added}
+
+    if args.json:
+        print(json.dumps({"event": rec, "auto_appended": auto_info}, ensure_ascii=False))
+        return
+    ev_id = rec.get("id") or ""
+    if auto_info is not None:
+        if auto_info["added"]:
+            print(f"{ev_id} 已入库（已自动归入 {auto_info['thread_id']} -> {auto_info['msg_id']}）")
+        else:
+            print(f"{ev_id} 已入库（{auto_info['thread_id']} 内已存在，跳过重复追加）")
+    else:
+        print(f"{ev_id} 已入库")
+
+
+def cmd_inbox_ls(args):
+    data_path = threads_file_path()
+    events = channel_inbox.list_inbox_events(limit=args.limit, threads_file=data_path)
+    if args.json:
+        print(json.dumps({"events": events, "count": len(events)}, ensure_ascii=False))
+        return
+    if not events:
+        print("(空)")
+        return
+    for ev in events:
+        src = ev.get("source") or ev.get("channel") or "external"
+        sender = f"{ev['sender']}: " if ev.get("sender") else ""
+        preview = " ".join(str(ev.get("text") or "").splitlines()).strip()[:80]
+        print(f"{ev.get('id', ''):<6}  {ev.get('created_at', ''):<25}  [{src}]  {sender}{preview}")
+
+
+def add_meta_args(p):
+    p.add_argument("--meta", action="append", default=[], metavar="KEY=VAL",
+                   help="写隐藏 meta（可重复；VAL 为空表示删除该键），如 --meta conversation_id=conv_1")
+    p.add_argument("--meta-json", default=None, help="用 JSON 对象合并隐藏 meta（值为 null 表示删除）")
+
+
+def add_pin_args(p):
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--pin", dest="pinned", action="store_const", const=True, default=None,
+                   help="同时置顶（只改看板摆放）")
+    g.add_argument("--unpin", dest="pinned", action="store_const", const=False, default=None,
+                   help="同时取消置顶")
+
+
+def add_body_args(p, stdin_help):
+    p.add_argument("--stdin", action="store_true", help=stdin_help)
+    p.add_argument("--json-stdin", action="store_true",
+                   help="从标准输入读 JSON 对象 {text, draft, quote, reports, meta, sender, ...}")
+    p.add_argument("--draft-file", default=None, help="从文件读拟回复文案")
+    p.add_argument("--json", action="store_true", help="输出整条 Thread JSON（默认只打一行回执）")
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="panel", description="Super Thread 看板管理 CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_new = sub.add_parser("new", help="新建 Thread")
+    p_new.add_argument("title", help="Thread 标题")
+    p_new.add_argument("--source", default=None, help="来源标签（如 slack/email/缺陷/本地；--ingest 时默认取收件箱来源）")
+    p_new.add_argument("--sender", default=None, help="对方发送人（配合 --incoming 使用）")
+    p_new.add_argument("--incoming", default=None, help="直接写入第一条对方原话（role=incoming）")
+    p_new.add_argument("--quote", default=None, help="可选引用原消息（配合 --incoming 使用）")
+    p_new.add_argument("--ingest", nargs="?", const="__LATEST__", default=None, metavar="EV_ID",
+                       help="从收件箱导入外部消息原话/来源/发送人/引用/meta（默认最新）并自动 use")
+    p_new.add_argument("--summary", default="", help="可选顶层一句话摘要（向后兼容）")
+    p_new.add_argument("--draft", default=None, help="可选顶层拟回复文案（向后兼容）")
+    p_new.add_argument("--report", action="append", default=[], help="可选顶层 Markdown 报告路径（可重复）")
+    add_meta_args(p_new)
+    add_pin_args(p_new)
+    add_body_args(p_new, "--stdin 把标准输入作为第一条对方原话（等同 --incoming）")
+    p_new.set_defaults(func=cmd_new)
+
+    p_upd = sub.add_parser("update", help="更新 Thread 字段")
+    p_upd.add_argument("id", help="Thread ID（如 t001，兼容旧 th-001）")
+    p_upd.add_argument("--title", default=None, help="新标题")
+    p_upd.add_argument("--source", default=None, help="新来源标签")
+    p_upd.add_argument("--summary", default=None, help="新一句话现状")
+    p_upd.add_argument("--draft", default=None, help="设置拟回复/建议文案")
+    p_upd.add_argument("--clear-draft", action="store_true", help="清空拟回复文案")
+    p_upd.add_argument("--add-report", action="append", default=[], help="追加报告路径（可重复）")
+    p_upd.add_argument("--rm-report", action="append", default=[], help="移除报告路径（可重复）")
+    p_upd.add_argument("--draft-file", default=None, help="从文件读拟回复文案")
+    add_meta_args(p_upd)
+    add_pin_args(p_upd)
+    p_upd.add_argument("--json", action="store_true", help="输出整条 Thread JSON（默认只打一行回执）")
+    p_upd.set_defaults(func=cmd_update)
+
+    p_note = sub.add_parser("note", help="向 Thread 时间线追加一条消息（Super 结论 / 对方原话 / Super↔Thread 内部记录）")
+    p_note.add_argument("id", help="Thread ID")
+    p_note.add_argument("text", nargs="?", default=None, help="消息正文（长文本改用 --stdin / --json-stdin）")
+    p_note.add_argument("--role", choices=VALID_NOTE_ROLES, default="super",
+                        help="消息角色（super / incoming / super_to_thread / thread_to_super，默认 super）")
+    p_note.add_argument("--sender", default=None, help="发送人（role=incoming 时使用）")
+    p_note.add_argument("--quote", default=None, help="引用原消息（可选）")
+    p_note.add_argument("--draft", default=None, help="该条附带的拟回复文案（保留在时间线中，不被后续覆盖）")
+    p_note.add_argument("--report", action="append", default=[], help="该条附带的 Markdown 报告路径（可重复）")
+    p_note.add_argument("--hand-back", action="store_true",
+                        help="写完后执行窗口不在跑（meta.run_state 不是 working / open）就去掉「进行中」（super-trajectory-sync 用）")
+    add_meta_args(p_note)
+    add_pin_args(p_note)
+    add_body_args(p_note, "--stdin 从标准输入读正文")
+    p_note.set_defaults(func=cmd_note)
+
+    p_work = sub.add_parser("working", help="标上 / 去掉「进行中」（不动更新时间、不投递）")
+    p_work.add_argument("id", help="Thread ID")
+    p_work.add_argument("state", choices=("on", "off"), help="on 标为进行中，off 去掉")
+    p_work.add_argument("--json", action="store_true", help="输出整条 Thread JSON（默认只打一行回执）")
+    p_work.set_defaults(func=cmd_working)
+
+    for name, help_text in (("pin", "置顶 Thread（只改看板摆放：不动更新时间、不投递）"),
+                            ("unpin", "取消置顶 Thread")):
+        p_pin = sub.add_parser(name, help=help_text)
+        p_pin.add_argument("id", help="Thread ID")
+        p_pin.add_argument("--json", action="store_true", help="输出整条 Thread JSON（默认只打一行回执）")
+        p_pin.set_defaults(func=cmd_pin)
+
+    p_use = sub.add_parser("use", help="切换 / 清空 / 查看当前工作 Thread（本轮回复默认同步到它）")
+    p_use.add_argument("id", nargs="?", default=None, help="Thread ID；不带参数只查看")
+    p_use.add_argument("--none", action="store_true", help="清空：本轮回复只留终端，不上看板")
+    p_use.add_argument("--ingest", nargs="?", const="__LATEST__", default=None, metavar="EV_ID",
+                       help="从收件箱导入外部消息原话与 meta（默认最新，幂等防重）")
+    p_use.set_defaults(func=cmd_use)
+
+    p_ls = sub.add_parser("ls", help="列出 Threads（进行中的在前，其余按更新时间倒序）")
+    p_ls.add_argument("--json", action="store_true", help="输出 JSON")
+    p_ls.set_defaults(func=cmd_ls)
+
+    p_show = sub.add_parser("show", help="查看单个 Thread 详情")
+    p_show.add_argument("id", help="Thread ID")
+    p_show.add_argument("--all", action="store_true", help="显示全部 4 类角色消息（含 Super ↔ Thread 内部记录）")
+    p_show.add_argument("--output", nargs="?", const="__LATEST__", default=None, metavar="MSG_ID",
+                        help="打印指定（或最新一条）Thread → Super 完整输出")
+    p_show.add_argument("--json", action="store_true", help="输出 JSON")
+    p_show.set_defaults(func=cmd_show)
+
+    p_export = sub.add_parser("export", help="导出单个 Thread 的记录（Markdown / JSON）")
+    p_export.add_argument("id", help="Thread ID")
+    p_export.add_argument("--format", choices=("md", "json"), default="md", help="导出格式（默认 md）")
+    p_export.add_argument("--scope", choices=("all", "visible"), default="all", help="导出范围（默认 all）")
+    p_export.add_argument("-o", "--output", dest="out_file", default=None, metavar="FILE",
+                          help="输出文件路径（默认打印到 stdout）")
+    p_export.set_defaults(func=cmd_export)
+
+    p_rm = sub.add_parser("rm", help="删除 Thread")
+    p_rm.add_argument("id", help="Thread ID")
+    p_rm.set_defaults(func=cmd_rm)
+
+    p_inbox = sub.add_parser("inbox", help="通用外部渠道收件箱管理")
+    inbox_sub = p_inbox.add_subparsers(dest="inbox_cmd", required=True)
+
+    p_in_add = inbox_sub.add_parser("add", help="从标准输入入库一条外部渠道事件 JSON")
+    p_in_add.add_argument("--stdin", action="store_true", help="从标准输入读取 JSON 事件")
+    p_in_add.add_argument("--auto-append", action="store_true",
+                          help="若 (conversation_id, thread_key) 唯一匹配已有 Thread，自动幂等追加为 incoming")
+    p_in_add.add_argument("--json", action="store_true", help="输出 JSON 结果")
+    p_in_add.set_defaults(func=cmd_inbox_add)
+
+    p_in_ls = inbox_sub.add_parser("ls", help="列出最近的收件箱事件")
+    p_in_ls.add_argument("--limit", type=int, default=20, help="最多显示条数（默认 20）")
+    p_in_ls.add_argument("--json", action="store_true", help="输出 JSON")
+    p_in_ls.set_defaults(func=cmd_inbox_ls)
+
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

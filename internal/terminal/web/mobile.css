@@ -1,0 +1,456 @@
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/_herdr/fonts/jbmono-2.304/JetBrainsMono-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/_herdr/fonts/jbmono-2.304/JetBrainsMono-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/_herdr/fonts/jbmono-2.304/JetBrainsMono-Italic.woff2") format("woff2");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/_herdr/fonts/jbmono-2.304/JetBrainsMono-BoldItalic.woff2") format("woff2");
+  font-weight: 700;
+  font-style: italic;
+  font-display: swap;
+}
+
+:root {
+  --herdr-tty-viewport-height: 100dvh;
+  --herdr-tty-terminal-height: 100dvh;
+  --herdr-tty-viewport-width: 100vw;
+  --herdr-tty-viewport-top: 0px;
+  --herdr-tty-viewport-left: 0px;
+  color-scheme: dark;
+  background: #000;
+}
+
+/* Disable trackpad / horizontal overscroll back-forward navigation on desktop as well. */
+html,
+body {
+  overscroll-behavior: none;
+}
+
+@media (pointer: coarse), (max-width: 900px) {
+  html,
+  body,
+  #terminal-container,
+  #terminal-container .terminal {
+    background-color: #000 !important;
+  }
+
+  html {
+    height: 100%;
+    width: 100%;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  body {
+    height: 100%;
+    width: 100%;
+    min-height: 0;
+    overscroll-behavior: none;
+    overflow: hidden;
+    margin: 0;
+  }
+
+  #terminal-container {
+    position: fixed !important;
+    /* iOS commits this layout height only after viewport transitions settle. */
+    top: calc(var(--herdr-tty-viewport-top) + var(--herdr-tty-viewport-height) - var(--herdr-tty-terminal-height) + env(safe-area-inset-top)) !important;
+    left: var(--herdr-tty-viewport-left) !important;
+    height: calc(var(--herdr-tty-terminal-height) - env(safe-area-inset-top) - env(safe-area-inset-bottom)) !important;
+    width: var(--herdr-tty-viewport-width) !important;
+    transform: none !important;
+    clip-path: inset(max(0px, calc(var(--herdr-tty-terminal-height) - var(--herdr-tty-viewport-height))) 0 0);
+  }
+
+  .xterm {
+    padding: 0 !important;
+    touch-action: none;
+  }
+
+}
+
+.herdr-tty-copy-button {
+  position: fixed;
+  right: 12px;
+  top: calc(var(--herdr-tty-viewport-top) + var(--herdr-tty-viewport-height) - 56px - env(safe-area-inset-bottom));
+  z-index: 101;
+  min-width: 64px;
+  min-height: 40px;
+  border: 1px solid #ffffff33;
+  border-radius: 8px;
+  padding: 8px 14px;
+  background: #20242dcc;
+  color: #fff;
+  font: 600 14px/1 system-ui, sans-serif;
+  touch-action: manipulation;
+}
+
+.herdr-tty-copy-button[hidden] {
+  display: none;
+}
+
+.herdr-tty-link-backdrop {
+  position: fixed;
+  top: var(--herdr-tty-viewport-top);
+  left: var(--herdr-tty-viewport-left);
+  width: var(--herdr-tty-viewport-width);
+  height: var(--herdr-tty-viewport-height);
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  box-sizing: border-box;
+  background: rgba(0, 0, 0, .58);
+}
+
+.herdr-tty-link-backdrop[hidden] {
+  display: none;
+}
+
+.herdr-tty-link-dialog {
+  width: min(440px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  box-sizing: border-box;
+  border: 1px solid rgba(255, 255, 255, .14);
+  border-radius: 14px;
+  background: rgba(32, 35, 40, .98);
+  color: #e5e7eb;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .45);
+  font: 14px/1.4 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+}
+
+.herdr-tty-link-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #f3f4f6;
+}
+
+.herdr-tty-link-url {
+  max-height: 140px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  border: 1px solid rgba(255, 255, 255, .12);
+  border-radius: 8px;
+  background: #0b0e13;
+  color: #b6d1ff;
+  font: 12px/1.45 "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+  touch-action: pan-y;
+}
+
+.herdr-tty-link-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.herdr-tty-link-actions button {
+  min-width: 68px;
+  min-height: 36px;
+  padding: 0 14px;
+  border: 1px solid rgba(255, 255, 255, .14);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .06);
+  color: #e5e7eb;
+  font: 500 13px/1 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.herdr-tty-link-actions button:active {
+  background: rgba(255, 255, 255, .14);
+}
+
+.herdr-tty-link-actions button:disabled {
+  opacity: .5;
+  cursor: default;
+}
+
+.herdr-tty-link-actions .herdr-tty-link-open {
+  border-color: rgba(138, 180, 248, .35);
+  background: rgba(138, 180, 248, .22);
+  color: #fff;
+}
+
+#touch-toolbar {
+  display: flex;
+  align-items: center;
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 100;
+  max-width: calc(100vw - 24px);
+  padding: 6px;
+  border: 1px solid rgba(255,255,255,.12);
+  border-radius: 15px;
+  background: rgba(32,35,40,.94);
+  box-shadow: 0 4px 18px rgba(0,0,0,.2);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+#panel-content { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+#panel-actions { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 4px; }
+#panel-composer { display: flex; align-items: stretch; gap: 6px; }
+#panel-input {
+  flex: 1;
+  width: 0;
+  min-width: 0;
+  height: 120px;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border: 1px solid rgba(255,255,255,.16);
+  border-radius: 10px;
+  background: rgba(0,0,0,.25);
+  color: #f3f4f6;
+  resize: none;
+  overflow-y: auto;
+  font: 14px/20px -apple-system, BlinkMacSystemFont, sans-serif;
+  user-select: text;
+  -webkit-user-select: text;
+  touch-action: auto;
+}
+#panel-submit-actions { display: flex; flex: 0 0 60px; flex-direction: column; }
+#panel-submit-actions #enter-button { flex: 1; height: auto; }
+#panel-input:focus { outline: none; border-color: #8ab4f8; }
+#panel-input::placeholder { color: #9298a3; }
+#send-button { background: rgba(255,255,255,.06) !important; }
+#enter-button { background: rgba(138,180,248,.18) !important; }
+#touch-toolbar button {
+  min-width: 44px;
+  height: 44px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: #e5e7eb;
+  font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace;
+  touch-action: none;
+  cursor: pointer;
+}
+#touch-toolbar button:active { background: rgba(255,255,255,.14); }
+#touch-toolbar button:focus-visible { outline: 2px solid #8ab4f8; outline-offset: -2px; }
+
+#touch-toolbar { width: 396px; box-sizing: border-box; }
+#panel-content { flex: 1; }
+#touch-toolbar button:disabled { opacity: .42; }
+#touch-toolbar svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 2; }
+
+#panel-actions button { min-width: 0; height: 30px; padding: 0 2px; background: rgba(255,255,255,.04); white-space: nowrap; }
+
+/* Two even rows: keys on top, cursor and commands below. */
+#panel-actions [data-action="escape"] { order: 1; }
+#panel-actions [data-action="interrupt"] { order: 2; }
+#panel-actions [data-action="tab"] { order: 3; }
+#panel-actions [data-action="delete"] { order: 4; }
+#panel-actions [data-action="space"] { order: 5; }
+#panel-actions [data-action="send"] { order: 6; }
+#panel-actions [data-action="left"] { order: 7; }
+#panel-actions [data-action="up"] { order: 8; }
+#panel-actions [data-action="down"] { order: 9; }
+#panel-actions [data-action="right"] { order: 10; }
+#panel-actions [data-action="model"] { order: 11; }
+#panel-actions [data-action="usage"] { order: 12; }
+
+#panel-submit-actions button { padding: 0; white-space: nowrap; }
+
+#panel-images { display: flex; gap: 6px; flex-wrap: wrap; }
+#panel-images:empty, #panel-image-status:empty { display: none; }
+#panel-images button { padding: 2px; height: 64px; }
+#panel-images img { width: 60px; height: 60px; object-fit: contain; }
+#panel-image-status { font-size: 12px; color: #ccc; }
+
+#panel-input-field { position: relative; flex: 1; min-width: 0; }
+#panel-input-field #panel-input { display: block; width: 100%; padding-bottom: 42px; scroll-padding-bottom: 42px; }
+#touch-toolbar #panel-attach-button, #touch-toolbar #panel-files-button, #touch-toolbar #panel-super-button, #touch-toolbar #panel-reload-button { position: absolute; right: 4px; bottom: 4px; display: flex; align-items: center; justify-content: center; min-width: 32px; width: 32px; height: 32px; padding: 0; color: #9298a3; border-radius: 6px; }
+#touch-toolbar #panel-files-button { right: 40px; }
+#touch-toolbar #panel-super-button { right: 76px; }
+#panel-input-field > button { background: rgba(26,29,34,.86) !important; }
+#touch-toolbar #panel-reload-button { right: 112px; }
+#touch-toolbar #panel-attach-button:hover, #touch-toolbar #panel-files-button:hover, #touch-toolbar #panel-super-button:hover { color: #f3f4f6; }
+#touch-toolbar #panel-files-button[aria-expanded="true"] { color: #8ab4f8; }
+#touch-toolbar #panel-super-button[data-has-unread="true"] { color: #b4c9ff; }
+
+#panel-images .panel-file-attachment { max-width: 200px; height: 36px; padding: 0 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: rgba(255,255,255,.06); }
+
+#touch-toolbar[hidden] { display: none; }
+#desktop-panel-button {
+  position: fixed; right: 14px; bottom: 14px; z-index: 100;
+  padding: 9px 14px; border: 1px solid #ffffff26; border-radius: 10px;
+  background: #202328ed; color: #e5e7eb; font: 13px system-ui; cursor: pointer;
+}
+.herdr-tty-files {
+  display: flex; flex-direction: column; gap: 6px; margin: 0;
+  width: 100%; height: auto;
+  max-height: max(120px, calc(var(--herdr-tty-viewport-height) - 340px));
+  box-sizing: border-box; padding: 8px; border: 1px solid #ffffff20; border-radius: 8px;
+  background: #171a20; color: #e5e7eb; font: 12px/1.4 system-ui, sans-serif;
+  overflow: hidden; touch-action: auto; user-select: text; -webkit-user-select: text;
+}
+.herdr-tty-files[hidden] { display: none; }
+.herdr-tty-files header { display: flex; align-items: center; justify-content: space-between; }
+.herdr-tty-files header strong { font-size: 12px; }
+.herdr-tty-files > header, .herdr-tty-files > form, .herdr-tty-files > nav, .herdr-tty-files > p { flex-shrink: 0; }
+.herdr-tty-files form { display: flex; gap: 6px; }
+.herdr-tty-files input {
+  min-width: 0; flex: 1; border: 1px solid #ffffff30; border-radius: 8px;
+  padding: 5px 6px; background: #0b0e13; color: inherit; font: 16px/1.4 ui-monospace, monospace;
+}
+.herdr-tty-files input:focus { outline: 1px solid #8ab4f8; }
+.herdr-tty-files nav { display: flex; flex-wrap: wrap; gap: 4px; }
+#touch-toolbar .herdr-tty-files button, .herdr-tty-files a {
+  min-width: 0; height: auto; min-height: 28px; touch-action: pan-y;
+  border: 1px solid #ffffff18; border-radius: 5px; padding: 4px 6px;
+  background: #ffffff09; color: inherit; font: inherit; cursor: pointer; text-decoration: none;
+}
+.herdr-tty-files button:hover, .herdr-tty-files a:hover { background: #ffffff14; }
+.herdr-tty-files button:disabled { opacity: .4; cursor: default; }
+.herdr-tty-files [hidden] { display: none; }
+.herdr-tty-files[data-editing="true"] {
+  max-height: max(180px, calc(var(--herdr-tty-viewport-height) - 300px));
+}
+.herdr-tty-files[data-editing="true"] > form { display: none; }
+.herdr-tty-files[data-editing="true"] .file-preview {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+.herdr-tty-files a { margin-left: auto; background: #8ab4f825; color: #b6d1ff; }
+#touch-toolbar .herdr-tty-files [data-file-action="edit"],
+#touch-toolbar .herdr-tty-files [data-file-action="save"] {
+  border-color: #8ab4f855;
+  background: #8ab4f82b;
+  color: #dbeafe;
+  padding: 4px 10px;
+}
+#touch-toolbar .herdr-tty-files [data-file-action="cancel"] {
+  padding: 4px 10px;
+}
+.herdr-tty-files p { margin: 0; color: #9ca6b7; font-size: 12px; overflow-wrap: anywhere; }
+.herdr-tty-files p[data-tone="success"] { color: #86efac; }
+.herdr-tty-files p[data-tone="error"] { color: #fca5a5; }
+.herdr-tty-files p[data-tone="warn"] { color: #fcd34d; }
+.herdr-tty-files .file-list, .herdr-tty-files .file-preview { overflow: auto; min-height: 0; flex: 0 1 auto; overscroll-behavior: contain; touch-action: pan-y; }
+.herdr-tty-files .file-list:empty, .herdr-tty-files .file-preview:empty { display: none; }
+#touch-toolbar .herdr-tty-files .file-entry {
+  display: flex; align-items: center; gap: 6px; width: 100%; min-height: 30px;
+  text-align: left; border: 0; border-bottom: 1px solid #ffffff09; border-radius: 0; background: transparent;
+}
+.herdr-tty-files .file-directory .file-name { color: #8ab4f8; }
+.herdr-tty-files .file-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.herdr-tty-files .file-detail { flex: 0 0 auto; color: #929bab; font-size: 12px; }
+.herdr-tty-files pre { margin: 0; padding: 6px; white-space: pre-wrap; overflow-wrap: anywhere; background: #0b0e13; border-radius: 8px; font: 12px/1.5 "JetBrains Mono", ui-monospace, monospace; tab-size: 4; }
+.herdr-tty-files .file-editor {
+  width: 100%;
+  min-height: 88px;
+  height: 240px;
+  flex: 1 1 240px;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 8px;
+  border: 1px solid #8ab4f866;
+  border-radius: 8px;
+  background: #0b0e13;
+  color: #f3f4f6;
+  font: 13px/1.5 "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  tab-size: 4;
+  resize: none;
+  overflow: auto;
+  overscroll-behavior: contain;
+  user-select: text;
+  -webkit-user-select: text;
+  touch-action: auto;
+}
+.herdr-tty-files .file-editor:focus { outline: 1px solid #8ab4f8; }
+@media (pointer: coarse), (max-width: 900px) {
+  .herdr-tty-files .file-editor { font-size: 14px; }
+}
+.herdr-tty-files .file-preview img { max-width: 100%; height: auto; }
+
+/* Dragged past a side edge, the panel docks there as a slim tab. */
+#touch-toolbar[data-dock-hint="true"] { opacity: .55; }
+#touch-toolbar #panel-expand-button[hidden], #panel-content[hidden] { display: none; }
+#touch-toolbar[data-collapsed="true"] { width: 28px; min-width: 0; padding: 0; border-radius: 12px 0 0 12px; border-right: 0; }
+#touch-toolbar[data-collapsed="true"][data-dock="left"] { border-radius: 0 12px 12px 0; border-right: 1px solid rgba(255,255,255,.12); border-left: 0; }
+#touch-toolbar #panel-expand-button { position: relative; width: 28px; min-width: 0; height: 64px; padding: 0; border-radius: inherit; display: flex; align-items: center; justify-content: center; }
+#touch-toolbar #panel-expand-button svg { width: 18px; height: 18px; }
+#touch-toolbar[data-dock="left"] #panel-expand-button svg { transform: scaleX(-1); }
+
+#desktop-panel-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.super-unread-badge {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #8fb3ff;
+  color: #0d1424;
+  font: 650 10px/16px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.01em;
+  text-align: center;
+  box-sizing: border-box;
+  box-shadow: 0 0 0 2px rgba(32, 35, 40, .96), 0 2px 6px rgba(143, 179, 255, .3);
+  pointer-events: none;
+  animation: super-badge-in .24s cubic-bezier(.2, .9, .3, 1.3);
+}
+.super-unread-badge[hidden] { display: none; }
+#desktop-panel-button .super-unread-badge { top: -6px; right: -6px; }
+#touch-toolbar #panel-expand-button .super-unread-badge { top: 5px; right: 4px; min-width: 15px; height: 15px; font-size: 9.5px; line-height: 15px; padding: 0 3px; }
+#touch-toolbar #panel-super-button .super-unread-badge { top: -2px; right: -2px; }
+@keyframes super-badge-in { from { transform: scale(.4); opacity: 0; } to { transform: none; opacity: 1; } }
+
+/* iOS 26 Home Screen apps blur the top edge, and the terminal rows under it,
+   unless a fixed, full-width, opaque bar sits there; with one they fill the
+   status bar with its color instead. This band (added to <html> by the
+   gateway's head script) is that bar: WebKit reads its background-color, but
+   background-clip: text means it paints nothing. */
+.herdr-edge {
+  position: fixed;
+  top: 0;
+  right: 0;
+  left: 0;
+  z-index: 2147483647;
+  height: 12px;
+  pointer-events: none;
+  background-color: #000;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}

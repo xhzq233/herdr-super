@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.herdr-super.web</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__SUPER_WEB_BIN__</string>
+    <string>--super-home</string>
+    <string>__SUPER_HOME__</string>
+    <string>--listen</string>
+    <string>__LISTEN__</string>
+    <string>--auth</string>
+    <string>__AUTH__</string>
+    <string>--terminal</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>__SUPER_HOME__</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>SUPER_HOME</key>
+    <string>__SUPER_HOME__</string>
+    <key>SUPER_ENGINE_DIR</key>
+    <string>__ENGINE_DIR__</string>
+    <key>PATH</key>
+    <string>__PATH__</string>
+    <key>LANG</key>
+    <string>en_US.UTF-8</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+
+  <!-- 0077 octal = 63 decimal -->
+  <key>Umask</key>
+  <integer>63</integer>
+
+  <key>StandardOutPath</key>
+  <string>__SUPER_HOME__/jobs/herdr-super-web.stdout.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>__SUPER_HOME__/jobs/herdr-super-web.stderr.log</string>
+</dict>
+</plist>

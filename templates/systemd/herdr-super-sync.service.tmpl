@@ -1,0 +1,39 @@
+# herdr-super trajectory sync & Thread auto-report daemon (herdr-super-sync)
+#
+# Responsibilities:
+#   1. Super -> Board: streams Super's final responses into the active Thread
+#      (with fallback handling for empty replies / errors).
+#   2. Thread -> Super: consumes AGY headless & Claude Stop/StopFailure spools,
+#      records thread_to_super in threads/tNNN.d/messages.json,
+#      marks meta.run_state=idle, and delivers non-blocking reports to Super.
+#
+# Rendered by scripts/install.sh.
+# Manual enable:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now herdr-super-sync.service
+# Logs:
+#   journalctl --user -u herdr-super-sync -f
+
+[Unit]
+Description=herdr-super trajectory sync and Thread auto-report daemon
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=__SUPER_HOME__
+Environment=SUPER_HOME=__SUPER_HOME__
+Environment=SUPER_ENGINE_DIR=__ENGINE_DIR__
+Environment=PATH=__PATH__
+Environment=PYTHONUNBUFFERED=1
+Environment=LANG=C.UTF-8
+# Optional: pin a specific herdr session when multiple sessions coexist.
+# Leave unset to auto-discover or use herdr_session from $SUPER_HOME/super.json.
+# Environment=HERDR_SESSION=my-session
+ExecStart=__PYTHON_BIN__ __ENGINE_DIR__/scripts/super-trajectory-sync.py
+Restart=always
+RestartSec=5
+KillMode=mixed
+UMask=0077
+
+[Install]
+WantedBy=default.target

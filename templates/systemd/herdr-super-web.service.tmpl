@@ -1,0 +1,35 @@
+# herdr-super unified web server (herdr-super-web)
+#
+# Single-binary Go HTTP/WebSocket server serving:
+#   - /          Super Thread board (Active tab, File Browser, image viewer, PWA)
+#   - /terminal  Built-in Herdr web terminal (ttyd proxy, mobile toolbar, file panel)
+#
+# Rendered by scripts/install.sh.
+# Manual enable:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now herdr-super-web.service
+# Logs:
+#   journalctl --user -u herdr-super-web -f
+#
+# IMPORTANT: Keep KillMode=process so restarting herdr-super-web never terminates
+# the resident `herdr server` or active agent panes.
+
+[Unit]
+Description=herdr-super unified web board and terminal (herdr-super-web)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__SUPER_HOME__
+Environment=SUPER_HOME=__SUPER_HOME__
+Environment=SUPER_ENGINE_DIR=__ENGINE_DIR__
+Environment=PATH=__PATH__
+Environment=LANG=C.UTF-8
+ExecStart=__SUPER_WEB_BIN__ --super-home __SUPER_HOME__ --listen __LISTEN__ --auth __AUTH__ --terminal
+Restart=always
+RestartSec=5
+KillMode=process
+UMask=0077
+
+[Install]
+WantedBy=default.target

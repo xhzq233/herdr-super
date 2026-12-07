@@ -1,0 +1,33 @@
+# herdr-super standalone web board (super-web)
+#
+# Zero-dependency Go HTTP server serving the Super Thread board, image gallery,
+# report file viewer/editor, and iOS/desktop PWA directly from $SUPER_HOME.
+#
+# Rendered by scripts/install.sh or scripts/migrate-from-legacy.sh.
+# Manual enable:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now super-web.service
+# Logs:
+#   journalctl --user -u super-web -f
+#
+# Reverse proxy example (e.g., behind Caddy / Nginx / upstream reverse proxy):
+#   append `--base-path /_super --terminal-url / --auth none` to ExecStart.
+
+[Unit]
+Description=herdr-super standalone web board (super-web)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__SUPER_HOME__
+Environment=SUPER_HOME=__SUPER_HOME__
+Environment=SUPER_ENGINE_DIR=__ENGINE_DIR__
+Environment=PATH=__PATH__
+Environment=LANG=C.UTF-8
+ExecStart=__SUPER_WEB_BIN__ --super-home __SUPER_HOME__ --listen __LISTEN__ --auth __AUTH__
+Restart=always
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""CLI wrapper for Herdr Super Lark Gateway daemon."""
+
+import os
+import sys
+
+ENGINE_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if ENGINE_DIR not in sys.path:
+    sys.path.insert(0, ENGINE_DIR)
+
+from lark_gateway.daemon import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())
