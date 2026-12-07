@@ -520,8 +520,8 @@ func TestSuperBundlesShareCoreRendererAndStyles(t *testing.T) {
 		contentType string
 		want        []string
 	}{
-		{testJSPath, "text/javascript", []string{"PhotoSwipe", "HerdrSuperCore", "renderSafeMarkdown", "herdr-super-open"}},
-		{testCSSPath, "text/css", []string{".pswp", ".sv-card", ".sv-topbar", ".sv-edge", ".sv-shell", "--sv-sat", "--sv-vt", "data-keyboard-open"}},
+		{testJSPath, "text/javascript", []string{"HerdrSuperCore", "renderSafeMarkdown", "openImageViewer", "herdr-super-open"}},
+		{testCSSPath, "text/css", []string{".sv-lb", ".sv-card", ".sv-topbar", ".sv-edge", ".sv-shell", "--sv-sat", "--sv-vt", "data-keyboard-open"}},
 	} {
 		req := httptest.NewRequest(http.MethodGet, testOrigin+tc.path, nil)
 		req.AddCookie(env.cookie)
@@ -541,14 +541,14 @@ func TestSuperBundlesShareCoreRendererAndStyles(t *testing.T) {
 		}
 	}
 
-	if !bytes.HasPrefix(superJSAsset.raw, photoSwipeJS) || !bytes.Contains(superJSAsset.raw, superCoreJavaScript) {
-		t.Fatal("super.js must start with vendored PhotoSwipe followed by super-core.js")
+	if !bytes.HasPrefix(superJSAsset.raw, superCoreJavaScript) || !bytes.Contains(superJSAsset.raw, superJavaScript) {
+		t.Fatal("super.js must start with super-core.js followed by super.js")
 	}
 	if bytes.Index(superJSAsset.raw, superCoreJavaScript) > bytes.Index(superJSAsset.raw, superJavaScript) {
 		t.Fatal("super-core.js must come before super.js")
 	}
-	if !bytes.HasPrefix(superCSSAsset.raw, photoSwipeCSS) || !bytes.Contains(superCSSAsset.raw, superStreamCSS) {
-		t.Fatal("super.css must start with vendored PhotoSwipe CSS followed by super-stream.css")
+	if !bytes.HasPrefix(superCSSAsset.raw, superStreamCSS) || !bytes.Contains(superCSSAsset.raw, superCSS) {
+		t.Fatal("super.css must start with super-stream.css followed by super.css")
 	}
 	if bytes.Index(superCSSAsset.raw, superStreamCSS) > bytes.Index(superCSSAsset.raw, superCSS) {
 		t.Fatal("super-stream.css must come before super.css")

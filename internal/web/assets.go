@@ -17,7 +17,7 @@ import (
 	"strings"
 )
 
-//go:embed assets/super.html assets/super.css assets/super-stream.css assets/super-core.js assets/super.js assets/fonts/*.woff2 assets/vendor/photoswipe/photoswipe.css assets/vendor/photoswipe/photoswipe.umd.min.js
+//go:embed assets/super.html assets/super.css assets/super-stream.css assets/super-core.js assets/super.js assets/fonts/*.woff2
 var assetsFS embed.FS
 
 const immutableAssetCacheControl = "public, max-age=31536000, immutable"
@@ -175,8 +175,6 @@ var embeddedFontFilenames = []string{
 
 var (
 	superHTMLTemplate   []byte
-	photoSwipeCSS       []byte
-	photoSwipeJS        []byte
 	superStreamCSS      []byte
 	superCSS            []byte
 	superCoreJavaScript []byte
@@ -191,15 +189,13 @@ var (
 
 func init() {
 	superHTMLTemplate = mustReadAsset("assets/super.html")
-	photoSwipeCSS = mustReadAsset("assets/vendor/photoswipe/photoswipe.css")
-	photoSwipeJS = mustReadAsset("assets/vendor/photoswipe/photoswipe.umd.min.js")
 	superStreamCSS = mustReadAsset("assets/super-stream.css")
 	superCSS = mustReadAsset("assets/super.css")
 	superCoreJavaScript = mustReadAsset("assets/super-core.js")
 	superJavaScript = mustReadAsset("assets/super.js")
 
-	superCSSAsset = newCachedAsset(joinAssets(photoSwipeCSS, superStreamCSS, superCSS))
-	superJSAsset = newCachedAsset(joinAssets(photoSwipeJS, superCoreJavaScript, superJavaScript))
+	superCSSAsset = newCachedAsset(joinAssets(superStreamCSS, superCSS))
+	superJSAsset = newCachedAsset(joinAssets(superCoreJavaScript, superJavaScript))
 	icon180Asset = newBinaryAsset(renderSuperIcon(180))
 	icon512Asset = newBinaryAsset(renderSuperIcon(512))
 

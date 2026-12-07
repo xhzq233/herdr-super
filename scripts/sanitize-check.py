@@ -2,7 +2,7 @@
 """Open-source-safe, zero-PII sanitization gate for the herdr-super repository.
 
 Scans every tracked and non-ignored text file in the repository (skipping
-.git/, bin/herdr-super-web, bin/super-web, dist/, vendor/photoswipe/,
+.git/, bin/herdr-super-web, bin/super-web, dist/,
 .sanitize-private-rules.json, and binary files) using generic security and
 PII detectors, plus an optional local-only private denylist that is never
 committed to git.
@@ -39,9 +39,7 @@ SKIP_DIR_SEGMENTS = {
     ".pytest_cache",
 }
 
-SKIP_PATH_FRAGMENTS = (
-    "vendor/photoswipe/",
-)
+SKIP_PATH_FRAGMENTS: Tuple[str, ...] = ()
 
 FALLBACK_IGNORED_TOP_DIRS = {
     "state",

@@ -1711,6 +1711,7 @@
     const prevSelectedId = selectedId;
     const switching = prevSelectedId !== id;
     if (switching && !composing && !core.confirmDiscardReportEdits?.(els.detailMessages)) return;
+    if (switching && core.isImageViewerOpen?.()) core.closeImageViewer?.({ immediate: true });
     resetSwipe();
     cancelActiveCardSwipe();
     closeOpenCardSwipe();
@@ -4031,6 +4032,7 @@
       return;
     }
     if (!core.confirmDiscardReportEdits?.(els.detailMessages)) return;
+    if (core.isImageViewerOpen?.()) core.closeImageViewer?.({ immediate: true });
     fileBrowser?.closeExpanded?.();
     if (isNarrowScreen()) fileBrowser?.close?.(false);
     saveCurrentDraft(true);

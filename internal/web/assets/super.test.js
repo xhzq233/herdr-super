@@ -1593,122 +1593,19 @@ function makeParsingDocument() {
   return doc;
 }
 
-function makeFakePhotoSwipe(document) {
-  const instances = [];
-  class FakePhotoSwipe {
-    constructor(options = {}) {
-      this.options = options;
-      this.dataSource = options.dataSource || [];
-      this.currIndex = Math.max(0, Math.min(this.dataSource.length - 1, options.index || 0));
-      this.handlers = {};
-      this.refreshed = [];
-      this.closed = false;
-      this.destroyed = false;
-      this.registeredUI = [];
-      this.ui = {
-        registerElement: (def) => {
-          this.registeredUI.push(def);
-          const tag = def.tagName || (def.isButton ? "button" : "div");
-          const node = document.createElement(tag);
-          node.className = (def.isButton ? "pswp__button " : "") + (def.className || `pswp__${def.name}`);
-          if (def.title) node.title = def.title;
-          if (def.ariaLabel) node.setAttribute("aria-label", def.ariaLabel);
-          if (typeof def.html === "string") node.innerHTML = def.html;
-          this.topBar.appendChild(node);
-          def.onInit?.(node, this);
-        },
-      };
-      instances.push(this);
-    }
-    get currSlide() {
-      const data = this.dataSource[this.currIndex];
-      return data ? { index: this.currIndex, data } : null;
-    }
-    on(event, fn) { (this.handlers[event] ||= []).push(fn); }
-    emit(event, payload) { for (const fn of [...(this.handlers[event] || [])]) fn(payload); }
-    init() {
-      const root = document.createElement("div");
-      root.className = `pswp pswp--open ${this.options.mainClass || ""}${this.dataSource.length <= 1 ? " pswp--one-slide" : ""}`.trim();
-      root.setAttribute("role", "dialog");
-      root.setAttribute("aria-modal", "true");
-      this.element = root;
-      this.bg = root.appendChild(document.createElement("div"));
-      this.bg.className = "pswp__bg";
-      this.bg.addEventListener("click", () => { if (this.options.bgClickAction === "close") this.close(); });
-      this.topBar = root.appendChild(document.createElement("div"));
-      this.topBar.className = "pswp__top-bar";
-      this.counter = this.topBar.appendChild(document.createElement("div"));
-      this.counter.className = "pswp__counter";
-      this.closeBtn = this.topBar.appendChild(document.createElement("button"));
-      this.closeBtn.className = "pswp__button pswp__button--close";
-      this.closeBtn.addEventListener("click", () => this.close());
-      this.prevBtn = root.appendChild(document.createElement("button"));
-      this.prevBtn.className = "pswp__button pswp__button--arrow pswp__button--arrow--prev";
-      this.prevBtn.addEventListener("click", () => this.prev());
-      this.nextBtn = root.appendChild(document.createElement("button"));
-      this.nextBtn.className = "pswp__button pswp__button--arrow pswp__button--arrow--next";
-      this.nextBtn.addEventListener("click", () => this.next());
-      this.img = root.appendChild(document.createElement("img"));
-      this.img.className = "pswp__img";
-      document.body.appendChild(root);
-      this.emit("uiRegister");
-      this._sync();
-      this.closeBtn.focus();
-    }
-    _sync() {
-      const total = this.dataSource.length;
-      const cur = this.dataSource[this.currIndex];
-      this.counter.textContent = total > 1 ? `${this.currIndex + 1} / ${total}` : "";
-      this.prevBtn.hidden = total < 2;
-      this.nextBtn.hidden = total < 2;
-      this.prevBtn.disabled = this.currIndex === 0;
-      this.nextBtn.disabled = this.currIndex >= total - 1;
-      if (cur) {
-        this.img.src = cur.src;
-        this.img.alt = cur.alt || "";
-      }
-      this.emit("change");
-    }
-    prev() {
-      if (this.currIndex > 0) { this.currIndex -= 1; this._sync(); }
-    }
-    next() {
-      if (this.currIndex < this.dataSource.length - 1) { this.currIndex += 1; this._sync(); }
-    }
-    refreshSlideContent(index) {
-      this.refreshed.push(index);
-    }
-    simulateLoad(naturalWidth, naturalHeight) {
-      this.img.naturalWidth = naturalWidth;
-      this.img.naturalHeight = naturalHeight;
-      this.emit("loadComplete", { slide: this.currSlide, content: { element: this.img } });
-    }
-    close() {
-      if (this.closed) return;
-      this.closed = true;
-      this.destroy();
-    }
-    destroy() {
-      if (this.destroyed) return;
-      this.destroyed = true;
-      this.element?.remove();
-      this.emit("destroy");
-    }
-  }
-  FakePhotoSwipe.instances = instances;
-  return FakePhotoSwipe;
-}
-
 function loadCoreWithParsingDOM(extraWindow = {}) {
   const document = makeParsingDocument();
   const listeners = {};
-  const FakePhotoSwipe = makeFakePhotoSwipe(document);
   const window = {
-    PhotoSwipe: FakePhotoSwipe,
+    innerWidth: 1000,
+    innerHeight: 800,
+    scrollX: 0,
+    scrollY: 0,
+    scrollTo(x, y) { this.scrollX = x; this.scrollY = y; },
     setTimeout: () => 0,
     clearTimeout() {},
     navigator: { platform: "MacIntel" },
-    addEventListener(type, fn, capture) { (listeners[type] ||= []).push({ fn, capture }); },
+    addEventListener(type, fn, capture) { (listeners[type] ||= []).push({ fn, capture: Boolean(capture) }); },
     removeEventListener(type, fn) { listeners[type] = (listeners[type] || []).filter((l) => l.fn !== fn); },
     ...extraWindow,
   };
@@ -1720,7 +1617,12 @@ function loadCoreWithParsingDOM(extraWindow = {}) {
     for (const l of [...(listeners[type] || [])]) if (l.capture) l.fn(ev);
     return ev;
   };
-  return { core: window.HerdrSuperCore, document, window, listeners, key, ctx, PhotoSwipe: FakePhotoSwipe };
+  const winEmit = (type, extra = {}) => {
+    const ev = { type, defaultPrevented: false, stopped: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() { this.stopped = true; }, ...extra };
+    for (const l of [...(listeners[type] || [])]) l.fn(ev);
+    return ev;
+  };
+  return { core: window.HerdrSuperCore, document, window, listeners, key, winEmit, ctx };
 }
 
 test("fake DOM nodes keep their tree links out of assertion messages", () => {
@@ -1819,8 +1721,8 @@ test("renderStream keeps image nodes across polls and reports render relative im
   }
 });
 
-test("clicking an image opens PhotoSwipe on body, resolves natural sizes dynamically, traps keys and closes cleanly", () => {
-  const { core, document, listeners, key, PhotoSwipe } = loadCoreWithParsingDOM();
+test("clicking an image opens native lightbox on body, adapts natively without size cache, traps keys and closes cleanly", () => {
+  const { core, document, listeners, key } = loadCoreWithParsingDOM();
   const panel = document.createElement("section");
   document.body.appendChild(panel);
   const scope = document.createElement("div");
@@ -1846,69 +1748,92 @@ test("clicking an image opens PhotoSwipe on body, resolves natural sizes dynamic
   const click = thumbs[1].click();
   assert.equal(click.defaultPrevented, true, "plain click stays on the page");
   assert.equal(core.isImageViewerOpen(), true);
-  const pswp = PhotoSwipe.instances.at(-1);
-  assert.ok(pswp, "PhotoSwipe instantiated");
-  assert.equal(pswp.element.parent, document.body, "viewer lives on body, outside the Panel");
-  assert.equal(pswp.options.wheelToZoom, true);
-  assert.equal(pswp.options.pinchToClose, true);
-  assert.equal(pswp.options.closeOnVerticalDrag, true);
-  assert.equal(pswp.options.imageClickAction, "zoom");
-  assert.equal(pswp.options.doubleTapAction, "zoom");
-  assert.equal(pswp.options.bgClickAction, "close");
-  assert.equal(pswp.options.loop, false);
-  assert.equal(pswp.dataSource[0].width, 1600, "loaded thumbnail supplies exact width");
-  assert.equal(pswp.dataSource[0].height, 900);
-  assert.ok(pswp.dataSource[1].width > 0 && pswp.dataSource[1].height > 0, "unloaded image never opens at 0x0");
-  assert.equal(pswp.img.src, IMG(b), "opens the clicked image");
-  assert.equal(pswp.element.querySelector(".sv-pswp-caption").textContent, "乙");
-  assert.equal(pswp.counter.textContent, "2 / 2", "pages through this document only");
-  assert.equal(pswp.nextBtn.disabled, true);
+  const lb = document.body.querySelector(".sv-lb");
+  assert.ok(lb, "native lightbox rendered");
+  assert.equal(lb.parent, document.body, "viewer lives on body, outside the Panel");
+  assert.equal(lb.getAttribute("role"), "dialog");
+  assert.equal(lb.getAttribute("aria-modal"), "true");
+  assert.equal(document.body.dataset.viewerOpen, "true");
 
-  // Unknown dimensions refresh once the real image loads.
-  pswp.simulateLoad(2400, 1500);
-  assert.equal(pswp.dataSource[1].width, 2400);
-  assert.equal(pswp.dataSource[1].height, 1500);
-  assert.deepEqual(pswp.refreshed, [1]);
+  // Top bar elements: counter, caption with title tooltip, 1:1 toggle, open-original link, close button.
+  assert.equal(lb.querySelector(".sv-lb-counter").textContent, "2 / 2", "pages through this document only");
+  assert.equal(lb.querySelector(".sv-lb-caption").textContent, "乙");
+  assert.equal(lb.querySelector(".sv-lb-caption").title, b);
+  assert.equal(lb.querySelector(".sv-lb-zoom-btn").textContent, "1:1");
+  assert.equal(lb.querySelector(".sv-lb-zoom-btn").getAttribute("aria-pressed"), "false");
+  const openOrig = lb.querySelector(".sv-lb-open");
+  assert.equal(openOrig.getAttribute("href"), IMG(b));
+  assert.equal(openOrig.getAttribute("target"), "_blank");
+  assert.equal(openOrig.getAttribute("rel"), "noopener");
+  assert.equal(lb.querySelector(".sv-lb-close").getAttribute("aria-label"), "关闭 (Esc)");
+  assert.equal(lb.querySelector(".sv-lb-next").disabled, true);
+  assert.equal(lb.querySelector(".sv-lb-prev").disabled, false);
+
+  // Renders full-res image directly in native <img> with loading spinner until load finishes.
+  const imgB = lb.querySelector(".sv-lb-img");
+  assert.equal(imgB.src, IMG(b), "opens the clicked image directly");
+  assert.equal(lb.querySelector(".sv-lb-spinner").hidden, false, "shows loading spinner while fetching");
+  imgB.naturalWidth = 2400;
+  imgB.naturalHeight = 1500;
+  imgB.complete = true;
+  imgB.fire("load");
+  assert.equal(lb.querySelector(".sv-lb-spinner").hidden, true, "hides spinner on load");
 
   // Arrow keys page; every key is kept from the page behind the viewer.
   const left = key("keydown", "ArrowLeft");
   assert.equal(left.stopped, true);
   assert.equal(left.defaultPrevented, true);
-  assert.equal(pswp.img.src, IMG(a));
-  assert.equal(pswp.counter.textContent, "1 / 2");
-  assert.equal(pswp.prevBtn.disabled, true);
+  assert.equal(lb.querySelector(".sv-lb-img").src, IMG(a));
+  assert.equal(lb.querySelector(".sv-lb-thumb").hidden, false, "loaded thumb shown softly while full-res loads");
+  assert.equal(lb.querySelector(".sv-lb-thumb").src, THUMB(a));
+  assert.equal(lb.querySelector(".sv-lb-counter").textContent, "1 / 2");
+  assert.equal(lb.querySelector(".sv-lb-prev").disabled, true);
+  const imgA = lb.querySelector(".sv-lb-img");
+  imgA.naturalWidth = 1600;
+  imgA.naturalHeight = 900;
+  imgA.complete = true;
+  imgA.fire("load");
+  assert.equal(lb.querySelector(".sv-lb-thumb").hidden, true, "thumb hidden once full-res loads");
+
   key("keydown", "ArrowLeft");
-  assert.equal(pswp.img.src, IMG(a), "stops at the first image");
+  assert.equal(lb.querySelector(".sv-lb-img").src, IMG(a), "stops at the first image");
   for (const type of ["keydown", "keypress", "keyup"]) assert.equal(key(type, "x").stopped, true, `${type} swallowed`);
+
   // Tab stays inside the dialog.
   const tab = key("keydown", "Tab");
   assert.equal(tab.defaultPrevented, true);
-  assert.ok(pswp.element.contains(document.activeElement));
+  assert.ok(lb.contains(document.activeElement));
 
-  // Esc closes, unhooks the key guard and hands focus back to the thumbnail.
+  // Esc closes, unhooks ALL key/window listeners, clears DOM and hands focus back to the thumbnail.
   const esc = key("keydown", "Escape");
   assert.equal(esc.defaultPrevented, true);
   assert.equal(core.isImageViewerOpen(), false);
-  assert.equal(document.body.querySelector(".pswp"), null);
+  assert.equal(document.body.querySelector(".sv-lb"), null);
+  assert.equal(document.body.dataset.viewerOpen, undefined);
   assert.equal(document.activeElement, thumbs[1]);
   assert.equal(key("keydown", "x").stopped, false, "keys flow again after close");
-  assert.ok(["keydown", "keypress", "keyup"].every((t) => (listeners[t] || []).length === 0));
+  assert.ok(["keydown", "keypress", "keyup", "resize", "mousemove", "mouseup"].every((t) => (listeners[t] || []).length === 0));
 
-  // A reference chip opens the same viewer (now reusing cached 2400x1500); backdrop and close button close it.
+  // A reference chip opens the same viewer; backdrop blank-area click closes it.
   const ref = scope.querySelector("a.sv-imgref");
   ref.click();
-  const pswp2 = PhotoSwipe.instances.at(-1);
-  assert.equal(pswp2.img.src, IMG(a));
-  assert.equal(pswp2.dataSource[1].width, 2400, "natural dimensions cached across opens");
-  pswp2.bg.click();
+  const lb2 = document.body.querySelector(".sv-lb");
+  assert.equal(lb2.querySelector(".sv-lb-img").src, IMG(a));
+  lb2.querySelector(".sv-lb-img").click();
+  assert.equal(core.isImageViewerOpen(), true, "clicking the image does not close");
+  lb2.querySelector(".sv-lb-backdrop").click();
   assert.equal(core.isImageViewerOpen(), false, "backdrop click closes");
+  assert.equal(document.body.querySelector(".sv-lb"), null);
 
+  // Single image still shows 1 / 1 counter cleanly and hides prev/next arrows.
   other.querySelector("a.sv-img").click();
-  const pswp3 = PhotoSwipe.instances.at(-1);
-  assert.equal(pswp3.counter.textContent, "", "single image: no counter");
-  assert.equal(pswp3.prevBtn.hidden, true);
-  pswp3.closeBtn.click();
+  const lb3 = document.body.querySelector(".sv-lb");
+  assert.equal(lb3.querySelector(".sv-lb-counter").textContent, "1 / 1", "single image shows 1 / 1 counter");
+  assert.equal(lb3.querySelector(".sv-lb-prev").hidden, true);
+  assert.equal(lb3.querySelector(".sv-lb-next").hidden, true);
+  lb3.querySelector(".sv-lb-close").click();
   assert.equal(core.isImageViewerOpen(), false);
+  assert.equal(document.body.querySelector(".sv-lb"), null);
 
   // Modified clicks keep the browser's own new-tab behaviour.
   const meta = thumbs[0].fire("click", { metaKey: true });
@@ -1916,8 +1841,8 @@ test("clicking an image opens PhotoSwipe on body, resolves natural sizes dynamic
   assert.equal(core.isImageViewerOpen(), false);
 });
 
-test("viewer never refocuses a text field on touch devices and hides open-original in the home-screen app", () => {
-  const { core, document, key, PhotoSwipe } = loadCoreWithParsingDOM({
+test("viewer never refocuses a text field on touch devices and keeps open-original link available", () => {
+  const { core, document, key } = loadCoreWithParsingDOM({
     matchMedia: (q) => ({ matches: q === "(pointer: coarse)" || q === "(display-mode: standalone)" }),
     navigator: { platform: "iPad", standalone: true },
   });
@@ -1931,11 +1856,15 @@ test("viewer never refocuses a text field on touch devices and hides open-origin
   document.body.appendChild(terminal);
   terminal.focus();
   scope.querySelector("a.sv-img").click();
-  const pswp = PhotoSwipe.instances.at(-1);
-  assert.equal(pswp.element.querySelector(".sv-pswp-open"), null, "standalone PWA hides open-original link");
+  const lb = document.body.querySelector(".sv-lb");
+  assert.ok(lb, "lightbox opens on touch device");
+  const openOrig = lb.querySelector(".sv-lb-open");
+  assert.ok(openOrig, "open-original link stays available in top bar");
+  assert.equal(openOrig.getAttribute("href"), IMG(`${ROOT}/threads/a.png`));
   assert.notEqual(document.activeElement, terminal, "opening blurs the terminal (keyboard hides)");
   key("keydown", "Escape");
   assert.equal(core.isImageViewerOpen(), false);
+  assert.equal(document.body.querySelector(".sv-lb"), null);
   assert.notEqual(document.activeElement, terminal, "closing does not pop the keyboard back up");
   assert.equal(terminal.focusCalls, 1);
 });
@@ -2232,7 +2161,6 @@ function loadSuperApp(script, { html = "", bodyData = {}, narrow = false, touch 
   // delay run (feedback and spinner timers never do).
   const timeouts = new Map();
   let timeoutId = 0;
-  const FakePhotoSwipe = makeFakePhotoSwipe(document);
   class FakeResizeObserver {
     constructor(cb) { this.cb = cb; this.targets = []; resizeObservers.push(this); }
     observe(target) { this.targets.push(target); }
@@ -2251,7 +2179,6 @@ function loadSuperApp(script, { html = "", bodyData = {}, narrow = false, touch 
       }
     : null;
   const window = {
-    PhotoSwipe: FakePhotoSwipe,
     ResizeObserver: FakeResizeObserver,
     innerHeight,
     scrollX: 0,
@@ -2310,7 +2237,6 @@ function loadSuperApp(script, { html = "", bodyData = {}, narrow = false, touch 
   return {
     document,
     window,
-    PhotoSwipe: FakePhotoSwipe,
     storage,
     local,
     rootProps,
@@ -4383,7 +4309,7 @@ test("inline report chips open drawers right where they are without bottom-of-bu
 });
 
 test("a report opened inside a message is its own document for the image viewer", async () => {
-  const { core, document, container, ctx: realm, PhotoSwipe } = loadBoardDOM();
+  const { core, document, container, ctx: realm } = loadBoardDOM();
   const r = `${ROOT}/threads/th-008.d/report.md`;
   realm.fetch = async () => ({ ok: true, status: 200, json: async () => ({ content: "![甲](a.png) ![乙](b.png)" }) });
   const ctx = { openReports: new Set(), loadReport: core.createReportLoader(() => {}) };
@@ -4394,18 +4320,20 @@ test("a report opened inside a message is its own document for the image viewer"
   const drawer = container.querySelector(".sv-report-drawer");
   assert.equal(drawer.parent, msg, "unfolds inside the message text");
   msg.querySelectorAll("a.sv-img")[0].click();
-  const pswp1 = PhotoSwipe.instances.at(-1);
-  assert.equal(pswp1.element.querySelector(".sv-pswp-caption").textContent, "封面");
-  assert.equal(pswp1.counter.textContent, "", "the message has one image of its own");
+  const lb1 = document.body.querySelector(".sv-lb");
+  assert.ok(lb1);
+  assert.equal(lb1.querySelector(".sv-lb-caption").textContent, "封面");
+  assert.equal(lb1.querySelector(".sv-lb-counter").textContent, "1 / 1", "the message has one image of its own");
   core.closeImageViewer();
   drawer.querySelectorAll("a.sv-img")[1].click();
-  const pswp2 = PhotoSwipe.instances.at(-1);
-  assert.equal(pswp2.counter.textContent, "2 / 2");
+  const lb2 = document.body.querySelector(".sv-lb");
+  assert.ok(lb2);
+  assert.equal(lb2.querySelector(".sv-lb-counter").textContent, "2 / 2");
   core.closeImageViewer();
 });
 
-test("a report drawer pages PhotoSwipe through its own relative images by button and arrow keys", async () => {
-  const { core, container, key, ctx: realm, PhotoSwipe } = loadBoardDOM();
+test("a report drawer pages the native lightbox through its own relative images by button and arrow keys", async () => {
+  const { core, document, container, key, ctx: realm } = loadBoardDOM();
   const r = `${ROOT}/threads/th-016.d/report.md`;
   const base = `${ROOT}/threads/th-016.d`;
   realm.fetch = async () => ({ ok: true, status: 200, json: async () => ({
@@ -4419,18 +4347,19 @@ test("a report drawer pages PhotoSwipe through its own relative images by button
   const thumbs = drawer.querySelectorAll("a.sv-img");
   assert.deepEqual(thumbs.map((n) => n.dataset.svImg), [`${base}/1440x900/lobby.png`, `${base}/trajectory/done/shots/desk-2-done.png`, `${base}/compare/p0.png`]);
   thumbs[0].click();
-  const pswp = PhotoSwipe.instances.at(-1);
+  const lb = document.body.querySelector(".sv-lb");
   assert.equal(core.isImageViewerOpen(), true);
-  assert.equal(pswp.counter.textContent, "1 / 3");
-  pswp.nextBtn.click();
-  assert.equal(pswp.img.src, IMG(`${base}/trajectory/done/shots/desk-2-done.png`));
+  assert.equal(lb.querySelector(".sv-lb-counter").textContent, "1 / 3");
+  lb.querySelector(".sv-lb-next").click();
+  assert.equal(lb.querySelector(".sv-lb-img").src, IMG(`${base}/trajectory/done/shots/desk-2-done.png`));
   key("keydown", "ArrowRight");
-  assert.equal(pswp.counter.textContent, "3 / 3");
-  assert.equal(pswp.element.querySelector(".sv-pswp-caption").textContent, "对照");
+  assert.equal(lb.querySelector(".sv-lb-counter").textContent, "3 / 3");
+  assert.equal(lb.querySelector(".sv-lb-caption").textContent, "对照");
   key("keydown", "ArrowLeft");
-  assert.equal(pswp.counter.textContent, "2 / 3");
+  assert.equal(lb.querySelector(".sv-lb-counter").textContent, "2 / 3");
   key("keydown", "Escape");
   assert.equal(core.isImageViewerOpen(), false);
+  assert.equal(document.body.querySelector(".sv-lb"), null);
 });
 
 test("code copy and report chip styles: the button sits in the corner out of the flow, shows on hover on desktop and always on touch", () => {
@@ -4736,12 +4665,13 @@ test("page: an image pasted into the reply box goes out with the text; the bubbl
   assert.equal(bubble.querySelector(".sv-img-el").src, THUMB(uploadPath(1)));
   assert.doesNotMatch(text.textContent.replace(/图片/g, ""), /uploads|!\[/, "no path or Markdown in the bubble");
   thumbs[0].click();
-  const pswp = app.PhotoSwipe.instances.at(-1);
-  assert.ok(pswp && !pswp.closed, "a click opens PhotoSwipe");
-  assert.equal(pswp.img.src, IMG(uploadPath(1)));
-  // Escape while PhotoSwipe is open does not leak to the page's Escape handler.
+  const lb = app.document.body.querySelector(".sv-lb");
+  assert.ok(lb, "a click opens the native lightbox");
+  assert.equal(lb.querySelector(".sv-lb-img").src, IMG(uploadPath(1)));
+  // Escape while lightbox is open does not leak to the page's Escape handler.
   app.docKey("Escape");
-  pswp.close();
+  lb.querySelector(".sv-lb-close").click();
+  assert.equal(app.document.body.querySelector(".sv-lb"), null);
 });
 
 test("statuslineView and quotaBarView format AGY slot, 3P, Claude Code, patrol cache, countdowns and thresholds", () => {
@@ -4962,7 +4892,7 @@ test("external http(s) links in messages and report drawers open the copy/open d
   const copied = [];
   const opened = [];
   let scheduled = [];
-  const { core, document, container, key, ctx: realm, PhotoSwipe } = loadBoardDOM({
+  const { core, document, container, key, ctx: realm } = loadBoardDOM({
     isSecureContext: true,
     navigator: { platform: "MacIntel", clipboard: { writeText: async (text) => { copied.push(text); } } },
     open: (url, target, features) => { const w = { opener: "orig" }; opened.push({ url, target, features, w }); return w; },
@@ -5057,12 +4987,13 @@ test("external http(s) links in messages and report drawers open the copy/open d
   backdrop.querySelector(".sv-link-cancel").click();
   assert.equal(backdrop.hidden, true);
 
-  // Image thumbnails still open PhotoSwipe (not the link dialog).
+  // Image thumbnails still open the native lightbox (not the link dialog).
   container.querySelector("a.sv-img").click();
   assert.equal(backdrop.hidden, true);
   assert.equal(core.isImageViewerOpen(), true);
-  assert.ok(PhotoSwipe.instances.length >= 1);
+  assert.ok(document.body.querySelector(".sv-lb"));
   core.closeImageViewer();
+  assert.equal(document.body.querySelector(".sv-lb"), null);
 
   // Modified clicks keep default new-tab behaviour.
   const metaEv = msgLink.fire("click", { metaKey: true });
@@ -5981,7 +5912,7 @@ test("mobile swipe-back: detail & compose views support smooth right-swipe retur
     assert.equal(app.document.body.dataset.mobileView, "detail");
   }
 
-  // 4. Horizontally scrollable <pre> / <table> and open PhotoSwipe lightbox never trigger swipe-back.
+  // 4. Horizontally scrollable <pre> / <table> and open image lightbox never trigger swipe-back.
   {
     const seed = swipeSeed();
     seed[0].messages[0].text += "\n\n![图](/home/alice/super/threads/uploads/shot.png)";
@@ -6018,18 +5949,19 @@ test("mobile swipe-back: detail & compose views support smooth right-swipe retur
       assert.equal(app.document.body.dataset.mobileView, "detail");
     }
 
-    // Open PhotoSwipe lightbox via rendered thumbnail and verify swipe-back is suppressed.
+    // Open native lightbox via rendered thumbnail and verify swipe-back is suppressed.
     const thumb = app.$("detail-messages").querySelector("a.sv-img");
     assert.ok(thumb);
     thumb.click();
-    const pswp = app.PhotoSwipe.instances.at(-1);
-    assert.ok(pswp && !pswp.closed);
+    const lb = app.document.body.querySelector(".sv-lb");
+    assert.ok(lb);
     app.$("detail-messages").fire("touchstart", { touches: [touch(40, 260)] });
     const lbEv = app.$("detail-messages").fire("touchmove", { touches: [touch(200, 260)] });
     assert.equal(lbEv.defaultPrevented, false, "open lightbox suppresses swipe-back");
     assert.equal(pane.style.transform || "", "");
     app.$("detail-messages").fire("touchend", { touches: [] });
-    pswp.close();
+    lb.querySelector(".sv-lb-close").click();
+    assert.equal(app.document.body.querySelector(".sv-lb"), null);
 
     // Non-overflowing <pre> allows swipe-back.
     Object.defineProperty(pre, "scrollWidth", { value: 100, configurable: true });
@@ -6853,34 +6785,10 @@ test("iOS/mobile swipe-back self-heals lost touchend/touchcancel, ignores reply-
   assert.equal(pane.style.transform, "");
 });
 
-test("PhotoSwipe viewer disables trapFocus, skips animation under reduced motion, and cleans up re-entry / init failure", async () => {
-  // 1. Reduced motion & trapFocus: false + mid-open re-entry orphan cleanup.
+test("native lightbox honors reduced motion, cleans up fade-out & mid-open re-entry with zero zombie overlays", async () => {
+  // 1. Reduced motion opens synchronously into .is-open and removes synchronously on close/re-entry.
   const { core, document, window } = loadCoreWithDOM();
   window.matchMedia = (q) => ({ matches: q === "(prefers-reduced-motion: reduce)" });
-  const instances = [];
-  class StubPhotoSwipe {
-    constructor(opts) {
-      this.opts = opts;
-      this.handlers = new Map();
-      this.opener = { isOpen: false };
-      this.element = document.createElement("div");
-      this.element.className = "pswp";
-      instances.push(this);
-    }
-    on(ev, fn) { (this.handlers.get(ev) || this.handlers.set(ev, []).get(ev)).push(fn); }
-    init() {
-      document.body.appendChild(this.element);
-      if (this.opts._throwInit) throw new Error("init failed");
-    }
-    close() {
-      // Simulate real PhotoSwipe v5: close() is a silent no-op while !opener.isOpen.
-      if (!this.opener.isOpen) return;
-      this.element.remove();
-      for (const fn of this.handlers.get("destroy") || []) fn();
-    }
-    destroy() { this.close(); }
-  }
-  window.PhotoSwipe = StubPhotoSwipe;
 
   const scope = document.createElement("div");
   scope.className = "sv-media-scope";
@@ -6892,22 +6800,58 @@ test("PhotoSwipe viewer disables trapFocus, skips animation under reduced motion
   document.body.appendChild(scope);
 
   core.openImageViewer(link);
-  assert.equal(instances.length, 1);
-  assert.equal(instances[0].opts.trapFocus, false, "must not attach PhotoSwipe document focusin trap");
-  assert.equal(instances[0].opts.showHideAnimationType, "none");
-  assert.equal(instances[0].opts.showAnimationDuration, 0);
-  assert.equal(instances[0].opts.hideAnimationDuration, 0);
-  assert.equal(document.body.querySelectorAll(".pswp").length, 1);
+  const firstLb = document.body.querySelector(".sv-lb");
+  assert.ok(firstLb, "native lightbox opened without any external viewer library");
+  assert.equal(firstLb.classList.contains("is-open"), true, "reduced motion skips fade-in delay");
+  assert.equal(document.body.querySelectorAll(".sv-lb").length, 1);
 
-  // Re-entering while opener.isOpen === false must forcefully remove the first .pswp node.
+  // Re-entering while open must replace cleanly with zero orphan nodes.
   core.openImageViewer(link);
-  assert.equal(instances.length, 2);
-  assert.equal(document.body.querySelectorAll(".pswp").length, 1, "no orphaned .pswp node on mid-open re-entry");
+  assert.equal(document.body.querySelectorAll(".sv-lb").length, 1, "no orphaned .sv-lb node on re-entry");
 
-  // Closing while opener.isOpen === false must also force-destroy instead of no-op.
   core.closeImageViewer();
-  assert.equal(document.body.querySelectorAll(".pswp").length, 0);
+  assert.equal(document.body.querySelectorAll(".sv-lb").length, 0);
   assert.equal(core.isImageViewerOpen(), false);
+
+  // 2. Active CSS fade-out waits for transitionend and is cancelled immediately on reopen.
+  let rafCb = null;
+  const timers = [];
+  const env2 = loadCoreWithParsingDOM({
+    getComputedStyle: () => ({ transitionDuration: "0.15s" }),
+    requestAnimationFrame: (cb) => { rafCb = cb; return 1; },
+    cancelAnimationFrame: () => { rafCb = null; },
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    clearTimeout: () => {},
+  });
+  const s2 = env2.document.createElement("div");
+  s2.className = "sv-media-scope";
+  s2.innerHTML = renderSafeMarkdown(`![A](${ROOT}/threads/t.d/a.png)`);
+  env2.document.body.appendChild(s2);
+  env2.core.hydrateMedia(s2, {});
+  const l2 = s2.querySelector("a.sv-img");
+  l2.click();
+  const lb2 = env2.document.body.querySelector(".sv-lb");
+  assert.equal(lb2.classList.contains("is-open"), false, "starts at opacity 0 before rAF fade-in");
+  rafCb();
+  assert.equal(lb2.classList.contains("is-open"), true, "fades in on next animation frame");
+
+  env2.core.closeImageViewer();
+  assert.equal(env2.core.isImageViewerOpen(), false, "viewer reports closed immediately");
+  assert.equal(env2.document.body.dataset.viewerOpen, undefined, "viewerOpen flag cleared immediately");
+  assert.equal(lb2.classList.contains("is-closing"), true, "applies fade-out closing class");
+  assert.equal(lb2.style.pointerEvents, "none", "closing overlay does not intercept pointer events");
+  lb2.fire("transitionend");
+  assert.equal(env2.document.body.querySelectorAll(".sv-lb").length, 0, "transitionend removes node completely");
+
+  // Re-opening during fade-out immediately cancels and purges the closing overlay.
+  l2.click();
+  rafCb();
+  env2.core.closeImageViewer();
+  assert.equal(env2.document.body.querySelectorAll(".sv-lb").length, 1);
+  l2.click();
+  assert.equal(env2.document.body.querySelectorAll(".sv-lb").length, 1, "re-open purges closing node cleanly");
+  env2.core.closeImageViewer({ immediate: true });
+  assert.equal(env2.document.body.querySelectorAll(".sv-lb").length, 0);
 });
 
 test("report editor survives stream time-format updates, resize does not yank scroll, stalled PUT/reply times out, and layout CSS prevents hit-test overlap", async () => {
@@ -7664,7 +7608,6 @@ test("File Browser helpers format sizes, escape code lines, and explain unavaila
 
 test("File Browser sidebar: tree expansion, scope switch, hidden toggle, code/markdown/image/binary previews, modal, mobile drawer, and 401 redirect", async () => {
   const seenUrls = [];
-  let pswpOpens = 0;
   let lastRedirect = "";
 
   const threadWithCwd = {
@@ -7958,7 +7901,7 @@ test("File Browser sidebar: tree expansion, scope switch, hidden toggle, code/ma
   await flush();
   assert.match(filesPane.querySelector(".sv-fb-empty-title").textContent, /二进制文件/);
 
-  // Switch scope to 产出目录 -> preview image -> click opens PhotoSwipe lightbox.
+  // Switch scope to 产出目录 -> preview image -> click opens native lightbox.
   filesPane.querySelector('.sv-fb-scope-btn[data-scope="artifacts"]').click();
   await flush();
   filesPane.querySelector('.sv-fb-row[data-path="shot.png"]').click();
@@ -7966,15 +7909,18 @@ test("File Browser sidebar: tree expansion, scope switch, hidden toggle, code/ma
   const imgLink = filesPane.querySelector("a.sv-fb-img-link");
   assert.ok(imgLink);
   assert.equal(imgLink.dataset.svImgSrc, "/api/threads/t100/raw?scope=artifacts&base=boundary&path=shot.png");
-  const prevPswpCount = app.PhotoSwipe.instances.length;
   imgLink.click();
-  assert.equal(app.PhotoSwipe.instances.length, prevPswpCount + 1, "clicking file browser image opens PhotoSwipe viewer");
-  assert.equal(app.PhotoSwipe.instances.at(-1).options.dataSource[0].src, "/api/threads/t100/raw?scope=artifacts&base=boundary&path=shot.png");
-  app.PhotoSwipe.instances.at(-1).close();
+  const fbLb = app.document.body.querySelector(".sv-lb");
+  assert.ok(fbLb, "clicking file browser image opens native lightbox");
+  assert.equal(fbLb.querySelector(".sv-lb-img").src, "/api/threads/t100/raw?scope=artifacts&base=boundary&path=shot.png");
+  assert.equal(fbLb.querySelector(".sv-lb-caption").textContent, "shot.png");
+  assert.equal(fbLb.querySelector(".sv-lb-counter").textContent, "1 / 1");
 
-  // Switching to a remote-machine thread shows friendly empty state with one-click 产出目录 button.
+  // Switching to a remote-machine thread closes the open lightbox cleanly with zero zombie overlays.
   cardOf(app, "t101").click();
   await flush();
+  assert.equal(app.document.body.querySelector(".sv-lb"), null, "switching threads removes lightbox overlay cleanly");
+  assert.equal(app.document.body.dataset.viewerOpen, undefined, "switching threads clears viewerOpen flag");
   assert.match(filesPane.querySelector(".sv-fb-empty-title").textContent, /mac/);
   const altBtn = filesPane.querySelector(".sv-fb-empty-btn");
   assert.ok(altBtn, "offers one-click switch to available artifacts root");
@@ -11090,7 +11036,7 @@ test("Batch 2C P1-14/P2-9: renderCodeLinesHTML fast <pre> fallback for large/lon
   assert.equal(pane.querySelector(".sv-fb-preview-body").scrollTop, 180, "sidebar preview scrollTop preserved across modal");
 });
 
-test("Batch 2C P1-5/P1-13/P1-15/P1-16: PhotoSwipe viewerOpen + probeSize abort, report LRU/ETag/openReports cap, and image tray concurrency + pre-blob + revoke", async () => {
+test("Batch 2C P1-5/P1-13/P1-15/P1-16: native lightbox viewerOpen + zero probe Image()s + scroll lock, report LRU/ETag/openReports cap, and image tray concurrency + pre-blob + revoke", async () => {
   const probedImages = [];
   class TrackingImage {
     constructor() {
@@ -11100,12 +11046,13 @@ test("Batch 2C P1-5/P1-13/P1-15/P1-16: PhotoSwipe viewerOpen + probeSize abort, 
     set src(v) { this._src = v; }
     get src() { return this._src; }
   }
-  const { core, document, window, PhotoSwipe, ctx: realm } = loadCoreWithParsingDOM({
+  const { core, document, window, ctx: realm } = loadCoreWithParsingDOM({
     Image: TrackingImage,
+    scrollY: 320,
   });
   core.setImageRoots([`${ROOT}/threads`]);
 
-  // 1. P1-5: PhotoSwipe sets body.dataset.viewerOpen, clears it on close, and aborts in-flight probeSize Image()s.
+  // 1. P1-5: Native lightbox sets body.dataset.viewerOpen, locks scroll, uses zero probe Image()s, and restores cleanly.
   const scope = document.createElement("div");
   scope.className = "sv-md sv-media-scope";
   scope.innerHTML = core.renderSafeMarkdown(`![A](${ROOT}/threads/th-1.d/a.png) ![B](${ROOT}/threads/th-1.d/b.png)`);
@@ -11113,15 +11060,20 @@ test("Batch 2C P1-5/P1-13/P1-15/P1-16: PhotoSwipe viewerOpen + probeSize abort, 
   const links = scope.querySelectorAll("a.sv-img");
   assert.equal(links[0].attributes["data-full-src"], IMG(`${ROOT}/threads/th-1.d/a.png`));
   assert.equal(links[0].querySelector("img").src, THUMB(`${ROOT}/threads/th-1.d/a.png`));
+  document.body.style.overflow = "auto";
   core.hydrateMedia(scope, {});
   links[0].click();
-  const pswp = PhotoSwipe.instances.at(-1);
-  assert.ok(pswp && !pswp.closed);
-  assert.equal(document.body.dataset.viewerOpen, "true", "viewerOpen set on body while PhotoSwipe is open");
-  assert.ok(probedImages.length >= 1, "probeSize created Image() for unknown natural dimensions");
-  pswp.close();
+  const lb = document.body.querySelector(".sv-lb");
+  assert.ok(lb, "native lightbox rendered");
+  assert.equal(document.body.dataset.viewerOpen, "true", "viewerOpen set on body while lightbox is open");
+  assert.equal(document.body.style.overflow, "hidden", "body scroll locked while lightbox is open");
+  assert.equal(probedImages.length, 0, "native lightbox renders <img> directly without dimension probing");
+  window.scrollY = 0; // simulate drifted scroll while open
+  core.closeImageViewer();
   assert.equal(document.body.dataset.viewerOpen, undefined, "viewerOpen removed on close");
-  assert.ok(probedImages.every((img) => img.src === ""), "all in-flight probeSize Images aborted on close");
+  assert.equal(document.body.style.overflow, "auto", "body overflow restored on close");
+  assert.equal(window.scrollY, 320, "original scroll position preserved on close");
+  assert.equal(document.body.querySelector(".sv-lb"), null, "overlay DOM node removed cleanly");
 
   // 2. P1-15: createReportLoader LRU (max 20 entries & 4MB budget) + ETag 304 revalidation.
   const reportReqs = [];
@@ -11672,19 +11624,8 @@ test("Batch 3B SSE: visibilitychange, pagehide/pageshow, online, beforeunload li
   assert.equal(instances[3].closed, true, "beforeunload closes EventSource cleanly");
 });
 
-test("PhotoSwipe: thumbnail size does not clobber full-res probing & duplicate path binds clicked thumb", async () => {
-  const probed = [];
-  class FakeProbeImage {
-    constructor() {
-      this._src = "";
-      this.naturalWidth = 1920;
-      this.naturalHeight = 1080;
-      probed.push(this);
-    }
-    set src(v) { this._src = v; }
-    get src() { return this._src; }
-  }
-  const { core, document, PhotoSwipe } = loadCoreWithParsingDOM({ Image: FakeProbeImage });
+test("native lightbox: duplicate-path thumbnails focus clicked item & overwritten same-path file adapts immediately with zero size cache", async () => {
+  const { core, document } = loadCoreWithParsingDOM();
   core.setImageRoots([`${ROOT}/threads`]);
 
   const abs = `${ROOT}/threads/t100.d/preview.png`;
@@ -11697,6 +11638,8 @@ test("PhotoSwipe: thumbnail size does not clobber full-res probing & duplicate p
 
   const links = scope.querySelectorAll("a.sv-img");
   assert.equal(links.length, 2);
+  links[0].querySelector("img.sv-img-el").setAttribute("src", `${THUMB(abs)}&v=1`);
+  links[1].querySelector("img.sv-img-el").setAttribute("src", `${THUMB(abs)}&v=2`);
   for (const link of links) {
     const img = link.querySelector("img.sv-img-el");
     img.complete = true;
@@ -11705,24 +11648,289 @@ test("PhotoSwipe: thumbnail size does not clobber full-res probing & duplicate p
   }
   core.hydrateMedia(scope, {});
 
-  // Click second (newer) thumbnail -> must bind clicked element and still probe full-res dimensions.
+  // Click second (newer) thumbnail -> focuses item 2 / 2 with its own caption and msrc.
   links[1].click();
-  const pswp1 = PhotoSwipe.instances.at(-1);
-  assert.ok(pswp1 && !pswp1.closed);
-  assert.equal(pswp1.options.dataSource[0].element, links[1], "binds clicked newer thumbnail element");
-  assert.equal(pswp1.options.dataSource[0].width, 640, "uses thumb aspect ratio immediately for zoom");
-  assert.equal(probed.length, 1, "still probes full-res dimensions even after 640px thumb loaded");
-  assert.equal(probed[0].src, IMG(abs), "probes full-res image URL");
-  probed[0].onload();
-  assert.equal(pswp1.options.dataSource[0].width, 1920, "updates slide width to full-res");
-  assert.equal(pswp1.options.dataSource[0].height, 1080, "updates slide height to full-res");
-  pswp1.close();
+  const lb1 = document.body.querySelector(".sv-lb");
+  assert.ok(lb1);
+  assert.equal(lb1.querySelector(".sv-lb-counter").textContent, "2 / 2", "focuses clicked second thumbnail");
+  assert.equal(lb1.querySelector(".sv-lb-caption").textContent, "New");
+  assert.equal(lb1.querySelector(".sv-lb-thumb").src, `${THUMB(abs)}&v=2`);
+  const img1 = lb1.querySelector(".sv-lb-img");
+  assert.equal(img1.src, IMG(abs));
+  // First open: landscape 2400x1200 in 1000x800 stage (fit 800x400 -> 1:1 scale = 3x).
+  lb1.querySelector(".sv-lb-stage").getBoundingClientRect = () => ({ left: 0, top: 0, width: 1000, height: 800 });
+  img1.getBoundingClientRect = () => ({ left: 100, top: 200, width: 800, height: 400 });
+  img1.naturalWidth = 2400;
+  img1.naturalHeight = 1200;
+  img1.complete = true;
+  img1.fire("load");
+  lb1.querySelector(".sv-lb-zoom-btn").click();
+  assert.equal(Number(lb1.dataset.scale), 3, "1:1 zooms landscape image to 2400 / 800 = 3x");
+  core.closeImageViewer();
 
-  // Re-opening after full-res cached must NOT clobber 1920x1080 back down to 640x360.
-  links[1].click();
-  const pswp2 = PhotoSwipe.instances.at(-1);
-  assert.equal(pswp2.options.dataSource[0].width, 1920, "preserves cached full-res width");
-  assert.equal(pswp2.options.dataSource[0].height, 1080, "preserves cached full-res height");
-  assert.equal(probed.length, 1, "skips redundant probe once full-res size is cached");
-  pswp2.close();
+  // Overwrite same file on disk with tall portrait 1000x2000 -> reopening has zero stale cached dimensions!
+  links[0].click();
+  const lb2 = document.body.querySelector(".sv-lb");
+  assert.ok(lb2);
+  assert.equal(lb2.querySelector(".sv-lb-counter").textContent, "1 / 2", "focuses clicked first thumbnail");
+  assert.equal(lb2.querySelector(".sv-lb-caption").textContent, "Old");
+  const img2 = lb2.querySelector(".sv-lb-img");
+  lb2.querySelector(".sv-lb-stage").getBoundingClientRect = () => ({ left: 0, top: 0, width: 1000, height: 800 });
+  img2.getBoundingClientRect = () => ({ left: 325, top: 50, width: 350, height: 700 });
+  img2.naturalWidth = 1000;
+  img2.naturalHeight = 2000;
+  img2.complete = true;
+  img2.fire("load");
+  lb2.querySelector(".sv-lb-zoom-btn").click();
+  assert.equal(Math.round(Number(lb2.dataset.scale) * 100) / 100, Math.round((1000 / 350) * 100) / 100, "recomputes fresh 1:1 ratio for overwritten portrait dimensions");
+  core.closeImageViewer();
+});
+
+test("native lightbox desktop interactions: 1:1/fit toggle, wheel zoom, dblclick zoom, keyboard +/-/0, drag-pan clamping, and error retry", () => {
+  const { core, document, listeners, key, winEmit } = loadCoreWithParsingDOM();
+  core.setImageRoots([`${ROOT}/threads`]);
+  const a = `${ROOT}/threads/t200.d/wide.png`;
+  const b = `${ROOT}/threads/t200.d/small.png`;
+  const scope = document.createElement("div");
+  scope.className = "sv-md sv-media-scope";
+  scope.innerHTML = core.renderSafeMarkdown(`![Wide](${a}) ![Small](${b})`);
+  document.body.appendChild(scope);
+  core.hydrateMedia(scope, {});
+
+  scope.querySelectorAll("a.sv-img")[0].click();
+  const lb = document.body.querySelector(".sv-lb");
+  const stage = lb.querySelector(".sv-lb-stage");
+  const zoomBtn = lb.querySelector(".sv-lb-zoom-btn");
+  stage.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1000, height: 800 });
+
+  const wireImg = (w, h, natW, natH) => {
+    const img = lb.querySelector(".sv-lb-img");
+    img.getBoundingClientRect = () => ({
+      left: (1000 - w) / 2,
+      top: (800 - h) / 2,
+      width: w,
+      height: h,
+    });
+    img.naturalWidth = natW;
+    img.naturalHeight = natH;
+    img.complete = true;
+    img.fire("load");
+    return img;
+  };
+
+  // 1. 1:1 / 适配 toggle on large image (2400x1800 fit into 800x600 -> 3x).
+  let img = wireImg(800, 600, 2400, 1800);
+  assert.equal(zoomBtn.textContent, "1:1");
+  assert.equal(zoomBtn.getAttribute("aria-pressed"), "false");
+  zoomBtn.click();
+  assert.equal(Number(lb.dataset.scale), 3);
+  assert.equal(zoomBtn.textContent, "适配");
+  assert.equal(zoomBtn.getAttribute("aria-pressed"), "true");
+  assert.equal(zoomBtn.classList.contains("is-active"), true);
+  assert.equal(lb.classList.contains("is-zoomed"), true);
+
+  // 2. Left-button drag panning with strict edge clamping (scaledW=2400, vpW=1000 -> maxTx=700; scaledH=1800, vpH=800 -> maxTy=500).
+  const md = img.fire("mousedown", { button: 0, clientX: 500, clientY: 400 });
+  assert.equal(md.defaultPrevented, true);
+  assert.equal(lb.classList.contains("is-dragging"), true);
+  winEmit("mousemove", { clientX: 2500, clientY: -2000 });
+  assert.equal(Number(lb.dataset.tx), 700, "horizontal drag clamps cleanly to left edge");
+  assert.equal(Number(lb.dataset.ty), -500, "vertical drag clamps cleanly to bottom edge");
+  winEmit("mousemove", { clientX: -2500, clientY: 2500 });
+  assert.equal(Number(lb.dataset.tx), -700, "horizontal drag clamps cleanly to right edge");
+  assert.equal(Number(lb.dataset.ty), 500, "vertical drag clamps cleanly to top edge");
+  winEmit("mouseup", { clientX: -2500, clientY: 2500 });
+  assert.equal(lb.classList.contains("is-dragging"), false);
+  assert.equal((listeners.mousemove || []).length, 0, "mousemove detached on mouseup");
+  assert.equal((listeners.mouseup || []).length, 0, "mouseup detached on mouseup");
+  // Releasing a drag over the backdrop must NOT accidentally close the lightbox.
+  lb.querySelector(".sv-lb-canvas").click();
+  assert.equal(core.isImageViewerOpen(), true, "click immediately after drag does not close");
+
+  // Toggle back to fit via 适配 button.
+  zoomBtn.click();
+  assert.equal(Number(lb.dataset.scale), 1);
+  assert.equal(Number(lb.dataset.tx), 0);
+  assert.equal(Number(lb.dataset.ty), 0);
+  assert.equal(img.style.transform, "");
+  assert.equal(zoomBtn.textContent, "1:1");
+
+  // 3. Mouse wheel zoom centered around cursor & clamped [1..5], snapping cleanly back to 1.
+  const wh1 = stage.fire("wheel", { deltaY: -120, clientX: 700, clientY: 400 });
+  assert.equal(wh1.defaultPrevented, true);
+  const sAfterWheel = Number(lb.dataset.scale);
+  assert.ok(sAfterWheel > 1.2 && sAfterWheel < 2, `wheel zooms smoothly (${sAfterWheel})`);
+  assert.ok(Number(lb.dataset.tx) <= 0, "zooming right of center shifts image left to anchor cursor");
+  for (let i = 0; i < 20; i += 1) stage.fire("wheel", { deltaY: -180, clientX: 700, clientY: 400 });
+  assert.equal(Number(lb.dataset.scale), 5, "wheel zoom clamps at 5x");
+  for (let i = 0; i < 30; i += 1) stage.fire("wheel", { deltaY: 180, clientX: 500, clientY: 400 });
+  assert.equal(Number(lb.dataset.scale), 1, "wheel zoom out snaps cleanly to fit");
+  assert.equal(Number(lb.dataset.tx), 0);
+  assert.equal(Number(lb.dataset.ty), 0);
+
+  // 4. Double-click toggles fit <-> zoomed centered around click point.
+  img.fire("dblclick", { clientX: 700, clientY: 300 });
+  assert.equal(Number(lb.dataset.scale), 3, "dblclick zooms to max(2, naturalScale) clamped <= 5");
+  assert.ok(Number(lb.dataset.tx) < 0, "dblclick anchors right-of-center click point");
+  assert.ok(Number(lb.dataset.ty) > 0, "dblclick anchors above-center click point");
+  img.fire("dblclick", { clientX: 700, clientY: 300 });
+  assert.equal(Number(lb.dataset.scale), 1, "second dblclick resets to fit");
+
+  // 5. Keyboard +, =, -, _, 0 zoom controls.
+  key("keydown", "+");
+  assert.ok(Number(lb.dataset.scale) > 1.2, "+ zooms in");
+  const sPlus = Number(lb.dataset.scale);
+  key("keydown", "=");
+  assert.ok(Number(lb.dataset.scale) > sPlus, "= zooms in further");
+  key("keydown", "-");
+  assert.ok(Number(lb.dataset.scale) < sPlus * 1.35, "- zooms out");
+  key("keydown", "_");
+  assert.equal(Number(lb.dataset.scale), 1, "_ zooms back down to fit");
+  key("keydown", "+");
+  assert.ok(Number(lb.dataset.scale) > 1.2);
+  key("keydown", "0");
+  assert.equal(Number(lb.dataset.scale), 1, "0 resets to fit");
+
+  // 6. Small image (smaller than viewport) toggles to 2x on 1:1 button.
+  key("keydown", "ArrowRight");
+  assert.equal(lb.querySelector(".sv-lb-counter").textContent, "2 / 2");
+  img = wireImg(300, 200, 300, 200);
+  zoomBtn.click();
+  assert.equal(Number(lb.dataset.scale), 2, "small image toggles to 2x");
+  assert.equal(zoomBtn.textContent, "适配");
+
+  // 7. Error state + cache-busted Retry recovery.
+  key("keydown", "ArrowLeft");
+  const failImg = lb.querySelector(".sv-lb-img");
+  failImg.fire("error");
+  const errPanel = lb.querySelector(".sv-lb-error");
+  assert.equal(errPanel.hidden, false, "error panel shown on load failure");
+  assert.equal(lb.querySelector(".sv-lb-error-name").textContent, "Wide");
+  assert.equal(lb.querySelector(".sv-lb-error-open").getAttribute("href"), IMG(a));
+  assert.equal(zoomBtn.disabled, true, "zoom button disabled while in error state");
+  assert.equal(failImg.hidden, true);
+  // Clicking inside the error panel must NOT close the lightbox.
+  errPanel.click();
+  assert.equal(core.isImageViewerOpen(), true);
+  // Clicking Retry triggers a fresh cache-busted reload and recovers on load.
+  lb.querySelector(".sv-lb-error-retry").click();
+  assert.equal(errPanel.hidden, true, "retry hides error panel");
+  assert.equal(lb.querySelector(".sv-lb-spinner").hidden, false, "retry shows spinner");
+  const retryImg = lb.querySelector(".sv-lb-img");
+  assert.match(retryImg.src, /[?&]_r=/, "retry uses cache-safe reload URL");
+  retryImg.naturalWidth = 1200;
+  retryImg.naturalHeight = 800;
+  retryImg.complete = true;
+  retryImg.fire("load");
+  assert.equal(lb.querySelector(".sv-lb-spinner").hidden, true);
+  assert.equal(errPanel.hidden, true);
+  assert.equal(zoomBtn.disabled, false);
+
+  core.closeImageViewer();
+  assert.equal(document.body.querySelector(".sv-lb"), null);
+});
+
+test("native lightbox touch interactions: pinch-to-zoom, zoomed pan isolation, double-tap, horizontal swipe, and vertical swipe-down dismiss", () => {
+  let fakeNow = 1000;
+  const { core, document, ctx } = loadCoreWithParsingDOM();
+  ctx.Date = { now: () => fakeNow };
+  core.setImageRoots([`${ROOT}/threads`]);
+
+  const a = `${ROOT}/threads/t300.d/one.png`;
+  const b = `${ROOT}/threads/t300.d/two.png`;
+  const scope = document.createElement("div");
+  scope.className = "sv-md sv-media-scope";
+  scope.innerHTML = core.renderSafeMarkdown(`![One](${a}) ![Two](${b})`);
+  document.body.appendChild(scope);
+  core.hydrateMedia(scope, {});
+
+  scope.querySelectorAll("a.sv-img")[0].click();
+  const lb = document.body.querySelector(".sv-lb");
+  const stage = lb.querySelector(".sv-lb-stage");
+  const canvas = lb.querySelector(".sv-lb-canvas");
+  stage.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 800 });
+
+  const wireTouchImg = (w = 400, h = 300, natW = 1200, natH = 900) => {
+    const img = lb.querySelector(".sv-lb-img");
+    img.getBoundingClientRect = () => ({ left: (400 - w) / 2, top: (800 - h) / 2, width: w, height: h });
+    img.naturalWidth = natW;
+    img.naturalHeight = natH;
+    img.complete = true;
+    img.fire("load");
+    return img;
+  };
+  let img = wireTouchImg();
+
+  // 1. Two-finger pinch-to-zoom (distance 100 -> 250 = 2.5x).
+  stage.fire("touchstart", { touches: [{ clientX: 150, clientY: 400 }, { clientX: 250, clientY: 400 }] });
+  const pinchEv = stage.fire("touchmove", { touches: [{ clientX: 75, clientY: 400 }, { clientX: 325, clientY: 400 }] });
+  assert.equal(pinchEv.defaultPrevented, true);
+  assert.equal(Number(lb.dataset.scale), 2.5, "two-finger pinch scales cleanly around midpoint");
+  stage.fire("touchend", { touches: [] });
+
+  // 2. Single-finger pan while zoomed stays clamped and does NOT navigate slides or dismiss.
+  stage.fire("touchstart", { touches: [{ clientX: 200, clientY: 400 }] });
+  const panEv = stage.fire("touchmove", { touches: [{ clientX: 50, clientY: 600 }] });
+  assert.equal(panEv.defaultPrevented, true);
+  stage.fire("touchend", { touches: [] });
+  assert.equal(core.isImageViewerOpen(), true, "zoomed pan does not dismiss");
+  assert.equal(lb.querySelector(".sv-lb-counter").textContent, "1 / 2", "zoomed pan does not swipe slides");
+  assert.ok(Number(lb.dataset.tx) < 0, "zoomed single-finger pan translates horizontally");
+
+  // 3. Double-tap resets zoomed image to fit, and another double-tap zooms back in!
+  fakeNow += 500;
+  img.fire("touchstart", { touches: [{ clientX: 200, clientY: 400 }] });
+  img.fire("touchend", { touches: [] });
+  fakeNow += 120;
+  img.fire("touchstart", { touches: [{ clientX: 202, clientY: 402 }] });
+  img.fire("touchend", { touches: [] });
+  assert.equal(Number(lb.dataset.scale), 1, "double-tap while zoomed resets to fit");
+
+  fakeNow += 500;
+  img.fire("touchstart", { touches: [{ clientX: 220, clientY: 400 }] });
+  img.fire("touchend", { touches: [] });
+  fakeNow += 100;
+  img.fire("touchstart", { touches: [{ clientX: 222, clientY: 400 }] });
+  img.fire("touchend", { touches: [] });
+  assert.equal(Number(lb.dataset.scale), 3, "double-tap while fit zooms to naturalScale (3x)");
+
+  // Reset to fit for unzoomed swipe tests.
+  lb.querySelector(".sv-lb-zoom-btn").click();
+  assert.equal(Number(lb.dataset.scale), 1);
+
+  // 4. Unzoomed horizontal swipe below threshold snaps back without navigating.
+  stage.fire("touchstart", { touches: [{ clientX: 240, clientY: 400 }] });
+  stage.fire("touchmove", { touches: [{ clientX: 200, clientY: 402 }] });
+  assert.match(canvas.style.transform, /translate3d\(-40px/, "gives live horizontal drag feedback");
+  stage.fire("touchend", { touches: [] });
+  assert.equal(lb.querySelector(".sv-lb-counter").textContent, "1 / 2", "short swipe stays on slide 1");
+  assert.equal(canvas.style.transform, "", "snaps canvas back after short swipe");
+
+  // 5. Unzoomed horizontal swipe > 55px advances to next slide, then swipe right goes back.
+  stage.fire("touchstart", { touches: [{ clientX: 260, clientY: 400 }] });
+  stage.fire("touchmove", { touches: [{ clientX: 160, clientY: 405 }] });
+  stage.fire("touchend", { touches: [] });
+  assert.equal(lb.querySelector(".sv-lb-counter").textContent, "2 / 2", "left swipe > 55px navigates to next slide");
+  wireTouchImg();
+
+  stage.fire("touchstart", { touches: [{ clientX: 120, clientY: 400 }] });
+  stage.fire("touchmove", { touches: [{ clientX: 220, clientY: 404 }] });
+  stage.fire("touchend", { touches: [] });
+  assert.equal(lb.querySelector(".sv-lb-counter").textContent, "1 / 2", "right swipe > 55px navigates to previous slide");
+  wireTouchImg();
+
+  // 6. Unzoomed vertical downward swipe < 90px snaps back; > 90px dismisses lightbox cleanly.
+  stage.fire("touchstart", { touches: [{ clientX: 200, clientY: 300 }] });
+  stage.fire("touchmove", { touches: [{ clientX: 202, clientY: 350 }] });
+  assert.match(canvas.style.transform, /translate3d\(0, 50px/, "gives live vertical drag feedback");
+  assert.ok(Number(lb.querySelector(".sv-lb-backdrop").style.opacity) < 1, "dims backdrop during swipe-down");
+  stage.fire("touchend", { touches: [] });
+  assert.equal(core.isImageViewerOpen(), true, "short downward swipe snaps back without closing");
+  assert.equal(canvas.style.transform, "");
+
+  stage.fire("touchstart", { touches: [{ clientX: 200, clientY: 300 }] });
+  stage.fire("touchmove", { touches: [{ clientX: 204, clientY: 430 }] });
+  stage.fire("touchend", { touches: [] });
+  assert.equal(core.isImageViewerOpen(), false, "vertical downward swipe > 90px dismisses lightbox");
+  assert.equal(document.body.querySelector(".sv-lb"), null, "overlay removed completely on swipe dismiss");
 });

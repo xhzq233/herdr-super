@@ -15,10 +15,6 @@
 
 ## Embedded Vendored Frontend Assets
 
-- **PhotoSwipe v5.4.4** (`internal/web/assets/vendor/photoswipe/`)
-  - Upstream: https://github.com/dimsemenov/PhotoSwipe
-  - License: MIT (see `third_party/photoswipe.LICENSE`)
-
 - **JetBrains Mono v2.304** (`internal/web/assets/fonts/`)
   - Upstream: https://github.com/JetBrains/JetBrainsMono
   - License: SIL Open Font License 1.1 (see `third_party/JetBrainsMono.OFL.txt`)
