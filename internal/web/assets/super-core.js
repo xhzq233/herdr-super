@@ -3558,9 +3558,14 @@
   }
 
   function cacheThumbSize(abs, img) {
-    if (abs && img && img.naturalWidth > 0 && img.naturalHeight > 0) {
-      lruSet(imageSizeCache, abs, { width: img.naturalWidth, height: img.naturalHeight }, MAX_IMAGE_SIZE_CACHE);
+    if (!abs || !img || !(img.naturalWidth > 0 && img.naturalHeight > 0)) return;
+    const prev = imageSizeCache.get(abs);
+    if (prev && prev.full) {
+      const prevRatio = prev.width / prev.height;
+      const nextRatio = img.naturalWidth / img.naturalHeight;
+      if (Math.abs(prevRatio - nextRatio) <= 0.02) return;
     }
+    lruSet(imageSizeCache, abs, { width: img.naturalWidth, height: img.naturalHeight, full: false }, MAX_IMAGE_SIZE_CACHE);
   }
 
   // Wires the thumbnails and image references inside freshly rendered HTML:
@@ -3658,27 +3663,32 @@
       }
       const cached = imageSizeCache.get(abs);
       const thumbEl = thumbImg && thumbImg.complete && thumbImg.naturalWidth > 0 ? node : null;
+      const src = node.dataset?.svImgSrc || node.dataset?.fullSrc || imageURL(abs);
+      const thumbSrc = thumbEl ? (thumbImg?.getAttribute?.("src") || thumbImg?.src || src) : "";
       if (byPath.has(abs)) {
         const existing = items[byPath.get(abs)];
         if (caption) existing.caption = caption;
-        if (!existing.element && thumbEl) existing.element = thumbEl;
+        if (thumbEl && (node === link || !existing.element)) {
+          existing.element = thumbEl;
+          existing.msrc = thumbSrc;
+        }
         if (!existing.sized && cached) {
           existing.width = cached.width;
           existing.height = cached.height;
-          existing.sized = true;
+          existing.hasRatio = true;
+          existing.sized = Boolean(cached.full);
         }
         return;
       }
       byPath.set(abs, items.length);
-      const src = node.dataset?.svImgSrc || node.dataset?.fullSrc || imageURL(abs);
-      const thumbSrc = thumbEl ? (thumbImg?.getAttribute?.("src") || thumbImg?.src || src) : "";
       items.push({
         abs,
         src,
         caption: caption || baseName(abs),
         width: cached ? cached.width : FALLBACK_IMAGE_WIDTH,
         height: cached ? cached.height : FALLBACK_IMAGE_HEIGHT,
-        sized: Boolean(cached),
+        hasRatio: Boolean(cached),
+        sized: Boolean(cached?.full),
         element: thumbEl,
         msrc: thumbSrc,
       });
@@ -3874,6 +3884,7 @@
         abs: it.abs,
         caption: it.caption,
         _sized: it.sized,
+        _hasRatio: Boolean(it.hasRatio || it.sized),
       };
       if (it.element) {
         slide.element = it.element;
@@ -3883,7 +3894,7 @@
     });
 
     const clicked = dataSource[index];
-    const canZoomOpen = Boolean(clicked?.element && clicked?._sized && typeof clicked.element.getBoundingClientRect === "function");
+    const canZoomOpen = Boolean(clicked?.element && clicked?._hasRatio && typeof clicked.element.getBoundingClientRect === "function");
     const reduceMotion = Boolean(root.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
 
     const pswp = new PhotoSwipeCtor({
@@ -3938,11 +3949,12 @@
       if (!(naturalWidth > 0 && naturalHeight > 0)) return;
       const item = dataSource[slideIndex];
       if (!item) return;
-      lruSet(imageSizeCache, item.abs, { width: naturalWidth, height: naturalHeight }, MAX_IMAGE_SIZE_CACHE);
+      lruSet(imageSizeCache, item.abs, { width: naturalWidth, height: naturalHeight, full: true }, MAX_IMAGE_SIZE_CACHE);
       if (item._sized && item.width === naturalWidth && item.height === naturalHeight) return;
       item.width = naturalWidth;
       item.height = naturalHeight;
       item._sized = true;
+      item._hasRatio = true;
       if (activePswp === pswp) {
         if (pswp.opener && !pswp.opener.isOpen) {
           pendingRefreshes.add(slideIndex);

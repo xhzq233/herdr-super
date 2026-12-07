@@ -11671,3 +11671,58 @@ test("Batch 3B SSE: visibilitychange, pagehide/pageshow, online, beforeunload li
   app.emit("beforeunload", { type: "beforeunload" });
   assert.equal(instances[3].closed, true, "beforeunload closes EventSource cleanly");
 });
+
+test("PhotoSwipe: thumbnail size does not clobber full-res probing & duplicate path binds clicked thumb", async () => {
+  const probed = [];
+  class FakeProbeImage {
+    constructor() {
+      this._src = "";
+      this.naturalWidth = 1920;
+      this.naturalHeight = 1080;
+      probed.push(this);
+    }
+    set src(v) { this._src = v; }
+    get src() { return this._src; }
+  }
+  const { core, document, PhotoSwipe } = loadCoreWithParsingDOM({ Image: FakeProbeImage });
+  core.setImageRoots([`${ROOT}/threads`]);
+
+  const abs = `${ROOT}/threads/t100.d/preview.png`;
+  const scope = document.createElement("div");
+  scope.className = "sv-md sv-media-scope";
+  scope.innerHTML =
+    core.renderSafeMarkdown(`![Old](${abs})`) +
+    core.renderSafeMarkdown(`![New](${abs})`);
+  document.body.appendChild(scope);
+
+  const links = scope.querySelectorAll("a.sv-img");
+  assert.equal(links.length, 2);
+  for (const link of links) {
+    const img = link.querySelector("img.sv-img-el");
+    img.complete = true;
+    img.naturalWidth = 640;
+    img.naturalHeight = 360;
+  }
+  core.hydrateMedia(scope, {});
+
+  // Click second (newer) thumbnail -> must bind clicked element and still probe full-res dimensions.
+  links[1].click();
+  const pswp1 = PhotoSwipe.instances.at(-1);
+  assert.ok(pswp1 && !pswp1.closed);
+  assert.equal(pswp1.options.dataSource[0].element, links[1], "binds clicked newer thumbnail element");
+  assert.equal(pswp1.options.dataSource[0].width, 640, "uses thumb aspect ratio immediately for zoom");
+  assert.equal(probed.length, 1, "still probes full-res dimensions even after 640px thumb loaded");
+  assert.equal(probed[0].src, IMG(abs), "probes full-res image URL");
+  probed[0].onload();
+  assert.equal(pswp1.options.dataSource[0].width, 1920, "updates slide width to full-res");
+  assert.equal(pswp1.options.dataSource[0].height, 1080, "updates slide height to full-res");
+  pswp1.close();
+
+  // Re-opening after full-res cached must NOT clobber 1920x1080 back down to 640x360.
+  links[1].click();
+  const pswp2 = PhotoSwipe.instances.at(-1);
+  assert.equal(pswp2.options.dataSource[0].width, 1920, "preserves cached full-res width");
+  assert.equal(pswp2.options.dataSource[0].height, 1080, "preserves cached full-res height");
+  assert.equal(probed.length, 1, "skips redundant probe once full-res size is cached");
+  pswp2.close();
+});

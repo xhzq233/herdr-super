@@ -14,16 +14,16 @@
 <rect x="0" y="0" width="920" height="508" rx="12" fill="#ffffff"/>
 <rect x="28" y="28" width="266" height="68" rx="10" fill="#ffffff" stroke="#93c5fd" stroke-width="1.3" filter="url(#shadow)"/>
 <rect x="28" y="28" width="4" height="68" fill="#2563eb" clip-path="url(#clip-entry-web)"/>
-<text x="48" y="57" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="700" fill="#0f172a">Web</text>
-<text x="48" y="79" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12" fill="#475569">/ 看板 · /terminal</text>
+<text x="48" y="57" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="700" fill="#0f172a">Web 看板</text>
+<text x="48" y="79" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#475569">自己发任务 · /terminal</text>
 <rect x="327" y="28" width="266" height="68" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3" filter="url(#shadow)"/>
 <rect x="327" y="28" width="4" height="68" fill="#7c3aed" clip-path="url(#clip-entry-cli)"/>
-<text x="347" y="57" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="700" fill="#0f172a">CLI</text>
-<text x="347" y="79" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12" fill="#475569">herdr · team · panel</text>
+<text x="347" y="57" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="700" fill="#0f172a">终端 CLI</text>
+<text x="347" y="79" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#475569">命令行直连 · team / panel</text>
 <rect x="626" y="28" width="266" height="68" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="5 3"/>
-<text x="646" y="57" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="700" fill="#0f172a">飞书</text>
+<text x="646" y="57" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="700" fill="#0f172a">飞书消息</text>
 <rect x="826" y="40" width="50" height="20" rx="10.0" fill="#f1f5f9" stroke="#e2e8f0" stroke-width="1"/><text x="851.0" y="53.7" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="500" fill="#64748b">可选</text>
-<text x="646" y="79" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12" fill="#475569">LarkAgentX</text>
+<text x="646" y="79" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#475569">他人私聊 · 群 @我</text>
 <rect x="28" y="150" width="266" height="212" rx="12" fill="#f0f7ff" stroke="#93c5fd" stroke-width="1.4" filter="url(#shadow)"/>
 <rect x="28" y="150" width="266" height="4" fill="#2563eb" clip-path="url(#clip-web-box)"/>
 <text x="48" y="196" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="16" font-weight="700" fill="#0f172a">herdr-super-web</text>
@@ -37,7 +37,7 @@
 <rect x="368" y="178" width="180" height="104" rx="10" fill="#ffffff" stroke="#a78bfa" stroke-width="1.5" filter="url(#shadow)"/>
 <rect x="368" y="178" width="180" height="4" fill="#7c3aed" clip-path="url(#clip-super)"/>
 <text x="458" y="216" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif" font-size="17" font-weight="700" fill="#0f172a">Super</text>
-<text x="458" y="239" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#475569">唯一总控 · 建单验收</text>
+<text x="458" y="239" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#475569">唯一大脑 · 分配验收</text>
 <rect x="404" y="251" width="108" height="20" rx="10.0" fill="#ede9fe" stroke="#a78bfa" stroke-width="1"/><text x="458.0" y="264.7" text-anchor="middle" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="10.5" font-weight="600" fill="#6d28d9">agy / claude</text>
 <rect x="612" y="178" width="260" height="104" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3" filter="url(#shadow)"/>
 <text x="628" y="201" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="700" fill="#0f172a">Thread Workers</text>
@@ -64,7 +64,7 @@
 <rect x="135.0" y="113.0" width="52" height="20" rx="10.0" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="161.0" y="126.7" text-anchor="middle" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="10.5" font-weight="500" fill="#334155">SSE</text>
 <line x1="430" y1="98" x2="430" y2="176" stroke="#7c3aed" stroke-width="1.7" marker-start="url(#arr-violet)" marker-end="url(#arr-violet)"/>
 <path d="M 759 96 L 759 123 L 504 123 L 504 176" fill="none" stroke="#64748b" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#arr-slate)"/>
-<rect x="610.0" y="113.0" width="60" height="20" rx="10.0" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="640.0" y="126.7" text-anchor="middle" font-family="ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="10.5" font-weight="500" fill="#334155">inbox</text>
+<rect x="575.0" y="113.0" width="118" height="20" rx="10.0" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="634.0" y="126.7" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="500" fill="#334155">进 Super 分配任务</text>
 <line x1="294" y1="230" x2="366" y2="230" stroke="#2563eb" stroke-width="1.7" marker-end="url(#arr-blue)"/>
 <rect x="299.0" y="201.0" width="44" height="20" rx="10.0" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="321.0" y="214.7" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="500" fill="#334155">投递</text>
 <line x1="548" y1="230" x2="610" y2="230" stroke="#7c3aed" stroke-width="1.7" marker-end="url(#arr-violet)"/>

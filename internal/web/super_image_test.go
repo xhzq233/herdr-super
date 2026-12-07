@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func encodeTestImage(t *testing.T, format string) []byte {
@@ -102,8 +103,8 @@ func TestSuperImageServesWhitelistedRasterImages(t *testing.T) {
 		if got := h.Get("X-Content-Type-Options"); got != "nosniff" {
 			t.Fatalf("%s nosniff=%q", tc.path, got)
 		}
-		if got := h.Get("Cache-Control"); got != "private, max-age=300" {
-			t.Fatalf("%s cache-control=%q", tc.path, got)
+		if got := h.Get("Cache-Control"); got != "private, no-cache" {
+			t.Fatalf("%s cache-control=%q, want private, no-cache", tc.path, got)
 		}
 		if got := h.Get("Content-Security-Policy"); !strings.Contains(got, "default-src 'none'") || !strings.Contains(got, "sandbox") {
 			t.Fatalf("%s csp=%q", tc.path, got)
@@ -538,8 +539,8 @@ func TestSuperImageThumbnailsResizeCacheFallbackAndImmutableHeaders(t *testing.T
 	if ct := recThumb.Header().Get("Content-Type"); ct != "image/jpeg" {
 		t.Fatalf("opaque PNG thumb content-type=%q, want image/jpeg", ct)
 	}
-	if cc := recThumb.Header().Get("Cache-Control"); cc != "private, max-age=86400" {
-		t.Fatalf("thumb cache-control=%q, want private, max-age=86400", cc)
+	if cc := recThumb.Header().Get("Cache-Control"); cc != "private, no-cache" {
+		t.Fatalf("thumb cache-control=%q, want private, no-cache", cc)
 	}
 	thumbETag := recThumb.Header().Get("ETag")
 	if !strings.HasPrefix(thumbETag, `"thumb-`) {
@@ -677,5 +678,123 @@ func TestSuperThumbLRUBudgetAndEviction(t *testing.T) {
 	}
 	if _, ok := cache.get(k2); !ok {
 		t.Fatalf("working set entry k2 should survive oversized put")
+	}
+}
+
+func makeSolidLargePNG(t *testing.T, w, h int, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		row := y * img.Stride
+		for x := 0; x < w; x++ {
+			off := row + x*4
+			img.Pix[off+0] = c.R
+			img.Pix[off+1] = c.G
+			img.Pix[off+2] = c.B
+			img.Pix[off+3] = c.A
+		}
+	}
+	var buf bytes.Buffer
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestSuperImageOverwriteInvalidatesThumbAndOriginalImmediately(t *testing.T) {
+	env := newSuperTestEnv(t)
+
+	redPNG := makeSolidLargePNG(t, 1200, 800, color.RGBA{R: 220, G: 30, B: 30, A: 255})
+	bluePNG := makeSolidLargePNG(t, 1200, 800, color.RGBA{R: 25, G: 90, B: 235, A: 255})
+	imgPath := writeTestFile(t, filepath.Join(env.threadsDir, "t100.d", "preview.png"), redPNG)
+	t1 := time.Now().Add(-2 * time.Second).Truncate(time.Millisecond)
+	if err := os.Chtimes(imgPath, t1, t1); err != nil {
+		t.Fatal(err)
+	}
+
+	getImg := func(wParam, ifNoneMatch string) *httptest.ResponseRecorder {
+		u := testOrigin + testImageAPIPath + "?path=" + url.QueryEscape(imgPath)
+		if wParam != "" {
+			u += "&w=" + wParam
+		}
+		req := httptest.NewRequest(http.MethodGet, u, nil)
+		req.AddCookie(env.cookie)
+		if ifNoneMatch != "" {
+			req.Header.Set("If-None-Match", ifNoneMatch)
+		}
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Initial thumbnail request: 200, private, no-cache, strong ETag, red pixels.
+	recThumbA := getImg("640", "")
+	if recThumbA.Code != http.StatusOK {
+		t.Fatalf("thumb A status=%d body=%q", recThumbA.Code, recThumbA.Body.String())
+	}
+	if cc := recThumbA.Header().Get("Cache-Control"); cc != "private, no-cache" {
+		t.Fatalf("thumb A Cache-Control=%q, want private, no-cache", cc)
+	}
+	etagThumbA := recThumbA.Header().Get("ETag")
+	if !strings.HasPrefix(etagThumbA, `"thumb-`) {
+		t.Fatalf("thumb A ETag=%q", etagThumbA)
+	}
+	decA, _, err := image.Decode(bytes.NewReader(recThumbA.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("decode thumb A: %v", err)
+	}
+	rA, _, bA, _ := decA.At(320, 200).RGBA()
+	if !(rA > bA*2) {
+		t.Fatalf("expected red thumbnail A, got R=%d B=%d", rA>>8, bA>>8)
+	}
+
+	// 2. Unchanged revalidation returns 304 Not Modified with empty body.
+	rec304 := getImg("640", etagThumbA)
+	if rec304.Code != http.StatusNotModified || rec304.Body.Len() != 0 {
+		t.Fatalf("unchanged thumb revalidation status=%d len=%d, want 304", rec304.Code, rec304.Body.Len())
+	}
+
+	recOrigA := getImg("", "")
+	if recOrigA.Code != http.StatusOK || recOrigA.Header().Get("Cache-Control") != "private, no-cache" {
+		t.Fatalf("orig A status=%d cc=%q", recOrigA.Code, recOrigA.Header().Get("Cache-Control"))
+	}
+	etagOrigA := recOrigA.Header().Get("ETag")
+
+	// 3. Overwrite the exact same path in-place with blue image B (new content + mtime).
+	writeTestFile(t, imgPath, bluePNG)
+	t2 := t1.Add(1500 * time.Millisecond)
+	if err := os.Chtimes(imgPath, t2, t2); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Same URL with stale If-None-Match MUST return 200 OK with fresh blue thumbnail & new ETag.
+	recThumbB := getImg("640", etagThumbA)
+	if recThumbB.Code != http.StatusOK {
+		t.Fatalf("overwritten thumb B status=%d, want 200", recThumbB.Code)
+	}
+	if cc := recThumbB.Header().Get("Cache-Control"); cc != "private, no-cache" {
+		t.Fatalf("thumb B Cache-Control=%q, want private, no-cache", cc)
+	}
+	etagThumbB := recThumbB.Header().Get("ETag")
+	if etagThumbB == "" || etagThumbB == etagThumbA {
+		t.Fatalf("expected new thumb ETag after overwrite: A=%q B=%q", etagThumbA, etagThumbB)
+	}
+	if bytes.Equal(recThumbA.Body.Bytes(), recThumbB.Body.Bytes()) {
+		t.Fatalf("overwritten thumbnail returned stale bytes from A")
+	}
+	decB, _, err := image.Decode(bytes.NewReader(recThumbB.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("decode thumb B: %v", err)
+	}
+	rB, _, bB, _ := decB.At(320, 200).RGBA()
+	if !(bB > rB*2) {
+		t.Fatalf("expected blue thumbnail B after overwrite, got R=%d B=%d", rB>>8, bB>>8)
+	}
+
+	// 5. Same original URL with stale If-None-Match MUST also immediately serve image B.
+	recOrigB := getImg("", etagOrigA)
+	if recOrigB.Code != http.StatusOK || recOrigB.Header().Get("ETag") == etagOrigA || !bytes.Equal(recOrigB.Body.Bytes(), bluePNG) {
+		t.Fatalf("overwritten orig B status=%d etag=%q (old %q) len=%d", recOrigB.Code, recOrigB.Header().Get("ETag"), etagOrigA, recOrigB.Body.Len())
 	}
 }

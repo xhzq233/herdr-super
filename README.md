@@ -1,6 +1,6 @@
 # herdr-super
 
-基于 [`herdr`](https://github.com/herdrdev/herdr) 的轻量多 Agent 编排系统：唯一总控 `Super` + 隔离 `Thread` + 看板终端合一单二进制 + 可选跨机飞书通道。
+基于 [`herdr`](https://github.com/herdrdev/herdr) 的轻量多 Agent 编排系统：唯一大脑 `Super` + 隔离 `Thread` + 看板终端合一单二进制 + 可选接收飞书消息自动分派任务。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
@@ -24,7 +24,7 @@
 - **v2 拆分存储与大媒体治理**：`threads.json` 轻量索引 + `messages.json` 分片原子写；服务端 `?w=` 缩略图、流式上传、大文件降级 `<pre>`。
 - **看板 + 终端合一**：单二进制同时提供 `/` 看板与 `/terminal`（内置 `ttyd`），统一鉴权与 TLS 热载，零反代套娃。
 - **全端顺手交互**：桌面右键、触屏左滑、iPadOS/iOS 换行发送、安全沙盒 File Browser、MD/JSON 全量导出。
-- **双仓隔离 & 可选飞书**：Engine（MIT）与私有 Workspace（`$SUPER_HOME`）彻底分离；飞书通道默认关闭，按需经 SSH 隧道对接 [`LarkAgentX`](https://github.com/xhzq233/LarkAgentX)。
+- **双仓隔离 & 飞书接单**：Engine（MIT）与私有 Workspace（`$SUPER_HOME`）彻底分离；可选开启飞书通道，接收他人私聊 / 群 `@` 消息直入 Super 大脑自动分派任务，回复草稿经你拍板再发（跨机对接 [`LarkAgentX`](https://github.com/xhzq233/LarkAgentX)）。
 
 ## 快速上手
 

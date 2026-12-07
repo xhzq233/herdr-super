@@ -37,8 +37,8 @@ const (
 	superReportWriteBodyLimit   = 2 << 20
 	superImageMaxBytes          = 20 << 20
 	superImageTooLarge          = "图片超过 20 MB 限制"
-	superImageCacheTTL          = "private, max-age=300"
-	superImageThumbCacheTTL     = "private, max-age=86400"
+	superImageCacheTTL          = "private, no-cache"
+	superImageThumbCacheTTL     = "private, no-cache"
 	superImageImmutableCacheTTL = "private, max-age=86400, immutable"
 	superImageSniffBytes        = 512
 	superThumbMaxInputWidth     = 1600
@@ -1749,7 +1749,7 @@ func serveSuperImage(w http.ResponseWriter, r *http.Request, cfg Config) {
 					key:         key,
 					data:        thumbData,
 					contentType: thumbCT,
-					etag:        fmt.Sprintf(`"thumb-%x"`, sum[:12]),
+					etag:        fmt.Sprintf(`"thumb-%x-%x-%d-%x"`, key.modTimeNano, key.size, key.width, sum[:8]),
 				}
 				superImageThumbCache.put(entry)
 				ok = true
