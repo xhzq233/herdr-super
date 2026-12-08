@@ -170,6 +170,9 @@ def _default_super_model(scfg, target_kind):
     return str(pair[0])
 
 
+CLAUDE_DISALLOWED_TOOLS = "AskUserQuestion,EnterPlanMode"
+
+
 def _profile(role, kind=None):
     """Build runtime launch profile `(kind, default_model, extra_args)` with rendered roles & hooks."""
     if role in ("super", "super-agy", "super-claude"):
@@ -190,6 +193,7 @@ def _profile(role, kind=None):
             super_hooks_path = super_config.prepare_claude_super_hooks(super_home=SUPER, engine_dir=ENGINE_DIR)
             extra = [
                 "--permission-mode", "bypassPermissions",
+                "--disallowedTools", CLAUDE_DISALLOWED_TOOLS,
                 "--append-system-prompt-file", os.path.join(role_dir, "AGENTS.md"),
                 "--settings", super_hooks_path,
                 "--add-dir", SUPER,
@@ -209,6 +213,7 @@ def _profile(role, kind=None):
         hooks_path = super_config.prepare_claude_hooks(super_home=SUPER, engine_dir=ENGINE_DIR)
         return ("claude", LEVELS["deep"]["claude"][0], [
             "--permission-mode", "bypassPermissions",
+            "--disallowedTools", CLAUDE_DISALLOWED_TOOLS,
             "--append-system-prompt-file", os.path.join(role_dir, "AGENTS.md"),
             "--settings", hooks_path,
             "--add-dir", SUPER,

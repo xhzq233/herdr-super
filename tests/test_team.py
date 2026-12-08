@@ -393,6 +393,11 @@ class TestLevels(TeamTestBase):
         self.assertEqual(kind, "claude")
         self.assertEqual(args[:2], ["--model", "opus"])
         self.assertEqual(args[args.index("--effort") + 1], "max")
+        self.assertIn("--disallowedTools", args)
+        disallowed_idx = args.index("--disallowedTools")
+        self.assertEqual(args[disallowed_idx + 1], "AskUserQuestion,EnterPlanMode")
+        self.assertTrue(args[disallowed_idx + 2].startswith("-"),
+                        "variadic --disallowedTools must be followed by a flag so it cannot swallow positional args")
         self.assertIn("--append-system-prompt-file", args)
         prompt_file = args[args.index("--append-system-prompt-file") + 1]
         self.assertTrue(prompt_file.endswith(os.path.join("jobs", "rendered", "roles", "worker", "AGENTS.md")))
@@ -406,6 +411,7 @@ class TestLevels(TeamTestBase):
         self.assertEqual((kind, args[1]), ("agy", "gemini-2.5-flash"))
         self.assertNotIn("--effort", args)
         self.assertNotIn("--settings", args)
+        self.assertNotIn("--disallowedTools", args)
         self.assertIn(os.path.join(self.super, "jobs", "rendered", "roles", "worker"), args)
 
 
@@ -2076,6 +2082,10 @@ class TestSuperUp(TeamTestBase):
         self.assertEqual((ckind, cmodel), ("claude", "opus"))
         self.assertIn("--permission-mode", cargs)
         self.assertEqual(cargs[cargs.index("--permission-mode") + 1], "bypassPermissions")
+        self.assertIn("--disallowedTools", cargs)
+        dis_idx = cargs.index("--disallowedTools")
+        self.assertEqual(cargs[dis_idx + 1], "AskUserQuestion,EnterPlanMode")
+        self.assertTrue(cargs[dis_idx + 2].startswith("-"))
         self.assertEqual(cargs[cargs.index("--append-system-prompt-file") + 1],
                          os.path.join(rendered_super, "AGENTS.md"))
         hooks_path = cargs[cargs.index("--settings") + 1]
@@ -2083,7 +2093,9 @@ class TestSuperUp(TeamTestBase):
         self.assertTrue(os.path.isfile(hooks_path))
         self.assertEqual(cargs[cargs.index("--add-dir") + 1], self.super)
         self.assertEqual(t._profile("super", kind="claude"), (ckind, cmodel, cargs))
-        self.assertEqual(t._profile("worker-claude")[0], "claude")
+        wkind, _, wargs = t._profile("worker-claude")
+        self.assertEqual(wkind, "claude")
+        self.assertEqual(wargs[wargs.index("--disallowedTools") + 1], "AskUserQuestion,EnterPlanMode")
 
         code, _, err = self.main("up", "--kind", "bogus")
         self.assertEqual(code, 2)
@@ -2109,6 +2121,7 @@ class TestSuperUp(TeamTestBase):
         self.assertEqual(args[args.index("--model") + 1], "opus")
         self.assertEqual(args[args.index("--effort") + 1], "max")
         self.assertEqual(args[args.index("--permission-mode") + 1], "bypassPermissions")
+        self.assertEqual(args[args.index("--disallowedTools") + 1], "AskUserQuestion,EnterPlanMode")
         self.assertIn("--append-system-prompt-file", args)
         self.assertTrue(args[args.index("--append-system-prompt-file") + 1].endswith(
             os.path.join("jobs", "rendered", "roles", "super", "AGENTS.md")))
