@@ -2076,6 +2076,7 @@ class TestSuperUp(TeamTestBase):
         rendered_super = os.path.join(self.super, "jobs", "rendered", "roles", "super")
         self.assertEqual(t._profile("super"), ("agy", "gemini-2.5-pro", [
             "--dangerously-skip-permissions", "--add-dir", rendered_super]))
+        self.assertTrue(os.path.isfile(os.path.join(rendered_super, ".agents", "hooks.json")))
         self.assertEqual(t._profile("super-agy"), ("agy", "gemini-2.5-pro", [
             "--dangerously-skip-permissions", "--add-dir", rendered_super]))
         ckind, cmodel, cargs = t._profile("super-claude")
@@ -2096,6 +2097,7 @@ class TestSuperUp(TeamTestBase):
         wkind, _, wargs = t._profile("worker-claude")
         self.assertEqual(wkind, "claude")
         self.assertEqual(wargs[wargs.index("--disallowedTools") + 1], "AskUserQuestion,EnterPlanMode")
+        self.assertFalse(os.path.exists(os.path.join(self.super, "jobs", "rendered", "roles", "worker", ".agents", "hooks.json")))
 
         code, _, err = self.main("up", "--kind", "bogus")
         self.assertEqual(code, 2)

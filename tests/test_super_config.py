@@ -408,6 +408,45 @@ class TestSuperConfig(unittest.TestCase):
         self.assertTrue(cmd_default.startswith("SUPER_HOOK_ROLE=super "))
         self.assertNotIn("SUPER_HOME=", cmd_default)
 
+    def test_prepare_role_dir_writes_agy_hooks_only_for_super_and_emits_valid_json(self):
+        import subprocess
+
+        eng = os.path.join(self.tmp.name, "engine")
+        ws = os.path.join(self.tmp.name, "ws-hooks")
+        for role in ("super", "worker"):
+            os.makedirs(os.path.join(eng, "roles", role), exist_ok=True)
+            with open(os.path.join(eng, "roles", role, "AGENTS.md"), "w", encoding="utf-8") as fh:
+                fh.write(f"# Engine {role}\n")
+
+        super_dir = super_config.prepare_role_dir("super", super_home=ws, engine_dir=eng)
+        worker_dir = super_config.prepare_role_dir("worker", super_home=ws, engine_dir=eng)
+
+        super_hooks = os.path.join(super_dir, ".agents", "hooks.json")
+        worker_hooks = os.path.join(worker_dir, ".agents", "hooks.json")
+        self.assertTrue(os.path.isfile(super_hooks))
+        self.assertFalse(os.path.exists(worker_hooks))
+        self.assertEqual(stat.S_IMODE(os.stat(super_hooks).st_mode), 0o600)
+
+        with open(super_hooks, encoding="utf-8") as fh:
+            data = json.load(fh)
+        rules = data["super-no-ask-question"]["PreToolUse"]
+        self.assertEqual(len(rules), 1)
+        self.assertEqual(rules[0]["matcher"], "ask_question")
+        handler = rules[0]["hooks"][0]
+        self.assertEqual(handler["type"], "command")
+        self.assertEqual(handler["timeout"], 5)
+
+        proc = subprocess.run(
+            ["sh", "-c", handler["command"]],
+            input='{"hookEventName":"PreToolUse","toolCall":{"name":"ask_question"}}',
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        decision = json.loads(proc.stdout.strip())
+        self.assertEqual(decision["decision"], "deny")
+        self.assertIn("plain text", decision["reason"])
+
     def test_save_super_runtime_config_preserves_unknown_keys_and_0600_perms(self):
         ws = os.path.join(self.tmp.name, "runtime-ws")
         os.makedirs(ws, exist_ok=True)

@@ -608,6 +608,8 @@ def prepare_role_dir(
 
     rendered = ("\n\n".join(parts) + "\n") if parts else ""
     _write_text_atomic(out_file, rendered, mode=0o600, dir_mode=0o700)
+    if role == "super":
+        prepare_agy_super_hooks(super_home=home)
     return out_dir
 
 
@@ -778,6 +780,58 @@ def prepare_claude_super_hooks(
     }
     out_path = os.path.join(jobs_dir(home), "claude-super-hooks.json")
     _write_text_atomic(out_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", mode=0o600, dir_mode=0o700)
+    return out_path
+
+
+AGY_SUPER_ASK_QUESTION_DENY_REASON = (
+    "ask_question is disabled for Super: ask the user in plain text directly "
+    "in your reply instead so Terminal, Web, and Lark users all see it."
+)
+
+
+def prepare_agy_super_hooks(
+    super_home: str | None = None,
+) -> str:
+    """Write `$SUPER_HOME/jobs/rendered/roles/super/.agents/hooks.json` for AGY Super.
+
+    Denies `ask_question` via `PreToolUse` so AGY Super never opens a terminal-only
+    interactive picker that stalls Web/Lark/herdr users and instead replies in plain
+    text. Uses a pure POSIX `cat` + `printf` command compatible with Linux and macOS
+    `/bin/sh` with zero external runtime dependencies.
+    """
+    home = get_super_home(super_home)
+    out_path = os.path.join(jobs_dir(home), "rendered", "roles", "super", ".agents", "hooks.json")
+    reply_json = json.dumps(
+        {
+            "decision": "deny",
+            "reason": AGY_SUPER_ASK_QUESTION_DENY_REASON,
+        },
+        ensure_ascii=True,
+    )
+    if "'" in reply_json:
+        raise ValueError("AGY Super hook response JSON must not contain single quotes")
+    payload = {
+        "super-no-ask-question": {
+            "PreToolUse": [
+                {
+                    "matcher": "ask_question",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f"cat >/dev/null && printf '%s\\n' '{reply_json}'",
+                            "timeout": 5,
+                        }
+                    ],
+                }
+            ]
+        }
+    }
+    _write_text_atomic(
+        out_path,
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        mode=0o600,
+        dir_mode=0o700,
+    )
     return out_path
 
 
