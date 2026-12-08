@@ -1123,7 +1123,7 @@
   // Images for the reply box, kept per thread like the text drafts.
   const replyTray = core.createImageTray({
     storage: sessionStore,
-    onChange: () => syncComposerState(),
+    onChange: () => syncComposerState(true),
     onFeedback: (msg, tone) => setFeedback(msg, tone, 3200),
     onUnauthorized: loginRedirect,
   });
@@ -1217,9 +1217,12 @@
     }
   }
 
-  function syncComposerState() {
-    core.autosize(els.replyInput, 5);
+  function syncComposerState(layoutChanged = false) {
+    const resized = core.autosize(els.replyInput, 5);
     els.replySendBtn.classList.toggle("is-ready", Boolean(els.replyInput.value.trim() || replyTray.count()) && !sendingReply);
+    if ((resized || layoutChanged) && pinnedToBottom && isDetailVisible() && !core.isReportEditorOpen?.(els.detailMessages)) {
+      applyBottomScroll();
+    }
   }
 
   function setFeedback(text, tone = "", ttl = 0) {

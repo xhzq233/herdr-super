@@ -11934,3 +11934,198 @@ test("native lightbox touch interactions: pinch-to-zoom, zoomed pan isolation, d
   assert.equal(core.isImageViewerOpen(), false, "vertical downward swipe > 90px dismisses lightbox");
   assert.equal(document.body.querySelector(".sv-lb"), null, "overlay removed completely on swipe dismiss");
 });
+
+test("composer autosize avoids collapsing flex layout during multi-paragraph edits and preserves bottom-pin/history scroll", async () => {
+  // 1. Unit-level autosize checks: stillCapped fast-path + composer-box minHeight lock + column-flex safety.
+  const { core, document } = loadCoreWithParsingDOM({
+    getComputedStyle: (node) => {
+      if (node && node.className === "col-flex") {
+        return { display: "flex", flexDirection: "column" };
+      }
+      return { lineHeight: "20px", paddingTop: "6px", paddingBottom: "6px", borderTopWidth: "0px", borderBottomWidth: "0px" };
+    },
+  });
+
+  const composerForm = document.createElement("form");
+  composerForm.className = "sv-composer";
+  const composerBox = document.createElement("div");
+  composerBox.className = "sv-composer-box";
+  composerBox.getBoundingClientRect = () => ({ height: 124 });
+  composerForm.appendChild(composerBox);
+  const ta = document.createElement("textarea");
+  Object.defineProperty(ta, "clientWidth", { value: 400, configurable: true });
+  composerBox.appendChild(ta);
+  document.body.appendChild(composerForm);
+
+  // Track every assignment to ta.style.height and composerBox.style.minHeight while measuring scrollHeight.
+  const heightWrites = [];
+  let lockMinHeightDuringAuto = null;
+  let _taHeight = "";
+  let _measuredScrollH = 260;
+  Object.defineProperty(ta.style, "height", {
+    get: () => _taHeight,
+    set: (v) => {
+      _taHeight = String(v);
+      heightWrites.push(_taHeight);
+    },
+    configurable: true,
+  });
+  Object.defineProperty(ta, "scrollHeight", {
+    get: () => {
+      if (_taHeight === "auto") lockMinHeightDuringAuto = composerBox.style.minHeight;
+      return _measuredScrollH;
+    },
+    configurable: true,
+  });
+
+  // Seed multi-paragraph draft exceeding maxRows=5 (max = 5*20 + 12 = 112px).
+  ta.value = "第一段\n\n第二段\n\n第三段\n\n第四段\n\n第五段\n\n第六段";
+  ta.scrollTop = 120;
+  core.autosize(ta, 5);
+  assert.equal(ta.style.height, "112px");
+  assert.equal(ta.style.overflowY, "auto");
+  assert.equal(composerBox.style.minHeight, "", "minHeight lock restored after initial autosize");
+
+  // Mid-text edit while already capped & still overflowing: must hit stillCapped fast-path (ZERO height='auto'!).
+  heightWrites.length = 0;
+  lockMinHeightDuringAuto = null;
+  ta.value = "第一段修改\n\n第二段\n\n第三段\n\n第四段\n\n第五段\n\n第六段";
+  ta.scrollTop = 120;
+  const cappedResized = core.autosize(ta, 5);
+  assert.equal(cappedResized, false, "capped mid-text edit does not resize textarea");
+  assert.deepEqual(heightWrites, [], "stillCapped fast-path never writes height='auto'");
+  assert.equal(ta.scrollTop, 120, "internal textarea scrollTop preserved");
+
+  // Mid-text edit on a 4-line draft (< max = 112px): must lock .sv-composer-box minHeight during height='auto'.
+  _measuredScrollH = 92;
+  composerBox.getBoundingClientRect = () => ({ height: 104 });
+  ta.value = "第一行\n第二行\n第三行\n第四行";
+  core.autosize(ta, 5);
+  assert.equal(ta.style.height, "92px");
+
+  heightWrites.length = 0;
+  lockMinHeightDuringAuto = null;
+  ta.value = "第一行\n中段插入\n第三行\n第四行";
+  const fourLineResized = core.autosize(ta, 5);
+  assert.equal(fourLineResized, false);
+  assert.equal(lockMinHeightDuringAuto, "104px", "locks .sv-composer-box minHeight while textarea is height='auto'");
+  assert.equal(composerBox.style.minHeight, "", "restores .sv-composer-box minHeight immediately after measurement");
+  assert.equal(ta.style.height, "92px");
+
+  // Shrinking from 4 lines (92px) to 3 lines (72px) still measures and shrinks accurately.
+  _measuredScrollH = 72;
+  lockMinHeightDuringAuto = null;
+  ta.value = "第一行\n第二行\n第三行";
+  const shrank = core.autosize(ta, 5);
+  assert.equal(shrank, true, "shrinking from 4 lines to 3 lines reports resize");
+  assert.equal(lockMinHeightDuringAuto, "104px");
+  assert.equal(composerBox.style.minHeight, "");
+  assert.equal(ta.style.height, "72px");
+
+  // Column-flex parent safety: skips direct column-flex parent and locks its outer container instead.
+  const outerWrap = document.createElement("div");
+  outerWrap.getBoundingClientRect = () => ({ height: 180 });
+  const colFlex = document.createElement("div");
+  colFlex.className = "col-flex";
+  colFlex.getBoundingClientRect = () => ({ height: 180 });
+  const ta2 = document.createElement("textarea");
+  Object.defineProperty(ta2, "clientWidth", { value: 360, configurable: true });
+  let outerMinDuringAuto = null;
+  let colMinDuringAuto = null;
+  let _ta2H = "";
+  Object.defineProperty(ta2.style, "height", {
+    get: () => _ta2H,
+    set: (v) => { _ta2H = String(v); },
+    configurable: true,
+  });
+  Object.defineProperty(ta2, "scrollHeight", {
+    get: () => {
+      if (_ta2H === "auto") {
+        outerMinDuringAuto = outerWrap.style.minHeight;
+        colMinDuringAuto = colFlex.style.minHeight;
+      }
+      return 72;
+    },
+    configurable: true,
+  });
+  colFlex.appendChild(ta2);
+  outerWrap.appendChild(colFlex);
+  document.body.appendChild(outerWrap);
+  ta2.value = "a\nb\nc";
+  core.autosize(ta2, 6);
+  assert.equal(colMinDuringAuto || "", "", "never locks direct column-flex parent");
+  assert.equal(outerMinDuringAuto, "180px", "locks outer non-column-flex wrapper instead");
+  assert.equal(outerWrap.style.minHeight, "");
+
+  // 2. Full board integration: syncComposerState keeps pinned stream at bottom when composer grows/shrinks,
+  //    and leaves unpinned history scrollTop untouched.
+  const board = fakeBoard([
+    {
+      id: "th-001",
+      title: "多段编辑测试",
+      working: false,
+      done: false,
+      updated_at: "2026-12-08T06:00:00Z",
+      messages: [
+        { id: "m-1", role: "user", text: "第一条消息", ts: "2026-12-08T05:50:00Z" },
+        { id: "m-2", role: "super", text: "最后一条消息", ts: "2026-12-08T06:00:00Z" },
+      ],
+    },
+  ]);
+  const app = loadSuperApp("super.js", {
+    html: pageBodyHTML(),
+    narrow: false,
+    fetch: board.fetch,
+  });
+  await flush();
+  await flush();
+
+  const detailScroll = app.$("detail-scroll");
+  const replyInput = app.$("reply-input");
+  let scrollerClientH = 600;
+  let scrollerTop = 2400;
+  const scrollerScrollH = 3000;
+  Object.defineProperty(detailScroll, "clientHeight", { get: () => scrollerClientH, configurable: true });
+  Object.defineProperty(detailScroll, "scrollHeight", { get: () => scrollerScrollH, configurable: true });
+  Object.defineProperty(detailScroll, "scrollTop", {
+    get: () => scrollerTop,
+    set: (v) => {
+      const maxTop = Math.max(0, scrollerScrollH - scrollerClientH);
+      scrollerTop = Math.max(0, Math.min(maxTop, Number(v) || 0));
+    },
+    configurable: true,
+  });
+  Object.defineProperty(replyInput, "clientWidth", { value: 600, configurable: true });
+
+  // Pin at exact bottom (dist = 0).
+  detailScroll.scrollTop = scrollerScrollH;
+  detailScroll.fire("scroll");
+  assert.equal(detailScroll.dataset.pinned, "true");
+  assert.equal(detailScroll.scrollTop, 2400);
+
+  // Paste multi-paragraph text: composer grows by +80px -> scrollerClientH shrinks 600 -> 520.
+  // syncComposerState must synchronously advance scrollTop to new max (2480) and keep pinned='true'.
+  replyInput.scrollHeight = 240;
+  scrollerClientH = 520;
+  replyInput.value = "第一段\n\n第二段\n\n第三段\n\n第四段\n\n第五段\n\n第六段";
+  replyInput.fire("input");
+  assert.equal(detailScroll.dataset.pinned, "true", "pasting multi-paragraph text stays pinned");
+  assert.equal(detailScroll.scrollTop, 2480, "scrollTop synchronously advances to exact bottom");
+
+  // Mid-text edit while capped: scrollTop stays at 2480, pinned stays true.
+  replyInput.value = "第一段改字\n\n第二段\n\n第三段\n\n第四段\n\n第五段\n\n第六段";
+  replyInput.fire("input");
+  assert.equal(detailScroll.dataset.pinned, "true");
+  assert.equal(detailScroll.scrollTop, 2480);
+
+  // Scroll up to read history (unpinned): editing/pasting must NOT move scrollTop or re-pin.
+  detailScroll.scrollTop = 700;
+  detailScroll.fire("scroll");
+  assert.equal(detailScroll.dataset.pinned, "false");
+  replyInput.scrollHeight = 92;
+  scrollerClientH = 540;
+  replyInput.value = "第一行\n第二行\n第三行\n第四行";
+  replyInput.fire("input");
+  assert.equal(detailScroll.dataset.pinned, "false", "editing while reading history stays unpinned");
+  assert.equal(detailScroll.scrollTop, 700, "history reading scrollTop stays completely unchanged");
+});

@@ -7367,6 +7367,21 @@
 
   const autosizeCache = new WeakMap();
 
+  function findAutosizeLockHost(textarea) {
+    const directParent = textarea?.parentElement || (textarea?.parentNode?.style ? textarea.parentNode : null);
+    let host = textarea?.closest?.(".sv-composer-box, .sv-empty-compose, .sv-new") || directParent;
+    if (!host || !host.style) return null;
+    // Avoid locking a direct column-flex parent because .sv-input has
+    // flex: 1 1 auto and would stretch vertically during height="auto" measurement.
+    if (host === directParent && root.getComputedStyle) {
+      const cs = root.getComputedStyle(host);
+      if (String(cs?.display || "").includes("flex") && String(cs?.flexDirection || "").startsWith("column")) {
+        host = host.parentElement || (host.parentNode?.style ? host.parentNode : null);
+      }
+    }
+    return host && host.style ? host : null;
+  }
+
   // Auto-grows a textarea between 1 and maxRows lines without jumping the
   // caret or the surrounding scroll position.
   function autosize(textarea, maxRows = 5) {
@@ -7406,15 +7421,52 @@
         val.length >= cached.val.length &&
         val.startsWith(cached.val)
       );
-      if (!grewOnly) {
-        textarea.style.height = "auto";
+      const currentScrollH = (grewOnly || prevPx >= max) ? (Number(textarea.scrollHeight) || 0) : 0;
+      // Fast-path: already capped at maxRows and content still overflows max
+      // (strictly > max + 1px for subpixel safety). No collapse or reflow needed.
+      const stillCapped = Boolean(
+        !grewOnly &&
+        cached &&
+        cached.width === width &&
+        prevPx >= max &&
+        currentScrollH + border > max + 1
+      );
+      if (grewOnly) {
+        const contentH = currentScrollH + border;
+        next = Math.max(min, Math.min(max, Math.max(prevPx, contentH)));
+        overflowY = contentH > max ? "auto" : "hidden";
+      } else if (stillCapped) {
+        next = max;
+        overflowY = "auto";
+      } else {
+        // Measure true unwrapped height while holding the enclosing box's minHeight
+        // steady so sibling flex scrollers (.sv-detail-scroll) never expand
+        // transiently and clamp scrollTop upward.
+        const lockBox = findAutosizeLockHost(textarea);
+        const lockRectH = lockBox?.getBoundingClientRect ? Number(lockBox.getBoundingClientRect().height) : 0;
+        const lockH = lockRectH > 0 ? lockRectH : (Number(lockBox?.offsetHeight) || 0);
+        const canLock = Boolean(lockBox && lockBox.style && lockH > 0);
+        const prevLockMinH = canLock ? (lockBox.style.minHeight || "") : "";
+        const savedTaScrollTop = Number(textarea.scrollTop) || 0;
+        if (canLock) lockBox.style.minHeight = `${lockH}px`;
+        try {
+          textarea.style.height = "auto";
+          const scrollH = Number(textarea.scrollHeight) || 0;
+          const contentH = scrollH + border;
+          next = Math.max(min, Math.min(max, contentH));
+          overflowY = contentH > max ? "auto" : "hidden";
+          const nextHeight = `${next}px`;
+          if (textarea.style.height !== nextHeight) textarea.style.height = nextHeight;
+          if (textarea.style.overflowY !== overflowY) textarea.style.overflowY = overflowY;
+          if (overflowY === "auto" && savedTaScrollTop > 0 && textarea.scrollTop !== savedTaScrollTop) {
+            textarea.scrollTop = savedTaScrollTop;
+          }
+        } finally {
+          if (canLock) lockBox.style.minHeight = prevLockMinH;
+        }
+        autosizeCache.set(textarea, { val, width, maxRows, line, pad, border });
+        return prev !== `${next}px`;
       }
-      const scrollH = Number(textarea.scrollHeight) || 0;
-      const contentH = scrollH + border;
-      next = grewOnly
-        ? Math.max(min, Math.min(max, Math.max(prevPx, contentH)))
-        : Math.max(min, Math.min(max, contentH));
-      overflowY = contentH > max ? "auto" : "hidden";
     }
     const nextHeight = `${next}px`;
     if (textarea.style.height !== nextHeight) textarea.style.height = nextHeight;
