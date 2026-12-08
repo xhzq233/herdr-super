@@ -411,6 +411,8 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request, rel string) {
 		serveSuperReport(w, r, s.cfg)
 	case rel == "/image":
 		serveSuperImage(w, r, s.cfg)
+	case rel == "/file":
+		serveSuperFile(w, r, s.cfg)
 	case rel == "/upload":
 		serveSuperUpload(w, r, s.cfg)
 	case strings.HasPrefix(rel, "/threads/"):

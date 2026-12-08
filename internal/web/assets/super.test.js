@@ -12332,3 +12332,84 @@ test("file browser inline edit: edit/save, Tab indent, expand/shrink draft prese
   assert.equal(fb.isEditorOpen(), false);
   assert.match(pane.querySelector(".sv-fb-md").innerHTML, /Saved From Modal/, "discarding conflict reloads server content");
 });
+
+test("local video, audio, and arbitrary file links render native players & download chips with strict root/security guards", () => {
+  const {
+    resolveVideoPath,
+    resolveAudioPath,
+    resolveLocalFilePath,
+    fileStreamURL,
+    fileDownloadURL,
+    stripMarkdown,
+  } = require("./super-core.js");
+  const vid = `${ROOT}/threads/t126.d/glb_explorer_actions.mp4`;
+  const vid2 = `${ROOT}/threads/t126.d/glb_monsters_bosses_actions.mp4`;
+  const aud = `${ROOT}/threads/t126.d/bgm.mp3`;
+  const glb = `${ROOT}/threads/t126.d/hero.glb`;
+  const zip = `${ROOT}/threads/t126.d/导出 包.zip`;
+
+  // 1. Path resolvers: allowed roots pass, out-of-root / .ssh / remote file:// / dirs rejected.
+  assert.equal(resolveVideoPath(`file://${vid}`), vid);
+  assert.equal(resolveVideoPath("threads/t126.d/glb_explorer_actions.mp4"), vid);
+  assert.equal(resolveAudioPath(`file://localhost${aud}`), aud);
+  assert.equal(resolveLocalFilePath(`file://${ROOT}/threads/t126.d/%E5%AF%BC%E5%87%BA%20%E5%8C%85.zip`), zip);
+  assert.equal(resolveLocalFilePath(`file:///etc/passwd`), "");
+  assert.equal(resolveLocalFilePath(`file://${ROOT}/threads/.ssh/id_ed25519`), "");
+  assert.equal(resolveLocalFilePath(`file://evil.example${glb}`), "");
+  assert.equal(resolveLocalFilePath(`file://${ROOT}/threads/t126.d/`), "");
+  assert.equal(resolveVideoPath(`file://${ROOT}/threads/../../.ssh/x.mp4`), "");
+
+  // 2. Real t126 list + italic Markdown links render video chips, native <video controls>, download buttons, and deduplicate players.
+  const md = [
+    `- 主角演练：[glb_explorer_actions.mp4](file://${vid})`,
+    `*（原始视频：[glb_explorer_actions.mp4](file://${vid}) 与 [怪物动作](file://${vid2})）*`,
+    `音频：[配乐](file://${aud})，模型：[hero.glb](file://${glb})，打包：file://${ROOT}/threads/t126.d/%E5%AF%BC%E5%87%BA%20%E5%8C%85.zip`,
+    `![纯视频嵌入](file://${ROOT}/threads/t126.d/demo.webm)`,
+    `危险链接：[passwd](file:///etc/passwd) [ssh](file://${ROOT}/threads/.ssh/id_rsa) [remote](file://evil.example${vid}) [xss](javascript:alert(1))`,
+  ].join("\n\n");
+  const html = renderSafeMarkdown(md);
+
+  // Video players: glb_explorer_actions.mp4 deduplicated to 1 player, plus vid2 and demo.webm = 3 <video> tags.
+  const videos = [...html.matchAll(/<video\b[^>]*\bsrc="([^"]+)"/g)].map((m) => m[1].replaceAll("&amp;", "&"));
+  assert.deepEqual(videos, [
+    fileStreamURL(vid),
+    fileStreamURL(vid2),
+    fileStreamURL(`${ROOT}/threads/t126.d/demo.webm`),
+  ]);
+  const escRe = (s) => s.replaceAll("&", "&amp;").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  assert.match(html, /<video class="sv-video-el" controls playsinline preload="metadata" src="\/api\/file\?path=/);
+  assert.match(html, new RegExp(`class="sv-media-dl" href="${escRe(fileDownloadURL(vid))}" download="glb_explorer_actions\\.mp4"`));
+
+  // Audio player rendered with <audio controls> + download button.
+  assert.match(html, new RegExp(`<audio class="sv-audio-el" controls preload="metadata" src="${escRe(fileStreamURL(aud))}">`));
+
+  // Arbitrary allowed local files (.glb and bare file:// .zip) render clickable download chips.
+  assert.match(html, new RegExp(`<a class="sv-fileref" href="${escRe(fileDownloadURL(glb))}" download="hero\\.glb"`));
+  assert.match(html, new RegExp(`<a class="sv-fileref" href="${escRe(fileDownloadURL(zip))}" download="导出 包\\.zip"`));
+
+  // Security: blocked targets never turn into links or media.
+  assert.doesNotMatch(html, /href="[^"]*(?:\/etc\/passwd|\.ssh|evil\.example|javascript:)/i);
+  assert.match(html, /危险链接：passwd ssh remote xss/);
+
+  // 3. Plain-text rich renderer detects bare video & file:// attachment links too.
+  const rich = renderSafeRichText(`视频 ${vid}，模型 file://${glb}，越界 file:///etc/passwd`);
+  assert.match(rich, /<video class="sv-video-el" controls playsinline preload="metadata"/);
+  assert.match(rich, /download="hero\.glb"/);
+  assert.doesNotMatch(rich, /href="[^"]*\/etc\/passwd/);
+
+  // 4. stripMarkdown labels embedded video/audio cleanly while preserving image behavior.
+  assert.equal(stripMarkdown("看 ![动作](threads/t126.d/a.mp4) 和 ![音频](threads/t126.d/a.mp3)"), "看 [视频] 动作 和 [音频] 音频");
+
+  // 5. bindExternalLinks does NOT hijack local file download chips or media download buttons.
+  const { core, document } = loadCoreWithParsingDOM();
+  const box = document.createElement("div");
+  box.innerHTML = core.renderSafeMarkdown(`[hero.glb](file://${glb})`);
+  document.body.appendChild(box);
+  core.bindExternalLinks(box);
+  const dlLink = box.querySelector("a.sv-fileref");
+  assert.ok(dlLink, "rendered .sv-fileref link");
+  const ev = { type: "click", button: 0, target: dlLink, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {} };
+  box.fire("click", ev);
+  assert.equal(ev.defaultPrevented, false, "clicking local file download chip must not open external-link dialog");
+  assert.equal(core.isLinkDialogOpen(), false);
+});

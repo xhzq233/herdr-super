@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/gif"
@@ -796,5 +797,159 @@ func TestSuperImageOverwriteInvalidatesThumbAndOriginalImmediately(t *testing.T)
 	recOrigB := getImg("", etagOrigA)
 	if recOrigB.Code != http.StatusOK || recOrigB.Header().Get("ETag") == etagOrigA || !bytes.Equal(recOrigB.Body.Bytes(), bluePNG) {
 		t.Fatalf("overwritten orig B status=%d etag=%q (old %q) len=%d", recOrigB.Code, recOrigB.Header().Get("ETag"), etagOrigA, recOrigB.Body.Len())
+	}
+}
+
+func TestSuperFileStreamingAndDownloadSecurity(t *testing.T) {
+	env := newSuperTestEnv(t)
+	threadsDir := filepath.Join(env.cfg.SuperHome, "threads", "t126.d")
+	sshDir := filepath.Join(env.cfg.SuperHome, "threads", ".ssh")
+	outsideDir := t.TempDir()
+	for _, d := range []string{threadsDir, sshDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mp4Bytes := append([]byte{0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0x00, 0x00, 0x02, 0x00}, bytes.Repeat([]byte("V"), 64)...)
+	mp3Bytes := append([]byte("ID3\x03\x00\x00\x00\x00\x00\x00"), bytes.Repeat([]byte("A"), 48)...)
+	glbBytes := []byte("glTF\x02\x00\x00\x00model-bytes")
+	htmlBytes := []byte("<html><script>alert(1)</script></html>")
+
+	mp4Path := filepath.Join(threadsDir, "glb_explorer_actions.mp4")
+	mp3Path := filepath.Join(threadsDir, "voice.mp3")
+	glbPath := filepath.Join(threadsDir, "hero.glb")
+	cnPDFPath := filepath.Join(threadsDir, "设计稿.pdf")
+	htmlPath := filepath.Join(threadsDir, "evil.html")
+	fakeMP4Path := filepath.Join(threadsDir, "fake.mp4")
+	sshKeyPath := filepath.Join(sshDir, "id_ed25519")
+	outsidePath := filepath.Join(outsideDir, "secret.txt")
+	escapeLink := filepath.Join(threadsDir, "escape.mp4")
+
+	writeTestFile(t, mp4Path, mp4Bytes)
+	writeTestFile(t, mp3Path, mp3Bytes)
+	writeTestFile(t, glbPath, glbBytes)
+	writeTestFile(t, cnPDFPath, []byte("%PDF-1.4\n"))
+	writeTestFile(t, htmlPath, htmlBytes)
+	writeTestFile(t, fakeMP4Path, htmlBytes)
+	writeTestFile(t, sshKeyPath, []byte("PRIVATE KEY"))
+	writeTestFile(t, outsidePath, []byte("secret"))
+	if err := os.Symlink(outsidePath, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+
+	doReq := func(method, query string, authed bool, rangeHdr string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, testOrigin+"/api/file"+query, nil)
+		if authed {
+			req.AddCookie(env.cookie)
+		}
+		if rangeHdr != "" {
+			req.Header.Set("Range", rangeHdr)
+		}
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Auth & method enforcement.
+	if rec := doReq(http.MethodGet, "?path="+url.QueryEscape(mp4Path), false, ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthed /api/file status=%d, want 401", rec.Code)
+	}
+	if rec := doReq(http.MethodPost, "?path="+url.QueryEscape(mp4Path), true, ""); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /api/file status=%d, want 405", rec.Code)
+	}
+
+	// 2. Inline MP4 playback: 200 OK, video/mp4, Accept-Ranges, no attachment, and 206 Partial Content.
+	recFull := doReq(http.MethodGet, "?path="+url.QueryEscape(mp4Path), true, "")
+	if recFull.Code != http.StatusOK {
+		t.Fatalf("GET mp4 status=%d body=%s", recFull.Code, recFull.Body.String())
+	}
+	if ct := recFull.Header().Get("Content-Type"); ct != "video/mp4" {
+		t.Fatalf("GET mp4 Content-Type=%q, want video/mp4", ct)
+	}
+	if cd := recFull.Header().Get("Content-Disposition"); cd != "" {
+		t.Fatalf("inline mp4 should not set Content-Disposition, got %q", cd)
+	}
+	if ar := recFull.Header().Get("Accept-Ranges"); ar != "bytes" {
+		t.Fatalf("GET mp4 Accept-Ranges=%q, want bytes", ar)
+	}
+	if !bytes.Equal(recFull.Body.Bytes(), mp4Bytes) {
+		t.Fatalf("GET mp4 body mismatch: len=%d want=%d", recFull.Body.Len(), len(mp4Bytes))
+	}
+
+	recRange := doReq(http.MethodGet, "?path="+url.QueryEscape(mp4Path), true, "bytes=0-15")
+	if recRange.Code != http.StatusPartialContent {
+		t.Fatalf("Range GET mp4 status=%d, want 206", recRange.Code)
+	}
+	if cr := recRange.Header().Get("Content-Range"); cr != fmt.Sprintf("bytes 0-15/%d", len(mp4Bytes)) {
+		t.Fatalf("Content-Range=%q", cr)
+	}
+	if !bytes.Equal(recRange.Body.Bytes(), mp4Bytes[:16]) {
+		t.Fatalf("Range body mismatch")
+	}
+
+	// 3. MP4 with ?download=1 returns attachment Content-Disposition and separate ETag.
+	recDL := doReq(http.MethodGet, "?path="+url.QueryEscape(mp4Path)+"&download=1", true, "")
+	if recDL.Code != http.StatusOK {
+		t.Fatalf("download mp4 status=%d", recDL.Code)
+	}
+	if cd := recDL.Header().Get("Content-Disposition"); !strings.Contains(cd, "attachment") || !strings.Contains(cd, "glb_explorer_actions.mp4") {
+		t.Fatalf("download Content-Disposition=%q", cd)
+	}
+	if recDL.Header().Get("ETag") == recFull.Header().Get("ETag") {
+		t.Fatalf("download ETag should differ from inline ETag")
+	}
+
+	// 4. Audio streaming supports audio/mpeg and Range.
+	recMP3 := doReq(http.MethodGet, "?path="+url.QueryEscape(mp3Path), true, "bytes=0-9")
+	if recMP3.Code != http.StatusPartialContent || recMP3.Header().Get("Content-Type") != "audio/mpeg" {
+		t.Fatalf("Range mp3 status=%d ct=%q", recMP3.Code, recMP3.Header().Get("Content-Type"))
+	}
+
+	// 5. Non-media files (.glb, .pdf, .html) and fake .mp4 MUST always force attachment + octet-stream + nosniff + sandbox.
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"glb", glbPath},
+		{"cn-pdf", cnPDFPath},
+		{"html-xss", htmlPath},
+		{"fake-mp4", fakeMP4Path},
+	} {
+		rec := doReq(http.MethodGet, "?path="+url.QueryEscape(tc.path), true, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/octet-stream" {
+			t.Fatalf("%s Content-Type=%q, want application/octet-stream", tc.name, ct)
+		}
+		if cd := rec.Header().Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment") {
+			t.Fatalf("%s Content-Disposition=%q, want attachment", tc.name, cd)
+		}
+		if nosniff := rec.Header().Get("X-Content-Type-Options"); nosniff != "nosniff" {
+			t.Fatalf("%s X-Content-Type-Options=%q", tc.name, nosniff)
+		}
+		if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'none'") || !strings.Contains(csp, "sandbox") {
+			t.Fatalf("%s CSP=%q", tc.name, csp)
+		}
+	}
+
+	// 6. Security rejections: out-of-root, traversal, symlink escape, .ssh, directory, missing.
+	for _, tc := range []struct {
+		name   string
+		path   string
+		status int
+	}{
+		{"outside", outsidePath, http.StatusForbidden},
+		{"etc-passwd", "/etc/passwd", http.StatusForbidden},
+		{"traversal", filepath.Join(threadsDir, "..", "..", "state", "threads.json"), http.StatusForbidden},
+		{"symlink-escape", escapeLink, http.StatusForbidden},
+		{"ssh-secret", sshKeyPath, http.StatusForbidden},
+		{"dir", threadsDir, http.StatusBadRequest},
+		{"missing", filepath.Join(threadsDir, "nope.mp4"), http.StatusNotFound},
+	} {
+		if rec := doReq(http.MethodGet, "?path="+url.QueryEscape(tc.path), true, ""); rec.Code != tc.status {
+			t.Fatalf("%s status=%d, want %d (body=%s)", tc.name, rec.Code, tc.status, rec.Body.String())
+		}
 	}
 }

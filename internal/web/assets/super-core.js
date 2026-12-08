@@ -145,8 +145,12 @@
     ? SUPER_CONFIG.api_base.replace(/\/+$/, "")
     : `${BASE_PATH}/api`;
   const IMAGE_API = `${API_BASE}/image`;
+  const FILE_API = `${API_BASE}/file`;
   const REPORT_API = `${API_BASE}/report`;
   const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
+  const VIDEO_EXT_RE = /\.(?:mp4|webm|mov|m4v|ogv)$/i;
+  const AUDIO_EXT_RE = /\.(?:mp3|wav|ogg|oga|m4a|flac|aac|opus)$/i;
+  const SENSITIVE_PATH_SEG_RE = /(?:^|\/)\.ssh(?:\/|$)/i;
   const DEFAULT_IMAGE_ROOTS = Object.freeze(
     Array.isArray(SUPER_CONFIG.image_roots) && SUPER_CONFIG.image_roots.length
       ? SUPER_CONFIG.image_roots.slice()
@@ -162,13 +166,17 @@
       : []
   );
   const IMAGE_ICON = '<svg class="sv-ico sv-imgref-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10" r="1.6"/><path d="m20.5 15.5-4.6-4.6a1.5 1.5 0 0 0-2.1 0L5.5 19.3"/></svg>';
+  const VIDEO_ICON = '<svg class="sv-ico sv-fileref-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="5" width="14" height="14" rx="2.2"/><path d="m17 10 4-2.5v9L17 14"/></svg>';
+  const AUDIO_ICON = '<svg class="sv-ico sv-fileref-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 18V6l11-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></svg>';
+  const DOWNLOAD_ICON = '<svg class="sv-ico sv-fileref-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4v11m0 0-4-4m4 4 4-4M5 19h14"/></svg>';
   // ![alt](dest "title"), dest optionally in <angle brackets>.
   const MD_IMAGE_RE = /!\[([^\]\n]{0,300})\]\(\s*(<[^<>\n]{1,1024}>|[^\s()<>]{1,1024})(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/g;
-  // Local references in prose (images and .md reports): a token that starts
-  // with a path marker (file://, /, ~/, ./, ../ or a dir/) and ends in an
-  // image or .md extension at a word boundary. Bounded and anchored so long
-  // lines stay linear.
-  const BARE_LOCAL_RE = /(^|[^A-Za-z0-9_.~/\\%+@-])((?:file:\/\/|~\/|\.{1,2}\/|\/|[A-Za-z0-9_.-]{1,64}\/)[^\s<>"'`\u0000()（）[\]【】「」『』《》，。；：！？、|*]{0,400}?\.(?:png|jpe?g|webp|gif|md))(?=$|[^A-Za-z0-9_.~/\\%+@-]|\.(?![A-Za-z0-9_]))/gi;
+  // Local references in prose (images, video/audio media, and .md reports): a token
+  // that starts with a path marker (file://, /, ~/, ./, ../ or a dir/) and ends in a
+  // supported extension at a word boundary. Bounded and anchored so long lines stay linear.
+  const BARE_LOCAL_RE = /(^|[^A-Za-z0-9_.~/\\%+@-])((?:file:\/\/|~\/|\.{1,2}\/|\/|[A-Za-z0-9_.-]{1,64}\/)[^\s<>"'`\u0000()（）[\]【】「」『』《》，。；：！？、|*]{0,400}?\.(?:png|jpe?g|webp|gif|mp4|webm|mov|m4v|ogv|mp3|wav|ogg|oga|m4a|flac|aac|opus|md))(?=$|[^A-Za-z0-9_.~/\\%+@-]|\.(?![A-Za-z0-9_]))/gi;
+  // Explicit bare file:/// URIs inside allowed roots (e.g. .glb, .zip, .pdf).
+  const BARE_FILE_URI_RE = /(^|[^A-Za-z0-9_.~/\\%+@-])(file:\/\/(?:localhost)?\/[^\s<>"'`\u0000()（）[\]【】「」『』《》，。；：！？、|*]{1,400})(?=$|[^A-Za-z0-9_.~/\\%+@-]|\.(?![A-Za-z0-9_]))/gi;
   const PATH_MARKER_RE = /^(?:file:\/\/|~\/|\.{1,2}\/|\/)/i;
   // A whole token shaped like a relative dir/… path (as BARE_LOCAL_RE reads one).
   const REL_PATH_RE = /^[A-Za-z0-9_.-]{1,64}\/[^\s<>"'`\u0000()（）[\]【】「」『』《》，。；：！？、|*]{0,400}$/;
@@ -291,13 +299,31 @@
       else if (baseDir) path = `${baseDir}/${raw}`;
       else return "";
     }
+    if (!path || path.endsWith("/")) return "";
     const abs = normalizeAbsPath(path);
-    return abs && extRe.test(abs) && roots.some((r) => abs.startsWith(`${r}/`)) ? abs : "";
+    if (!abs || SENSITIVE_PATH_SEG_RE.test(abs)) return "";
+    if (extRe && !extRe.test(abs)) return "";
+    return roots.some((r) => abs.startsWith(`${r}/`)) ? abs : "";
   }
 
   // A previewable local image, or "".
   function resolveImagePath(ref, baseDir = "") {
     return resolveRootPath(ref, baseDir, IMAGE_EXT_RE, imageRoots);
+  }
+
+  // A playable local video, or "".
+  function resolveVideoPath(ref, baseDir = "") {
+    return resolveRootPath(ref, baseDir, VIDEO_EXT_RE, imageRoots);
+  }
+
+  // A playable local audio file, or "".
+  function resolveAudioPath(ref, baseDir = "") {
+    return resolveRootPath(ref, baseDir, AUDIO_EXT_RE, imageRoots);
+  }
+
+  // Any allowed non-sensitive local file inside imageRoots (for clickable download links), or "".
+  function resolveLocalFilePath(ref, baseDir = "") {
+    return resolveRootPath(ref, baseDir, null, imageRoots);
   }
 
   // A Markdown report the drawer can open, or "".
@@ -318,6 +344,14 @@
 
   function resolveBareImageRef(token, baseDir = "") {
     return resolveBareRef(token, baseDir, resolveImagePath, imageRoots);
+  }
+
+  function resolveBareVideoRef(token, baseDir = "") {
+    return resolveBareRef(token, baseDir, resolveVideoPath, imageRoots);
+  }
+
+  function resolveBareAudioRef(token, baseDir = "") {
+    return resolveBareRef(token, baseDir, resolveAudioPath, imageRoots);
   }
 
   function resolveBareReportRef(token, baseDir = "") {
@@ -484,6 +518,14 @@
     return `${IMAGE_API}?path=${encodeURIComponent(abs)}`;
   }
 
+  function fileStreamURL(abs) {
+    return `${FILE_API}?path=${encodeURIComponent(abs)}`;
+  }
+
+  function fileDownloadURL(abs) {
+    return `${FILE_API}?path=${encodeURIComponent(abs)}&download=1`;
+  }
+
   function thumbImageURL(abs, width = 640) {
     if (!abs) return "";
     const base = imageURL(abs);
@@ -492,17 +534,37 @@
     return `${base}&w=${w}`;
   }
 
-  // One per rendered document (a message body or a report): images are
-  // queued as references are found and flushed as a gallery after the block
-  // that mentions them; `seen` shows each image once per document.
+  // One per rendered document (a message body or a report): images and media
+  // players are queued as references are found and flushed after the block
+  // that mentions them; `seen` / `seenMedia` show each item once per document.
   function createMediaContext(baseDir = "", opts = {}) {
-    return { baseDir: normalizeAbsPath(baseDir), seen: new Set(), pending: [], lazy: Boolean(opts?.lazy) };
+    return {
+      baseDir: normalizeAbsPath(baseDir),
+      seen: new Set(),
+      pending: [],
+      seenMedia: new Set(),
+      pendingMedia: [],
+      lazy: Boolean(opts?.lazy),
+    };
   }
 
   function queueImage(media, abs, caption) {
     if (!media || media.seen.has(abs)) return;
     media.seen.add(abs);
     media.pending.push({ abs, caption: String(caption ?? "").replace(/\*\*|~~|`/g, "").trim() });
+  }
+
+  function queueMedia(media, kind, abs, caption) {
+    if (!media || !abs) return;
+    if (!media.seenMedia) media.seenMedia = new Set();
+    if (!media.pendingMedia) media.pendingMedia = [];
+    if (media.seenMedia.has(abs)) return;
+    media.seenMedia.add(abs);
+    media.pendingMedia.push({
+      kind,
+      abs,
+      caption: String(caption ?? "").replace(/\*\*|~~|`/g, "").trim(),
+    });
   }
 
   function imageLinkAttrs(abs) {
@@ -512,6 +574,40 @@
 
   function imageRefHTML(abs, labelHTML) {
     return `<a class="sv-imgref" ${imageLinkAttrs(abs)}>${IMAGE_ICON}${labelHTML}</a>`;
+  }
+
+  function fileRefHTML(abs, labelHTML, kind = "file") {
+    const esc = escapeHTML(abs);
+    const name = escapeHTML(baseName(abs));
+    const dlUrl = escapeHTML(fileDownloadURL(abs));
+    const ico = kind === "video" ? VIDEO_ICON : kind === "audio" ? AUDIO_ICON : DOWNLOAD_ICON;
+    const cls = kind === "video" ? "sv-fileref is-video" : kind === "audio" ? "sv-fileref is-audio" : "sv-fileref";
+    return `<a class="${cls}" href="${dlUrl}" download="${name}" data-sv-file="${esc}" title="${esc}">${ico}<span class="sv-fileref-name">${labelHTML}</span></a>`;
+  }
+
+  function mediaCardHTML(item, compact = false) {
+    const esc = escapeHTML(item.abs);
+    const name = baseName(item.abs);
+    const escName = escapeHTML(name);
+    const caption = escapeHTML(item.caption || name);
+    const streamUrl = escapeHTML(fileStreamURL(item.abs));
+    const dlUrl = escapeHTML(fileDownloadURL(item.abs));
+    const compactCls = compact ? " is-compact" : "";
+    if (item.kind === "video") {
+      return `<div class="sv-media-card is-video${compactCls}" data-sv-media="${esc}" data-media-kind="video">` +
+        `<video class="sv-video-el" controls playsinline preload="metadata" src="${streamUrl}"></video>` +
+        `<div class="sv-media-bar">` +
+          `<span class="sv-media-name" title="${esc}">${VIDEO_ICON}<span class="sv-media-label">${caption}</span></span>` +
+          `<a class="sv-media-dl" href="${dlUrl}" download="${escName}" data-sv-file="${esc}" title="下载 ${escName}">${DOWNLOAD_ICON}<span>下载</span></a>` +
+        `</div></div>`;
+    }
+    return `<div class="sv-media-card is-audio${compactCls}" data-sv-media="${esc}" data-media-kind="audio">` +
+      `<div class="sv-media-bar">` +
+        `<span class="sv-media-name" title="${esc}">${AUDIO_ICON}<span class="sv-media-label">${caption}</span></span>` +
+        `<a class="sv-media-dl" href="${dlUrl}" download="${escName}" data-sv-file="${esc}" title="下载 ${escName}">${DOWNLOAD_ICON}<span>下载</span></a>` +
+      `</div>` +
+      `<audio class="sv-audio-el" controls preload="metadata" src="${streamUrl}"></audio>` +
+    `</div>`;
   }
 
   // Recent tail messages stay eager so bottom-pinned streams settle cleanly;
@@ -530,33 +626,66 @@
       `<span class="sv-img-cap">${caption}</span></a>`;
   }
 
-  // The gallery for every image queued since the last flush ("" if none).
+  // The gallery + inline media players queued since the last flush ("" if none).
   function flushGallery(media, compact = false) {
-    if (!media || !media.pending.length) return "";
-    const items = media.pending.splice(0);
-    const layout = items.length === 1 ? "single" : items.length <= 3 ? "row" : "grid";
-    const lazy = Boolean(media.lazy);
-    return `<div class="sv-gallery${compact ? " is-compact" : ""}" data-layout="${layout}">${items.map((it) => thumbHTML(it, lazy)).join("")}</div>`;
+    if (!media) return "";
+    let out = "";
+    if (media.pending && media.pending.length) {
+      const items = media.pending.splice(0);
+      const layout = items.length === 1 ? "single" : items.length <= 3 ? "row" : "grid";
+      const lazy = Boolean(media.lazy);
+      out += `<div class="sv-gallery${compact ? " is-compact" : ""}" data-layout="${layout}">${items.map((it) => thumbHTML(it, lazy)).join("")}</div>`;
+    }
+    if (media.pendingMedia && media.pendingMedia.length) {
+      const mediaItems = media.pendingMedia.splice(0);
+      out += `<div class="sv-media-list${compact ? " is-compact" : ""}">${mediaItems.map((it) => mediaCardHTML(it, compact)).join("")}</div>`;
+    }
+    return out;
   }
 
-  // Escapes plain prose, turning bare image and report paths into references.
-  // A Markdown image of a local file (how board messages carry uploaded
-  // images) leaves no text behind: the picture goes to the gallery alone.
+  // Escapes plain prose, turning bare image, media, report, and allowed file://
+  // paths into interactive references. A Markdown media embed of a local file
+  // leaves no text behind: the thumbnail or player goes to the block gallery alone.
   function plainWithImages(text, media) {
     const slots = [];
     const held = String(text ?? "").replace(/\u0000/g, "").replace(MD_IMAGE_RE, (whole, alt, dest) => {
       const abs = resolveImagePath(dest, media.baseDir);
-      if (!abs) return whole;
-      queueImage(media, abs, alt);
-      return `\u0000${slots.push("") - 1}\u0000`;
+      if (abs) {
+        queueImage(media, abs, alt);
+        return `\u0000${slots.push("") - 1}\u0000`;
+      }
+      const video = resolveVideoPath(dest, media.baseDir);
+      if (video) {
+        queueMedia(media, "video", video, alt);
+        return `\u0000${slots.push("") - 1}\u0000`;
+      }
+      const audio = resolveAudioPath(dest, media.baseDir);
+      if (audio) {
+        queueMedia(media, "audio", audio, alt);
+        return `\u0000${slots.push("") - 1}\u0000`;
+      }
+      return whole;
     }).replace(BARE_LOCAL_RE, (whole, lead, token) => {
       const abs = resolveBareImageRef(token, media.baseDir);
       if (abs) {
         queueImage(media, abs, "");
         return `${lead}\u0000${slots.push(imageRefHTML(abs, escapeHTML(token))) - 1}\u0000`;
       }
+      const video = resolveBareVideoRef(token, media.baseDir);
+      if (video) {
+        queueMedia(media, "video", video, "");
+        return `${lead}\u0000${slots.push(fileRefHTML(video, escapeHTML(token), "video")) - 1}\u0000`;
+      }
+      const audio = resolveBareAudioRef(token, media.baseDir);
+      if (audio) {
+        queueMedia(media, "audio", audio, "");
+        return `${lead}\u0000${slots.push(fileRefHTML(audio, escapeHTML(token), "audio")) - 1}\u0000`;
+      }
       const report = resolveBareReportRef(token, media.baseDir);
       return report ? `${lead}\u0000${slots.push(bareReportHTML(report)) - 1}\u0000` : whole;
+    }).replace(BARE_FILE_URI_RE, (whole, lead, token) => {
+      const file = resolveLocalFilePath(token, media.baseDir);
+      return file ? `${lead}\u0000${slots.push(fileRefHTML(file, escapeHTML(baseName(file)), "file")) - 1}\u0000` : whole;
     });
     return escapeHTML(held).replace(/\u0000(\d+)\u0000/g, (_, idx) => slots[Number(idx)] ?? "");
   }
@@ -604,32 +733,47 @@
     const ctx = media || createMediaContext();
     const slots = [];
     const slotImages = new Map();
+    const slotMedia = new Map();
     // Code spans that hold just a report path: chips, unless they end up in
     // a link label (a chip never nests inside a link).
     const slotReports = new Map();
-    const hold = (html, image) => {
+    const hold = (html, image, mediaItem) => {
       const idx = slots.push(html) - 1;
       if (image) slotImages.set(idx, image);
+      if (mediaItem) slotMedia.set(idx, mediaItem);
       return `\u0000${idx}\u0000`;
     };
     const keepCode = (label) => {
       for (const m of label.matchAll(/\u0000(\d+)\u0000/g)) slotReports.delete(Number(m[1]));
     };
+    const plainCaption = (label) => {
+      const s = String(label ?? "");
+      return s.includes("\u0000") ? "" : s;
+    };
     let text = String(raw ?? "").replace(/\u0000/g, "");
     text = text.replace(/`([^`\n]+)`/g, (_, code) => {
-      // A code span holding just an image path keeps its text and gains the
-      // thumbnail; one holding just a report path becomes its chip; anything
-      // else in code stays literal.
+      // A code span holding just an image or media path keeps its text and
+      // queues its preview; one holding just a report path becomes its chip;
+      // anything else in code stays literal.
       const report = resolveBareReportRef(code, ctx.baseDir);
       if (report) slotReports.set(slots.length, report);
       const abs = resolveBareImageRef(code, ctx.baseDir);
-      return hold(`<code>${escapeHTML(code)}</code>`, abs && { abs, caption: "" });
+      if (abs) return hold(`<code>${escapeHTML(code)}</code>`, { abs, caption: "" });
+      const video = resolveBareVideoRef(code, ctx.baseDir);
+      if (video) return hold(`<code>${escapeHTML(code)}</code>`, null, { kind: "video", abs: video, caption: "" });
+      const audio = resolveBareAudioRef(code, ctx.baseDir);
+      if (audio) return hold(`<code>${escapeHTML(code)}</code>`, null, { kind: "audio", abs: audio, caption: "" });
+      return hold(`<code>${escapeHTML(code)}</code>`);
     });
     text = text.replace(MD_IMAGE_RE, (_, alt, dest) => {
       keepCode(alt);
       const abs = resolveImagePath(dest, ctx.baseDir);
       if (abs) return hold("", { abs, caption: alt });
-      // Not a local image: never an <img>. A web image stays a plain link.
+      const video = resolveVideoPath(dest, ctx.baseDir);
+      if (video) return hold("", null, { kind: "video", abs: video, caption: alt });
+      const audio = resolveAudioPath(dest, ctx.baseDir);
+      if (audio) return hold("", null, { kind: "audio", abs: audio, caption: alt });
+      // Not local embeddable media: never an <img>. A web image stays a plain link.
       const target = dest.replace(/^<([\s\S]*)>$/, "$1").trim();
       const label = escapeHTML(alt.trim() || target);
       return hold(isSafeHref(target) ? linkHTML(target, label) : label);
@@ -641,6 +785,12 @@
       if (abs) return hold(imageRefHTML(abs, labelHTML), { abs, caption: label });
       const report = resolveReportPath(url, ctx.baseDir);
       if (report) return hold(reportRefHTML(report, labelHTML));
+      const video = resolveVideoPath(url, ctx.baseDir);
+      if (video) return hold(fileRefHTML(video, labelHTML, "video"), null, { kind: "video", abs: video, caption: plainCaption(label) });
+      const audio = resolveAudioPath(url, ctx.baseDir);
+      if (audio) return hold(fileRefHTML(audio, labelHTML, "audio"), null, { kind: "audio", abs: audio, caption: plainCaption(label) });
+      const localFile = resolveLocalFilePath(url, ctx.baseDir);
+      if (localFile) return hold(fileRefHTML(localFile, labelHTML, "file"));
       return hold(isSafeHref(url) ? linkHTML(url, labelHTML) : labelHTML);
     });
     URL_RE.lastIndex = 0;
@@ -651,17 +801,27 @@
     text = text.replace(BARE_LOCAL_RE, (whole, lead, token) => {
       const abs = resolveBareImageRef(token, ctx.baseDir);
       if (abs) return lead + hold(imageRefHTML(abs, escapeHTML(token)), { abs, caption: "" });
+      const video = resolveBareVideoRef(token, ctx.baseDir);
+      if (video) return lead + hold(fileRefHTML(video, escapeHTML(token), "video"), null, { kind: "video", abs: video, caption: "" });
+      const audio = resolveBareAudioRef(token, ctx.baseDir);
+      if (audio) return lead + hold(fileRefHTML(audio, escapeHTML(token), "audio"), null, { kind: "audio", abs: audio, caption: "" });
       const report = resolveBareReportRef(token, ctx.baseDir);
       return report ? lead + hold(bareReportHTML(report)) : whole;
     });
+    text = text.replace(BARE_FILE_URI_RE, (whole, lead, token) => {
+      const localFile = resolveLocalFilePath(token, ctx.baseDir);
+      return localFile ? lead + hold(fileRefHTML(localFile, escapeHTML(baseName(localFile)), "file")) : whole;
+    });
     for (const [idx, report] of slotReports) slots[idx] = bareReportHTML(report);
-    // Queue images in reading order (slots nest: a link label may hold code).
+    // Queue images & media in reading order (slots nest: a link label may hold code).
     const visit = (str) => {
       for (const m of str.matchAll(/\u0000(\d+)\u0000/g)) {
         const idx = Number(m[1]);
         visit(slots[idx] ?? "");
         const image = slotImages.get(idx);
         if (image) queueImage(ctx, image.abs, image.caption);
+        const mediaItem = slotMedia.get(idx);
+        if (mediaItem) queueMedia(ctx, mediaItem.kind, mediaItem.abs, mediaItem.caption);
       }
     };
     visit(text);
@@ -1144,7 +1304,11 @@
     const cleaned = String(text ?? "")
       .replace(/^\s{0,3}(?:#{1,6}\s+|>\s?|[-*+]\s+(?:\[[ xX]\]\s+)?)/gm, "")
       .replace(/```[\w+-]*|~~~/g, "")
-      .replace(/!\[([^\]\n]*)\]\([^)\n]*\)/g, (_, alt) => (alt.trim() ? `[图片] ${alt.trim()}` : "[图片]"));
+      .replace(/!\[([^\]\n]*)\]\(([^)\n]*)\)/g, (_, alt, dest) => {
+        const cleanDest = String(dest ?? "").trim().replace(/^<|>$/g, "").split(/\s+/)[0];
+        const tag = VIDEO_EXT_RE.test(cleanDest) ? "[视频]" : AUDIO_EXT_RE.test(cleanDest) ? "[音频]" : "[图片]";
+        return alt.trim() ? `${tag} ${alt.trim()}` : tag;
+      });
     return replaceMarkdownLinks(cleaned, (_, label) => label).replace(/(\*\*|__|~~|`)/g, "");
   }
 
@@ -3361,6 +3525,11 @@
     getReportRoots,
     resolveImagePath,
     resolveBareImageRef,
+    resolveVideoPath,
+    resolveBareVideoRef,
+    resolveAudioPath,
+    resolveBareAudioRef,
+    resolveLocalFilePath,
     resolveReportPath,
     resolveBareReportRef,
     reportLabel,
@@ -3370,6 +3539,8 @@
     extractReportPaths,
     reportCardHTML,
     imageURL,
+    fileStreamURL,
+    fileDownloadURL,
     thumbImageURL,
     createMediaContext,
     flushGallery,
@@ -5095,7 +5266,7 @@
       if (event.defaultPrevented || event.button > 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       const link = event.target?.closest?.("a");
       if (!link || (typeof scope.contains === "function" && !scope.contains(link))) return;
-      if (link.dataset?.svImg || link.dataset?.svReport) return;
+      if (link.dataset?.svImg || link.dataset?.svReport || link.dataset?.svFile) return;
       const rawHref = String(link.getAttribute?.("href") || "").trim();
       if (!/^https?:\/\//i.test(rawHref)) return;
       event.preventDefault();

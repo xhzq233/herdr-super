@@ -37,6 +37,8 @@ const (
 	superReportWriteBodyLimit   = 2 << 20
 	superImageMaxBytes          = 20 << 20
 	superImageTooLarge          = "图片超过 20 MB 限制"
+	superFileMaxBytes           = 256 << 20
+	superFileTooLarge           = "文件超过 256 MB 限制"
 	superImageCacheTTL          = "private, no-cache"
 	superImageThumbCacheTTL     = "private, no-cache"
 	superImageImmutableCacheTTL = "private, max-age=86400, immutable"
@@ -93,6 +95,24 @@ var (
 	// SVG is deliberately absent because it is a script container.
 	superImageExtensions = map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".webp": true, ".gif": true}
 	superImageTypes      = map[string]bool{"image/png": true, "image/jpeg": true, "image/webp": true, "image/gif": true}
+
+	superVideoMimeByExt = map[string]string{
+		".mp4":  "video/mp4",
+		".m4v":  "video/mp4",
+		".webm": "video/webm",
+		".mov":  "video/quicktime",
+		".ogv":  "video/ogg",
+	}
+	superAudioMimeByExt = map[string]string{
+		".mp3":  "audio/mpeg",
+		".wav":  "audio/wav",
+		".ogg":  "audio/ogg",
+		".oga":  "audio/ogg",
+		".opus": "audio/ogg",
+		".m4a":  "audio/mp4",
+		".flac": "audio/flac",
+		".aac":  "audio/aac",
+	}
 )
 
 type superMessage struct {
@@ -1769,6 +1789,146 @@ func serveSuperImage(w http.ResponseWriter, r *http.Request, cfg Config) {
 	h.Set("Cache-Control", origCacheControl)
 	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
 	h.Set("ETag", fmt.Sprintf(`"%x-%x"`, info.ModTime().UnixNano(), info.Size()))
+	http.ServeContent(w, r, "", info.ModTime(), io.NewSectionReader(f, 0, info.Size()))
+}
+
+func hasSensitiveSuperPathSegment(path string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(filepath.Clean(path)), "/") {
+		if superFilesSensitiveNames[strings.ToLower(seg)] {
+			return true
+		}
+	}
+	return false
+}
+
+func superMediaMimeByExt(name string) (string, string, bool) {
+	ext := strings.ToLower(filepath.Ext(name))
+	if ct, ok := superVideoMimeByExt[ext]; ok {
+		return ext, ct, true
+	}
+	if ct, ok := superAudioMimeByExt[ext]; ok {
+		return ext, ct, true
+	}
+	return ext, "", false
+}
+
+func matchesSuperMediaMagic(ext string, head []byte) bool {
+	switch ext {
+	case ".mp4", ".m4v", ".mov", ".m4a":
+		if len(head) < 12 {
+			return false
+		}
+		box := string(head[4:8])
+		return box == "ftyp" || (ext == ".mov" && (box == "moov" || box == "mdat" || box == "wide" || box == "free"))
+	case ".webm":
+		return len(head) >= 4 && head[0] == 0x1a && head[1] == 0x45 && head[2] == 0xdf && head[3] == 0xa3
+	case ".ogv", ".ogg", ".oga", ".opus":
+		return bytes.HasPrefix(head, []byte("OggS"))
+	case ".wav":
+		return len(head) >= 12 && bytes.HasPrefix(head, []byte("RIFF")) && string(head[8:12]) == "WAVE"
+	case ".flac":
+		return bytes.HasPrefix(head, []byte("fLaC"))
+	case ".mp3":
+		return bytes.HasPrefix(head, []byte("ID3")) || (len(head) >= 2 && head[0] == 0xff && (head[1]&0xe0) == 0xe0)
+	case ".aac":
+		return bytes.HasPrefix(head, []byte("ADIF")) || (len(head) >= 2 && head[0] == 0xff && (head[1]&0xf6) == 0xf0)
+	default:
+		return false
+	}
+}
+
+func serveSuperFile(w http.ResponseWriter, r *http.Request, cfg Config) {
+	h := w.Header()
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		h.Set("Allow", "GET, HEAD")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	rawPath := r.URL.Query().Get("path")
+	if hasSensitiveSuperPathSegment(rawPath) {
+		http.Error(w, "禁止访问敏感系统或凭据文件", http.StatusForbidden)
+		return
+	}
+	realPath, status, msg := resolveAllowedSuperPath(rawPath, cfg.imageRoots(), "文件")
+	if status != 0 {
+		http.Error(w, msg, status)
+		return
+	}
+	if hasSensitiveSuperPathSegment(realPath) {
+		http.Error(w, "禁止访问敏感系统或凭据文件", http.StatusForbidden)
+		return
+	}
+
+	f, err := os.OpenFile(realPath, os.O_RDONLY|openNoFollowFlag, 0)
+	if err != nil {
+		if isSymlinkLoopErr(err) {
+			http.Error(w, "文件路径不在允许目录内", http.StatusForbidden)
+			return
+		}
+		fileBrowserError(w, err)
+		return
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		fileBrowserError(w, err)
+		return
+	}
+	if !info.Mode().IsRegular() {
+		http.Error(w, "只能读取普通文件", http.StatusBadRequest)
+		return
+	}
+	if info.Size() > superFileMaxBytes {
+		http.Error(w, superFileTooLarge, http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	dlParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("download")))
+	wantDownload := dlParam == "1" || dlParam == "true"
+
+	head := make([]byte, superImageSniffBytes)
+	n, err := f.ReadAt(head, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		fileBrowserError(w, err)
+		return
+	}
+	head = head[:n]
+
+	rawExt, rawMediaCT, rawIsMedia := superMediaMimeByExt(rawPath)
+	realExt, realMediaCT, realIsMedia := superMediaMimeByExt(realPath)
+	verifiedMediaCT := ""
+	if rawIsMedia && realIsMedia && rawExt == realExt && rawMediaCT == realMediaCT && matchesSuperMediaMagic(realExt, head) {
+		verifiedMediaCT = realMediaCT
+	}
+
+	asAttachment := wantDownload || verifiedMediaCT == ""
+	contentType := "application/octet-stream"
+	if verifiedMediaCT != "" {
+		contentType = verifiedMediaCT
+	}
+
+	cacheControl := superImageCacheTTL
+	if isSuperPathInUploadDir(cfg.UploadDir, realPath) {
+		cacheControl = superImageImmutableCacheTTL
+	}
+	h.Set("Content-Type", contentType)
+	h.Set("Cache-Control", cacheControl)
+	if asAttachment {
+		disp := mime.FormatMediaType("attachment", map[string]string{"filename": info.Name()})
+		if disp == "" {
+			disp = "attachment"
+		}
+		h.Set("Content-Disposition", disp)
+		h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
+		h.Set("ETag", fmt.Sprintf(`"%x-%x-dl"`, info.ModTime().UnixNano(), info.Size()))
+	} else {
+		h.Set("Content-Security-Policy", "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; sandbox")
+		h.Set("ETag", fmt.Sprintf(`"%x-%x"`, info.ModTime().UnixNano(), info.Size()))
+	}
 	http.ServeContent(w, r, "", info.ModTime(), io.NewSectionReader(f, 0, info.Size()))
 }
 
