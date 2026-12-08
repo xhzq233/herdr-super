@@ -10018,17 +10018,8 @@ test("P0-3: AbortController timeout & manual refresh unblock stuck fetchThreads,
   await app.poll();
   assert.equal(app.$("sync-status").dataset.state, "ok", "next poll recovers after timeout");
 
-  // Case B: Manual refresh while poll is stuck immediately aborts stuck poll and succeeds.
-  mode = "stall";
-  const stuck = app.poll();
-  const abortsBeforeManual = abortedSignals.length;
-  mode = "ok";
-  app.$("refresh-btn").click();
-  await flush();
-  await stuck;
-  await flush();
-  assert.equal(abortedSignals.length, abortsBeforeManual + 1, "manual refresh aborted stuck poll");
-  assert.equal(app.$("sync-status").dataset.state, "ok", "manual refresh recovered sync");
+  // Case B: Topbar refresh button next to Terminal link is removed.
+  assert.equal(app.$("refresh-btn"), null, "topbar refresh button next to terminal link is removed");
 
   // Case C: Hiding document aborts in-flight poll; online & bfcache pageshow trigger catch-up.
   mode = "stall";
@@ -10293,9 +10284,9 @@ test("P0-5: syncViewport dirty cache skips unchanged CSS writes, rAF preserves f
   assert.equal(removeWrites, 0, "no removeProperty when viewport unchanged");
 
   // 2. Non-editable focusin/focusout (buttons, cards) schedules ZERO viewport timers.
-  const refreshBtn = app.$("refresh-btn");
-  app.docEmit("focusin", { target: refreshBtn });
-  app.docEmit("focusout", { target: refreshBtn });
+  const themeBtn = app.$("theme-toggle-btn");
+  app.docEmit("focusin", { target: themeBtn });
+  app.docEmit("focusout", { target: themeBtn });
   assert.equal(app.pendingTimers(80), 0, "non-editable focus ignores 80ms timer");
   assert.equal(app.pendingTimers(240), 0, "non-editable focus ignores 240ms timer");
   assert.equal(app.pendingTimers(420), 0, "non-editable focus ignores 420ms timer");
@@ -12128,4 +12119,216 @@ test("composer autosize avoids collapsing flex layout during multi-paragraph edi
   replyInput.fire("input");
   assert.equal(detailScroll.dataset.pinned, "false", "editing while reading history stays unpinned");
   assert.equal(detailScroll.scrollTop, 700, "history reading scrollTop stays completely unchanged");
+});
+
+test("file browser inline edit: edit/save, Tab indent, expand/shrink draft preservation, 409 conflict, readonly badge, and unsaved guards", async () => {
+  const { core, document, window, ctx: fbRealm } = loadCoreWithParsingDOM();
+  fbRealm.URLSearchParams = URLSearchParams;
+  const pane = document.createElement("div");
+  const backdrop = document.createElement("div");
+  const toggleBtn = document.createElement("button");
+  const confirms = [];
+  window.confirm = (msg) => {
+    confirms.push(msg);
+    return confirms._next !== false;
+  };
+  document.body.appendChild(pane);
+
+  let noteContent = "# Notes\nline 2";
+  let noteVersion = "v1";
+  let nextPutBehavior = "ok"; // "ok" | "conflict"
+  const putRequests = [];
+
+  const fetchStub = async (url, opts = {}) => {
+    const u = new URL(String(url), "http://localhost");
+    const method = (opts.method || "GET").toUpperCase();
+    if (u.pathname.endsWith("/files")) {
+      return jsonResponse(200, {
+        thread_id: "th-edit",
+        scope: u.searchParams.get("scope") || "cwd",
+        available: true,
+        path: "proj",
+        current_path: "/work/proj",
+        default_path: "proj",
+        entries: [
+          { name: "notes.md", path: "proj/notes.md", is_dir: false, kind: "markdown", size: noteContent.length },
+          { name: "ro.txt", path: "proj/ro.txt", is_dir: false, kind: "text", size: 9 },
+          { name: "pic.png", path: "proj/pic.png", is_dir: false, kind: "image", size: 120 },
+        ],
+        roots: { cwd: { scope: "cwd", available: true, path: "/work/proj" }, artifacts: { scope: "artifacts", available: true, path: "/art" } },
+      });
+    }
+    if (u.pathname.endsWith("/file") && method === "GET") {
+      const path = u.searchParams.get("path");
+      if (path === "proj/notes.md") {
+        return jsonResponse(200, {
+          thread_id: "th-edit",
+          scope: "cwd",
+          path,
+          abs_path: "/work/proj/notes.md",
+          name: "notes.md",
+          kind: "markdown",
+          content: noteContent,
+          line_count: noteContent.split("\n").length,
+          size: noteContent.length,
+          writable: true,
+          version: noteVersion,
+        });
+      }
+      if (path === "proj/ro.txt") {
+        return jsonResponse(200, {
+          thread_id: "th-edit",
+          scope: "cwd",
+          path,
+          abs_path: "/work/proj/ro.txt",
+          name: "ro.txt",
+          kind: "text",
+          content: "read-only",
+          line_count: 1,
+          size: 9,
+          writable: false,
+          readonly_reason: "文件为只读，没有写入权限",
+          version: "ro1",
+        });
+      }
+      if (path === "proj/pic.png") {
+        return jsonResponse(200, {
+          thread_id: "th-edit",
+          scope: "cwd",
+          path,
+          abs_path: "/work/proj/pic.png",
+          name: "pic.png",
+          kind: "image",
+          size: 120,
+          mime: "image/png",
+          raw_url: "/api/threads/th-edit/raw?path=proj%2Fpic.png",
+        });
+      }
+    }
+    if (u.pathname.endsWith("/file") && method === "PUT") {
+      const payload = JSON.parse(opts.body);
+      putRequests.push(payload);
+      if (nextPutBehavior === "conflict") {
+        return textResponse(409, "文件已被其他进程修改，请刷新后重试");
+      }
+      noteContent = payload.content;
+      noteVersion = `v${putRequests.length + 1}`;
+      return jsonResponse(200, {
+        ok: true,
+        thread_id: "th-edit",
+        scope: payload.scope,
+        path: payload.path,
+        abs_path: "/work/proj/notes.md",
+        name: "notes.md",
+        kind: "markdown",
+        content: noteContent,
+        line_count: noteContent.split("\n").length,
+        size: noteContent.length,
+        writable: true,
+        version: noteVersion,
+      });
+    }
+    return jsonResponse(404, {});
+  };
+
+  const fb = core.createFileBrowser({
+    pane,
+    backdrop,
+    toggleBtn,
+    apiBase: "/api",
+    fetch: fetchStub,
+    storage: memoryStorage(),
+    isNarrow: () => false,
+  });
+  fb.setThread({ id: "th-edit", title: "可编辑测试" });
+  toggleBtn.click();
+  await flush();
+  await flush();
+
+  // 1. Readonly file shows 只读 badge without 编辑 button; image shows neither.
+  await fb.openFile("proj/ro.txt");
+  assert.equal(pane.querySelector(".sv-report-ro").hidden, false, "readonly badge visible");
+  assert.equal(pane.querySelector(".sv-report-edit").hidden, true, "edit button hidden for readonly");
+  await fb.openFile("proj/pic.png");
+  assert.equal(pane.querySelector(".sv-report-edit"), null, "images have no edit controls");
+
+  // 2. Writable markdown file renders 编辑 button and enters inline editor on click.
+  await fb.openFile("proj/notes.md");
+  const editBtn = pane.querySelector(".sv-report-edit");
+  assert.equal(editBtn.hidden, false, "writable file shows edit button");
+  assert.equal(pane.querySelector(".sv-report-ro").hidden, true);
+  editBtn.click();
+  const sidebarPreview = pane.querySelector(".sv-fb-preview");
+  assert.equal(sidebarPreview.classList.contains("is-editing"), true);
+  assert.equal(pane.querySelector(".sv-fb-mode-btn").hidden, true, "markdown mode button hidden while editing");
+  assert.equal(pane.querySelector(".sv-fb-copy-btn").hidden, true, "copy button hidden while editing");
+  assert.equal(pane.querySelector(".sv-fb-expand-btn").hidden, false, "expand button remains available while editing");
+
+  let editor = pane.querySelector("textarea.sv-report-editor");
+  assert.equal(editor.value, "# Notes\nline 2");
+  editor.selectionStart = 0;
+  editor.selectionEnd = 0;
+  editor.fire("keydown", { key: "Tab" });
+  assert.equal(editor.value, "  # Notes\nline 2", "Tab inserts 2 spaces");
+  assert.equal(sidebarPreview.classList.contains("is-dirty"), true, "editing marks preview dirty");
+  assert.equal(pane.querySelector(".sv-report-save").classList.contains("is-primary"), true);
+  assert.equal(pane.querySelector(".sv-report-editor-status").dataset.tone, "warn");
+
+  // 3. Expanding into modal & shrinking back preserves unsaved edits!
+  pane.querySelector(".sv-fb-expand-btn").click();
+  const modal = document.body.querySelector(".sv-fb-modal");
+  assert.ok(modal, "expanded modal opened");
+  assert.equal(modal.classList.contains("is-editing"), true);
+  assert.equal(modal.classList.contains("is-dirty"), true);
+  const modalEditor = modal.querySelector("textarea.sv-report-editor");
+  assert.equal(modalEditor.value, "  # Notes\nline 2", "modal editor retains unsaved draft");
+  modalEditor.value = "# Saved From Modal\nbody";
+  modalEditor.fire("input");
+  fb.closeExpanded();
+  editor = pane.querySelector("textarea.sv-report-editor");
+  assert.equal(editor.value, "# Saved From Modal\nbody", "shrinking preserves modal edits in sidebar");
+  assert.equal(fb.hasUnsavedEdits(), true);
+
+  // 4. Unsaved navigation guard asks confirmation and cancels navigation when declined.
+  confirms._next = false;
+  pane.querySelector(".sv-fb-back-btn").click();
+  assert.equal(confirms.length, 1);
+  assert.equal(fb.isEditorOpen(), true, "declining discard keeps editor open");
+
+  // 5. Cmd/Ctrl+S sends PUT and updates preview + 已保存 badge.
+  editor.fire("keydown", { key: "s", ctrlKey: true });
+  await flush();
+  await flush();
+  assert.equal(putRequests.length, 1);
+  assert.deepEqual(putRequests[0], {
+    scope: "cwd",
+    base: "boundary",
+    path: "proj/notes.md",
+    content: "# Saved From Modal\nbody",
+    version: "v1",
+  });
+  assert.equal(fb.isEditorOpen(), false, "successful save exits edit mode");
+  assert.equal(fb.hasUnsavedEdits(), false);
+  assert.equal(pane.querySelector(".sv-report-saved").hidden, false, "saved badge flashes");
+  assert.match(pane.querySelector(".sv-fb-md").innerHTML, /Saved From Modal/);
+
+  // 6. 409 conflict retains edits with error tone, and Escape discards + forces reload.
+  nextPutBehavior = "conflict";
+  pane.querySelector(".sv-report-edit").click();
+  editor = pane.querySelector("textarea.sv-report-editor");
+  editor.value = "# Conflict Draft";
+  editor.fire("input");
+  pane.querySelector(".sv-report-save").click();
+  await flush();
+  await flush();
+  assert.equal(fb.isEditorOpen(), true, "409 keeps editor open with draft intact");
+  assert.equal(pane.querySelector(".sv-report-editor-status").dataset.tone, "error");
+  assert.match(pane.querySelector(".sv-report-editor-status").textContent, /保存失败：/);
+
+  confirms._next = true;
+  assert.equal(fb.handleEscape(), true, "Escape cancels preview edit");
+  await flush();
+  await flush();
+  assert.equal(fb.isEditorOpen(), false);
+  assert.match(pane.querySelector(".sv-fb-md").innerHTML, /Saved From Modal/, "discarding conflict reloads server content");
 });

@@ -1,7 +1,6 @@
 package web
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -749,11 +748,15 @@ func serveSuperThreadFiles(w http.ResponseWriter, r *http.Request, cfg Config, t
 	})
 }
 
-// serveSuperThreadFileRead serves GET /api/threads/{id}/file?scope=cwd|artifacts&base=boundary&path=<rel>
+// serveSuperThreadFileRead serves GET/PUT /api/threads/{id}/file?scope=cwd|artifacts&base=boundary&path=<rel>
 func serveSuperThreadFileRead(w http.ResponseWriter, r *http.Request, cfg Config, threadID string) {
 	w.Header().Set("Cache-Control", "no-store")
+	if r.Method == http.MethodPut {
+		serveSuperThreadFileSave(w, r, cfg, threadID)
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
+		w.Header().Set("Allow", "GET, HEAD, PUT")
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
@@ -822,6 +825,8 @@ func serveSuperThreadFileRead(w http.ResponseWriter, r *http.Request, cfg Config
 		return
 	}
 
+	writable, readonlyReason := inspectScopedFileWritable(anchorRoot, cleanRel, realPath, info)
+
 	baseTag := "cwd"
 	if useBoundary {
 		baseTag = "boundary"
@@ -838,6 +843,8 @@ func serveSuperThreadFileRead(w http.ResponseWriter, r *http.Request, cfg Config
 		strconv.FormatInt(fileCtimeNano(info), 10),
 		strconv.FormatInt(info.Size(), 10),
 		strconv.FormatUint(fileIno(info), 10),
+		strconv.FormatBool(writable),
+		readonlyReason,
 	)
 	if maybeWriteSuperNotModified(w, r, fastETag) {
 		return
@@ -942,20 +949,191 @@ func serveSuperThreadFileRead(w http.ResponseWriter, r *http.Request, cfg Config
 		return
 	}
 
-	lineCount := 0
-	if len(data) > 0 {
-		lineCount = bytes.Count(data, []byte("\n")) + 1
-		if data[len(data)-1] == '\n' {
-			lineCount--
-		}
-	}
+	lineCount := countTextLines(data)
 	resp["kind"] = kindHint
 	if lang != "" {
 		resp["lang"] = lang
 	}
 	resp["content"] = string(data)
 	resp["line_count"] = lineCount
+	resp["writable"] = writable
+	if !writable && readonlyReason != "" {
+		resp["readonly_reason"] = readonlyReason
+	}
+	resp["version"] = fileVersion(info, data)
 	writeFileJSON(resp)
+}
+
+type superThreadFileWriteRequest struct {
+	Scope   string  `json:"scope"`
+	Base    string  `json:"base"`
+	Path    string  `json:"path"`
+	Content *string `json:"content"`
+	Version string  `json:"version"`
+}
+
+func isSymlinkFreeScopedPath(anchorRoot, cleanRel, realPath string) bool {
+	if anchorRoot == "" || cleanRel == "" || cleanRel == "." || realPath == "" {
+		return false
+	}
+	lexicalPath := filepath.Clean(filepath.Join(anchorRoot, filepath.FromSlash(cleanRel)))
+	if filepath.Clean(realPath) != lexicalPath {
+		return false
+	}
+	linfo, err := os.Lstat(lexicalPath)
+	if err != nil || linfo.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	return true
+}
+
+func inspectScopedFileWritable(anchorRoot, cleanRel, realPath string, info os.FileInfo) (bool, string) {
+	if info == nil || !info.Mode().IsRegular() {
+		return false, "只能编辑普通文本文件"
+	}
+	if !isSymlinkFreeScopedPath(anchorRoot, cleanRel, realPath) {
+		return false, "不支持编辑符号链接文件"
+	}
+	if info.Mode().Perm()&0222 == 0 {
+		return false, "文件为只读，没有写入权限"
+	}
+	if !isDirWritable(filepath.Dir(realPath)) {
+		return false, "目录为只读，没有写入权限"
+	}
+	if !isFileEditableWritable(realPath, info) {
+		return false, "文件为只读，没有写入权限"
+	}
+	return true, ""
+}
+
+func serveSuperThreadFileSave(w http.ResponseWriter, r *http.Request, cfg Config, threadID string) {
+	if !superSameSite(w, r) {
+		return
+	}
+	if !superThreadIDPattern.MatchString(threadID) {
+		http.NotFound(w, r)
+		return
+	}
+	var req superThreadFileWriteRequest
+	if !decodeJSONWriteBody(w, r, superReportWriteBodyLimit, "文件内容超过 256 KB 限制", &req) {
+		return
+	}
+	newBytes, status, msg := validateTextFileWritePayload(req.Content, req.Version, superFilePreviewMaxBytes, "文件内容超过 256 KB 限制")
+	if status != 0 {
+		http.Error(w, msg, status)
+		return
+	}
+	scope, ok := parseThreadFileScope(req.Scope)
+	if !ok {
+		http.Error(w, "scope 参数不合法", http.StatusBadRequest)
+		return
+	}
+	useBoundary, baseOK := parseThreadFileBase(req.Base)
+	if !baseOK {
+		http.Error(w, "base 参数不合法", http.StatusBadRequest)
+		return
+	}
+	rawRel := strings.TrimSpace(req.Path)
+	if rawRel == "" || rawRel == "." {
+		http.Error(w, "缺少文件路径", http.StatusBadRequest)
+		return
+	}
+	th, found := loadThreadForFileBrowser(w, r, cfg, threadID)
+	if !found {
+		return
+	}
+	selected := resolveThreadFileScope(cfg, th, scope)
+	if !selected.info.Available {
+		http.Error(w, "目标目录不可用", http.StatusNotFound)
+		return
+	}
+	anchorRoot := selected.realRoot
+	if useBoundary {
+		anchorRoot = selected.boundaryRoot
+	}
+
+	inspectSaveTarget := func() (realPath, cleanRel string, writable bool, reason string, status int, msg string) {
+		realPath, cleanRel, status, msg = resolveThreadScopedPath(anchorRoot, rawRel)
+		if status != 0 {
+			return "", "", false, "", status, msg
+		}
+		if isSensitiveFileBrowserPath(selected.boundaryRoot, realPath) {
+			return "", "", false, "", http.StatusForbidden, "禁止编辑敏感系统或凭据文件"
+		}
+		if hasSuperImageExtension(cleanRel) || hasSuperImageExtension(realPath) ||
+			isKnownBinaryExtension(cleanRel) || isKnownBinaryExtension(realPath) {
+			return "", "", false, "", http.StatusUnsupportedMediaType, "不支持编辑图片或二进制文件"
+		}
+		if !isSymlinkFreeScopedPath(anchorRoot, cleanRel, realPath) {
+			return "", "", false, "", http.StatusForbidden, "不支持编辑符号链接文件"
+		}
+		linfo, lerr := os.Lstat(realPath)
+		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				return "", "", false, "", http.StatusNotFound, "文件不存在"
+			}
+			return "", "", false, "", http.StatusForbidden, "没有写入权限"
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return "", "", false, "", http.StatusForbidden, "不支持编辑符号链接文件"
+		}
+		wOK, roReason := inspectScopedFileWritable(anchorRoot, cleanRel, realPath, linfo)
+		if !wOK {
+			code := http.StatusForbidden
+			if !linfo.Mode().IsRegular() {
+				code = http.StatusBadRequest
+			}
+			return "", "", false, "", code, roReason
+		}
+		return realPath, cleanRel, true, "", 0, ""
+	}
+
+	realPath, _, _, _, status, msg := inspectSaveTarget()
+	if status != 0 {
+		http.Error(w, msg, status)
+		return
+	}
+
+	unlock := lockFilePath(realPath)
+	defer unlock()
+
+	realPathAfterLock, cleanRel, _, _, status, msg := inspectSaveTarget()
+	if status != 0 {
+		http.Error(w, msg, status)
+		return
+	}
+	if realPathAfterLock != realPath {
+		http.Error(w, "文件路径状态已变化，请刷新后重试", http.StatusConflict)
+		return
+	}
+
+	newInfo, newVer, written := writeVerifiedTextFile(w, realPath, req.Version, newBytes, superFilePreviewMaxBytes, "文件内容超过 256 KB 限制")
+	if !written {
+		return
+	}
+	kindHint, ext, lang := superFileKindAndLang(newInfo.Name(), false)
+	payload := map[string]any{
+		"ok":         true,
+		"thread_id":  threadID,
+		"scope":      scope,
+		"path":       cleanRel,
+		"abs_path":   realPath,
+		"base_dir":   filepath.Dir(realPath),
+		"name":       newInfo.Name(),
+		"ext":        ext,
+		"kind":       kindHint,
+		"size":       newInfo.Size(),
+		"modified":   newInfo.ModTime().Format(time.RFC3339),
+		"content":    *req.Content,
+		"line_count": countTextLines(newBytes),
+		"writable":   true,
+		"version":    newVer,
+	}
+	if lang != "" {
+		payload["lang"] = lang
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(payload)
 }
 
 // serveSuperThreadFileRaw serves GET /api/threads/{id}/raw?scope=cwd|artifacts&base=boundary&path=<rel>

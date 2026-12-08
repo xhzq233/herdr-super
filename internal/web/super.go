@@ -2052,45 +2052,13 @@ func serveSuperReportSave(w http.ResponseWriter, r *http.Request, cfg Config) {
 	if !superSameSite(w, r) {
 		return
 	}
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || !strings.EqualFold(mediaType, "application/json") {
-		http.Error(w, "请求格式必须为 JSON", http.StatusUnsupportedMediaType)
-		return
-	}
-
-	r.Body = http.MaxBytesReader(w, r.Body, superReportWriteBodyLimit)
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
 	var req superReportWriteRequest
-	if err := decoder.Decode(&req); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			http.Error(w, "报告内容超过 512 KB 限制", http.StatusRequestEntityTooLarge)
-			return
-		}
-		http.Error(w, "请求参数无效", http.StatusBadRequest)
+	if !decodeJSONWriteBody(w, r, superReportWriteBodyLimit, "报告内容超过 512 KB 限制", &req) {
 		return
 	}
-	if err := decoder.Decode(new(any)); err != io.EOF {
-		http.Error(w, "请求参数无效", http.StatusBadRequest)
-		return
-	}
-	if req.Content == nil {
-		http.Error(w, "缺少文件内容", http.StatusBadRequest)
-		return
-	}
-	if strings.TrimSpace(req.Version) == "" {
-		http.Error(w, "缺少文件版本标识，请刷新后重试", http.StatusPreconditionRequired)
-		return
-	}
-
-	newBytes := []byte(*req.Content)
-	if len(newBytes) > superReportMaxBytes {
-		http.Error(w, "报告内容超过 512 KB 限制", http.StatusRequestEntityTooLarge)
-		return
-	}
-	if !utf8.Valid(newBytes) || bytes.ContainsRune(newBytes, 0) || hasBinaryControlBytes(newBytes) {
-		http.Error(w, "仅支持保存纯文本内容", http.StatusBadRequest)
+	newBytes, status, msg := validateTextFileWritePayload(req.Content, req.Version, superReportMaxBytes, "报告内容超过 512 KB 限制")
+	if status != 0 {
+		http.Error(w, msg, status)
 		return
 	}
 
@@ -2118,121 +2086,8 @@ func serveSuperReportSave(w http.ResponseWriter, r *http.Request, cfg Config) {
 		return
 	}
 
-	f, err := os.OpenFile(realPath, os.O_RDWR|openNoFollowFlag, 0)
-	if err != nil {
-		fileWriteError(w, err)
-		return
-	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		fileWriteError(w, err)
-		return
-	}
-	if !info.Mode().IsRegular() {
-		_ = f.Close()
-		http.Error(w, "只能编辑普通文本文件", http.StatusBadRequest)
-		return
-	}
-	if info.Mode().Perm()&0222 == 0 {
-		_ = f.Close()
-		http.Error(w, "文件为只读，没有写入权限", http.StatusForbidden)
-		return
-	}
-	dir := filepath.Dir(realPath)
-	if !isDirWritable(dir) {
-		_ = f.Close()
-		http.Error(w, "目录为只读，没有写入权限", http.StatusForbidden)
-		return
-	}
-	if isKnownBinaryExtension(info.Name()) {
-		_ = f.Close()
-		http.Error(w, "不支持编辑二进制文件", http.StatusUnsupportedMediaType)
-		return
-	}
-	if info.Size() > superReportMaxBytes {
-		_ = f.Close()
-		http.Error(w, "报告文件超过 512 KB 限制", http.StatusRequestEntityTooLarge)
-		return
-	}
-	existing, err := io.ReadAll(io.LimitReader(f, superReportMaxBytes+1))
-	_ = f.Close()
-	if err != nil {
-		fileWriteError(w, err)
-		return
-	}
-	if len(existing) > superReportMaxBytes {
-		http.Error(w, "报告文件超过 512 KB 限制", http.StatusRequestEntityTooLarge)
-		return
-	}
-	if !utf8.Valid(existing) || bytes.ContainsRune(existing, 0) || hasBinaryControlBytes(existing) {
-		http.Error(w, "仅支持编辑纯文本文件", http.StatusUnsupportedMediaType)
-		return
-	}
-
-	if fileVersion(info, existing) != req.Version {
-		http.Error(w, "文件已被其他进程修改，请刷新后重试", http.StatusConflict)
-		return
-	}
-
-	tmp, err := os.CreateTemp(dir, ".herdr-super-edit-*.tmp")
-	if err != nil {
-		fileWriteError(w, err)
-		return
-	}
-	tmpPath := tmp.Name()
-	renamed := false
-	defer func() {
-		if !renamed {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := tmp.Chmod(info.Mode().Perm()); err != nil {
-		_ = tmp.Close()
-		fileWriteError(w, err)
-		return
-	}
-	if _, err := tmp.Write(newBytes); err != nil {
-		_ = tmp.Close()
-		fileWriteError(w, err)
-		return
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		fileWriteError(w, err)
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		fileWriteError(w, err)
-		return
-	}
-
-	// Re-check target immediately before atomic rename to catch concurrent external changes.
-	afterLstat, err := os.Lstat(realPath)
-	if err != nil {
-		fileWriteError(w, err)
-		return
-	}
-	if afterLstat.Mode()&os.ModeSymlink != 0 {
-		http.Error(w, "不支持编辑符号链接文件", http.StatusForbidden)
-		return
-	}
-	if !afterLstat.Mode().IsRegular() || !os.SameFile(info, afterLstat) ||
-		!afterLstat.ModTime().Equal(info.ModTime()) || afterLstat.Size() != info.Size() {
-		http.Error(w, "文件已被其他进程修改，请刷新后重试", http.StatusConflict)
-		return
-	}
-
-	if err := os.Rename(tmpPath, realPath); err != nil {
-		fileWriteError(w, err)
-		return
-	}
-	renamed = true
-
-	newInfo, err := os.Lstat(realPath)
-	if err != nil {
-		fileWriteError(w, err)
+	newInfo, newVersion, ok := writeVerifiedTextFile(w, realPath, req.Version, newBytes, superReportMaxBytes, "报告内容超过 512 KB 限制")
+	if !ok {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -2244,7 +2099,7 @@ func serveSuperReportSave(w http.ResponseWriter, r *http.Request, cfg Config) {
 		"modified": newInfo.ModTime().Format(time.RFC3339),
 		"content":  *req.Content,
 		"writable": true,
-		"version":  fileVersion(newInfo, newBytes),
+		"version":  newVersion,
 	})
 }
 

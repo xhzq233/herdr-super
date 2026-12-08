@@ -5872,11 +5872,20 @@
   // drawers collectible with zero leak.
   const drawerStates = new WeakMap();
 
+  function getEditorDraftValue(st) {
+    if (!st) return "";
+    return st.editor ? String(st.editor.value ?? "") : String(st.draftContent ?? st.content ?? "");
+  }
+
   function isDrawerDirty(st) {
-    return Boolean(st && st.editing && st.editor && st.editor.value !== st.content);
+    return Boolean(st && st.editing && getEditorDraftValue(st) !== st.content);
   }
 
   function setEditorStatus(st, message, tone = "") {
+    if (st && "statusText" in st) {
+      st.statusText = message;
+      st.statusTone = tone;
+    }
     if (!st?.statusEl) return;
     st.statusEl.textContent = message;
     if (st.statusEl.dataset) {
@@ -5885,28 +5894,83 @@
     }
   }
 
-  function flashReportSaved(st) {
-    if (!st?.savedTag) return;
+  function flashReportSaved(st, onExpire) {
+    if (!st) return;
+    if ("savedUntil" in st) st.savedUntil = Date.now() + 2000;
+    if (st.savedTag) st.savedTag.hidden = false;
     root.clearTimeout?.(st.savedTimer);
-    st.savedTag.hidden = false;
     st.savedTimer = root.setTimeout?.(() => {
       st.savedTimer = 0;
+      if ("savedUntil" in st) st.savedUntil = 0;
       if (st.savedTag) st.savedTag.hidden = true;
+      onExpire?.();
     }, 2000);
   }
 
-  function syncReportDrawerChrome(drawer) {
-    const st = drawerStates.get(drawer);
+  function createFileEditControls({
+    onEdit,
+    onCancel,
+    onSave,
+    stopPropagation = false,
+    keepButtonFocus = true,
+  } = {}) {
+    const roTag = el("span", "sv-report-ro", "只读");
+    roTag.hidden = true;
+    const savedTag = el("span", "sv-report-saved", "已保存");
+    savedTag.hidden = true;
+    const editBtn = el("button", "sv-report-btn sv-report-edit");
+    editBtn.type = "button";
+    editBtn.hidden = true;
+    editBtn.title = "编辑文件";
+    editBtn.setAttribute("aria-label", "编辑文件");
+    editBtn.innerHTML = `${icon("pen")}<span class="sv-report-btn-label">编辑</span>`;
+    if (keepButtonFocus) keepFocus(editBtn);
+    const cancelBtn = el("button", "sv-report-btn sv-report-cancel");
+    cancelBtn.type = "button";
+    cancelBtn.hidden = true;
+    cancelBtn.title = "取消编辑 (Esc)";
+    cancelBtn.setAttribute("aria-label", "取消编辑");
+    cancelBtn.textContent = "取消";
+    if (keepButtonFocus) keepFocus(cancelBtn);
+    const saveBtn = el("button", "sv-report-btn sv-report-save");
+    saveBtn.type = "button";
+    saveBtn.hidden = true;
+    saveBtn.title = "保存文件 (⌘/Ctrl+S)";
+    saveBtn.setAttribute("aria-label", "保存文件");
+    saveBtn.textContent = "保存";
+    if (keepButtonFocus) keepFocus(saveBtn);
+
+    const bind = (btn, fn) => {
+      if (!btn || typeof fn !== "function") return;
+      btn.addEventListener("click", (event) => {
+        if (stopPropagation) event.stopPropagation?.();
+        fn(event);
+      });
+    };
+    bind(editBtn, onEdit);
+    bind(cancelBtn, onCancel);
+    bind(saveBtn, onSave);
+    return { roTag, savedTag, editBtn, cancelBtn, saveBtn };
+  }
+
+  function syncEditControlsChrome(container, st, { extraHideOnEdit = [], showSaved = false } = {}) {
     if (!st) return;
+    const hideExtras = (hide) => {
+      for (const node of extraHideOnEdit) {
+        if (node) node.hidden = hide;
+      }
+    };
     if (st.editing) {
-      drawer.dataset.editing = "true";
-      drawer.classList.add("is-editing");
+      if (container) {
+        container.dataset.editing = "true";
+        container.classList.add("is-editing");
+      }
       const dirty = isDrawerDirty(st);
-      drawer.classList.toggle("is-dirty", dirty);
+      container?.classList.toggle("is-dirty", dirty);
       if (st.editBtn) st.editBtn.hidden = true;
       if (st.roTag) st.roTag.hidden = true;
       if (st.savedTag) st.savedTag.hidden = true;
-      if (st.copyBtn) st.copyBtn.hidden = true;
+      hideExtras(true);
       if (st.cancelBtn) {
         st.cancelBtn.hidden = false;
         st.cancelBtn.disabled = st.saving;
@@ -5921,8 +5985,10 @@
       }
       return;
     }
-    delete drawer.dataset.editing;
-    drawer.classList.remove("is-editing", "is-dirty");
+    if (container) {
+      delete container.dataset.editing;
+      container.classList.remove("is-editing", "is-dirty");
+    }
     if (st.editBtn) {
       st.editBtn.hidden = st.writable !== true;
       st.editBtn.disabled = false;
@@ -5930,6 +5996,9 @@
     if (st.roTag) {
       st.roTag.hidden = st.writable !== false;
       if (st.writable === false) st.roTag.title = st.readonlyReason || "只读，不可编辑";
+    }
+    if (st.savedTag && !showSaved) {
+      st.savedTag.hidden = !(typeof st.savedUntil === "number" && st.savedUntil > Date.now());
     }
     if (st.cancelBtn) {
       st.cancelBtn.hidden = true;
@@ -5941,7 +6010,16 @@
       st.saveBtn.classList.remove("is-primary");
       st.saveBtn.textContent = "保存";
     }
-    if (st.copyBtn) st.copyBtn.hidden = false;
+    hideExtras(false);
+  }
+
+  function syncReportDrawerChrome(drawer) {
+    const st = drawerStates.get(drawer);
+    if (!st) return;
+    syncEditControlsChrome(drawer, st, {
+      extraHideOnEdit: [st.copyBtn],
+      showSaved: Boolean(st.savedTimer),
+    });
   }
 
   function applyTextIndent(textarea, outdent = false) {
@@ -6008,6 +6086,70 @@
       : true;
   }
 
+  function mountInlineTextEditor(body, {
+    value = "",
+    readOnly = false,
+    statusText = "编辑中",
+    statusTone = "",
+    onSync = null,
+    onSave = null,
+    onCancel = null,
+    focus = true,
+  } = {}) {
+    body.textContent = "";
+
+    const wrap = el("div", "sv-report-editor-wrap");
+    const editor = el("textarea", "sv-report-editor");
+    editor.value = value;
+    editor.readOnly = Boolean(readOnly);
+    editor.setAttribute("aria-label", "编辑文件内容");
+    editor.setAttribute("autocomplete", "off");
+    editor.setAttribute("autocapitalize", "off");
+    editor.setAttribute("autocorrect", "off");
+    editor.setAttribute("spellcheck", "false");
+    const lineCount = value ? value.split("\n").length : 1;
+    editor.setAttribute("rows", String(Math.max(8, Math.min(24, lineCount + 2))));
+
+    const bar = el("div", "sv-report-editor-bar");
+    const statusEl = el("span", "sv-report-editor-status", statusText);
+    statusEl.setAttribute("role", "status");
+    if (statusTone && statusEl.dataset) statusEl.dataset.tone = statusTone;
+    const hint = el("span", "sv-report-editor-hint", "⌘/Ctrl+S 保存 · Tab 缩进 · Esc 取消");
+    bar.appendChild(statusEl);
+    bar.appendChild(hint);
+    wrap.appendChild(editor);
+    wrap.appendChild(bar);
+    body.appendChild(wrap);
+
+    editor.addEventListener("input", () => onSync?.(editor));
+    editor.addEventListener("keydown", (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      const key = String(event.key || "").toLowerCase();
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && key === "s") {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        void onSave?.();
+        return;
+      }
+      if (key === "tab" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        if (editor.readOnly) return;
+        applyTextIndent(editor, Boolean(event.shiftKey));
+        onSync?.(editor);
+        return;
+      }
+      if (key === "escape") {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        onCancel?.();
+      }
+    });
+
+    if (focus) editor.focus?.({ preventScroll: true });
+    return { wrap, editor, statusEl };
+  }
+
   function enterReportEdit(drawer) {
     const st = drawerStates.get(drawer);
     if (!st || st.writable !== true || st.editing || st.saving) return false;
@@ -6017,67 +6159,25 @@
     st.editing = true;
     st.conflict = false;
     const body = drawer.querySelector(".sv-report-body") || drawer;
-    body.textContent = "";
-
-    const wrap = el("div", "sv-report-editor-wrap");
-    const editor = el("textarea", "sv-report-editor");
-    editor.value = st.content;
-    editor.setAttribute("aria-label", "编辑文件内容");
-    editor.setAttribute("autocomplete", "off");
-    editor.setAttribute("autocapitalize", "off");
-    editor.setAttribute("autocorrect", "off");
-    editor.setAttribute("spellcheck", "false");
-    const lineCount = st.content ? st.content.split("\n").length : 1;
-    editor.setAttribute("rows", String(Math.max(8, Math.min(24, lineCount + 2))));
-
-    const bar = el("div", "sv-report-editor-bar");
-    const statusEl = el("span", "sv-report-editor-status", "编辑中");
-    statusEl.setAttribute("role", "status");
-    const hint = el("span", "sv-report-editor-hint", "⌘/Ctrl+S 保存 · Tab 缩进 · Esc 取消");
-    bar.appendChild(statusEl);
-    bar.appendChild(hint);
-    wrap.appendChild(editor);
-    wrap.appendChild(bar);
-    body.appendChild(wrap);
+    const { editor, statusEl } = mountInlineTextEditor(body, {
+      value: st.content,
+      readOnly: false,
+      statusText: "编辑中",
+      focus: true,
+      onSync: () => {
+        if (!st.editing || st.saving) return;
+        syncReportDrawerChrome(drawer);
+        if (isDrawerDirty(st)) setEditorStatus(st, "有未保存修改", "warn");
+        else setEditorStatus(st, "编辑中");
+      },
+      onSave: () => saveReportEdit(drawer),
+      onCancel: () => cancelReportEdit(drawer),
+    });
 
     st.editor = editor;
     st.statusEl = statusEl;
 
-    editor.addEventListener("input", () => {
-      if (!st.editing || st.saving) return;
-      syncReportDrawerChrome(drawer);
-      if (isDrawerDirty(st)) setEditorStatus(st, "有未保存修改", "warn");
-      else setEditorStatus(st, "编辑中");
-    });
-
-    editor.addEventListener("keydown", (event) => {
-      if (event.isComposing || event.keyCode === 229) return;
-      const key = String(event.key || "").toLowerCase();
-      if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && key === "s") {
-        event.preventDefault?.();
-        event.stopPropagation?.();
-        void saveReportEdit(drawer);
-        return;
-      }
-      if (key === "tab" && !event.metaKey && !event.ctrlKey && !event.altKey) {
-        event.preventDefault?.();
-        event.stopPropagation?.();
-        if (st.saving || editor.readOnly) return;
-        applyTextIndent(editor, Boolean(event.shiftKey));
-        syncReportDrawerChrome(drawer);
-        if (isDrawerDirty(st)) setEditorStatus(st, "有未保存修改", "warn");
-        else setEditorStatus(st, "编辑中");
-        return;
-      }
-      if (key === "escape") {
-        event.preventDefault?.();
-        event.stopPropagation?.();
-        cancelReportEdit(drawer);
-      }
-    });
-
     syncReportDrawerChrome(drawer);
-    editor.focus?.({ preventScroll: true });
     st.ctx?.onLayout?.();
     return true;
   }
@@ -6481,31 +6581,12 @@
       const head = el("div", "sv-report-head");
       head.appendChild(el("span", "sv-report-path", path));
       const actions = el("div", "sv-report-actions");
-      const roTag = el("span", "sv-report-ro", "只读");
-      roTag.hidden = true;
-      const savedTag = el("span", "sv-report-saved", "已保存");
-      savedTag.hidden = true;
-      const editBtn = el("button", "sv-report-btn sv-report-edit");
-      editBtn.type = "button";
-      editBtn.hidden = true;
-      editBtn.title = "编辑文件";
-      editBtn.setAttribute("aria-label", "编辑文件");
-      editBtn.innerHTML = `${icon("pen")}<span class="sv-report-btn-label">编辑</span>`;
-      keepFocus(editBtn);
-      const cancelBtn = el("button", "sv-report-btn sv-report-cancel");
-      cancelBtn.type = "button";
-      cancelBtn.hidden = true;
-      cancelBtn.title = "取消编辑 (Esc)";
-      cancelBtn.setAttribute("aria-label", "取消编辑");
-      cancelBtn.textContent = "取消";
-      keepFocus(cancelBtn);
-      const saveBtn = el("button", "sv-report-btn sv-report-save");
-      saveBtn.type = "button";
-      saveBtn.hidden = true;
-      saveBtn.title = "保存文件 (⌘/Ctrl+S)";
-      saveBtn.setAttribute("aria-label", "保存文件");
-      saveBtn.textContent = "保存";
-      keepFocus(saveBtn);
+      const { roTag, savedTag, editBtn, cancelBtn, saveBtn } = createFileEditControls({
+        stopPropagation: true,
+        onEdit: () => enterReportEdit(drawer),
+        onCancel: () => cancelReportEdit(drawer),
+        onSave: () => saveReportEdit(drawer),
+      });
       const copyBtn = createCopyButton(() => path, "复制报告路径");
       actions.appendChild(roTag);
       actions.appendChild(savedTag);
@@ -6546,18 +6627,6 @@
         },
       };
       drawerStates.set(drawer, st);
-      editBtn.addEventListener("click", (event) => {
-        event.stopPropagation();
-        enterReportEdit(drawer);
-      });
-      cancelBtn.addEventListener("click", (event) => {
-        event.stopPropagation();
-        cancelReportEdit(drawer);
-      });
-      saveBtn.addEventListener("click", (event) => {
-        event.stopPropagation();
-        void saveReportEdit(drawer);
-      });
       drawer.addEventListener("keydown", (event) => {
         if (!st.editing || event.isComposing || event.keyCode === 229) return;
         const key = String(event.key || "").toLowerCase();
@@ -8309,6 +8378,9 @@
         isDrawerOpen: () => false,
         isExpanded: () => false,
         closeExpanded() {},
+        isEditorOpen: () => false,
+        hasUnsavedEdits: () => false,
+        confirmDiscardEdits: () => true,
         setThread() {},
         handleEscape: () => false,
         syncLayout() {},
@@ -8336,6 +8408,7 @@
 
     let modalBackdrop = null;
     let modalHost = null;
+    let focusEditorPending = false;
     let lastPaneSlot = "";
     let lastPaneLoading = false;
     let lastPaneSkippedForModal = false;
@@ -8347,7 +8420,7 @@
     function currentSlotKey() {
       if (!state.open || !state.threadId) return "";
       if (state.preview) {
-        return `preview:${state.threadKey}|${state.preview.scope}|${state.preview.path}|${state.preview.mdMode || "render"}`;
+        return `preview:${state.threadKey}|${state.preview.scope}|${state.preview.path}|${state.preview.mdMode || "render"}|${state.preview.editing ? "edit" : "view"}`;
       }
       return `tree:${state.threadKey}|${state.scope}|${state.currentPath ?? "__default__"}`;
     }
@@ -8422,6 +8495,10 @@
 
     function closeExpandedModal() {
       if (!state.expandedModal) return false;
+      if (state.preview?.editor) {
+        state.preview.draftContent = String(state.preview.editor.value ?? "");
+        focusEditorPending = state.preview.editing;
+      }
       state.expandedModal = false;
       if (modalBackdrop) {
         modalBackdrop.remove();
@@ -8432,8 +8509,191 @@
       return true;
     }
 
+    function isEditablePreviewData(data) {
+      return Boolean(
+        data &&
+        data.kind !== "image" &&
+        data.kind !== "binary" &&
+        data.kind !== "too_large" &&
+        typeof data.content === "string"
+      );
+    }
+
+    function invalidateScopeDirCache(scope) {
+      const prefix = `${scope}|`;
+      for (const k of [...state.dirCache.keys()]) {
+        if (k.startsWith(prefix)) {
+          state.dirCache.delete(k);
+          state.dirEtags.delete(k);
+        }
+      }
+      for (const k of [...state.dirErrors.keys()]) {
+        if (k.startsWith(prefix)) state.dirErrors.delete(k);
+      }
+    }
+
+    function syncPreviewChrome(preview = state.preview) {
+      if (!preview) return;
+      syncEditControlsChrome(preview.controlsHost || null, preview, {
+        extraHideOnEdit: preview.extraHideOnEdit || [],
+        showSaved: false,
+      });
+    }
+
+    function hasUnsavedPreviewEdits() {
+      const p = state.preview;
+      return Boolean(state.threadId && p && p.editing && (p.saving || isDrawerDirty(p)));
+    }
+
+    function confirmDiscardPreviewEdits() {
+      const p = state.preview;
+      if (!p || !p.editing) return true;
+      if (p.saving) return false;
+      if (isDrawerDirty(p) && !confirmDiscardReportChanges()) return false;
+      return cancelPreviewEdit({ force: true });
+    }
+
+    function enterPreviewEdit() {
+      const p = state.preview;
+      if (!p || p.loading || p.error || !isEditablePreviewData(p.data) || p.writable !== true || p.editing || p.saving) {
+        return false;
+      }
+      root.clearTimeout?.(p.savedTimer);
+      p.savedTimer = 0;
+      p.savedUntil = 0;
+      p.editing = true;
+      p.conflict = false;
+      p.draftContent = p.content;
+      p.statusText = "编辑中";
+      p.statusTone = "";
+      focusEditorPending = true;
+      render();
+      return true;
+    }
+
+    function cancelPreviewEdit({ force = false } = {}) {
+      const p = state.preview;
+      if (!p || !p.editing) return true;
+      if (p.saving) return false;
+      if (p.editor) p.draftContent = String(p.editor.value ?? "");
+      if (!force && isDrawerDirty(p) && !confirmDiscardReportChanges()) return false;
+      const hadConflict = Boolean(p.conflict);
+      const reloadPath = p.path;
+      p.editing = false;
+      p.conflict = false;
+      p.draftContent = p.content;
+      p.editor = null;
+      p.statusEl = null;
+      p.statusText = "";
+      p.statusTone = "";
+      focusEditorPending = false;
+      render();
+      if (hadConflict && reloadPath) {
+        void openFile(reloadPath, { force: true });
+      }
+      return true;
+    }
+
+    async function savePreviewEdit() {
+      const p = state.preview;
+      if (!fetchFn || !state.threadId || !p || !p.editing || p.saving) return false;
+      if (p.editor) p.draftContent = String(p.editor.value ?? "");
+      const nextContent = String(p.draftContent ?? "");
+      if (nextContent === p.content) {
+        p.editing = false;
+        p.conflict = false;
+        p.editor = null;
+        p.statusEl = null;
+        p.statusText = "";
+        p.statusTone = "";
+        focusEditorPending = false;
+        render();
+        return true;
+      }
+      const reqThreadKey = state.threadKey;
+      const url = `${apiBase}/threads/${encodeURIComponent(state.threadId)}/file`;
+      const payload = {
+        scope: p.scope,
+        base: "boundary",
+        path: p.path,
+        content: nextContent,
+        version: p.version || "",
+      };
+      p.saving = true;
+      if (p.editor) p.editor.readOnly = true;
+      setEditorStatus(p, "正在保存…");
+      syncPreviewChrome(p);
+      try {
+        const resp = await fetchWithTimeout(fetchFn, url, {
+          method: "PUT",
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+          body: JSON.stringify(payload),
+        }, 30000);
+        if (state.preview !== p || state.threadKey !== reqThreadKey) return false;
+        if (resp.status === 401) {
+          p.saving = false;
+          if (p.editor) p.editor.readOnly = false;
+          setEditorStatus(p, "登录已过期，请重新登录", "error");
+          syncPreviewChrome(p);
+          onUnauthorized();
+          return false;
+        }
+        if (!resp.ok) {
+          const msg = (await resp.text().catch(() => "")).trim() || `保存失败 (${resp.status})`;
+          if (resp.status === 409) {
+            p.conflict = true;
+            state.fileCache.delete(fileCacheKey(p.scope, p.path));
+          }
+          p.saving = false;
+          if (p.editor) p.editor.readOnly = false;
+          setEditorStatus(p, `保存失败：${msg}`, "error");
+          syncPreviewChrome(p);
+          return false;
+        }
+        const etag = resp.headers?.get?.("etag") || "";
+        const data = await resp.json();
+        if (state.preview !== p || state.threadKey !== reqThreadKey) return false;
+        const mergedData = { ...(p.data || {}), ...(data && typeof data === "object" ? data : {}) };
+        const savedContent = typeof mergedData.content === "string" ? mergedData.content : nextContent;
+        mergedData.content = savedContent;
+        p.data = mergedData;
+        p.content = savedContent;
+        p.draftContent = savedContent;
+        p.version = typeof mergedData.version === "string" ? mergedData.version : p.version;
+        p.writable = typeof mergedData.writable === "boolean" ? mergedData.writable : true;
+        p.readonlyReason = typeof mergedData.readonly_reason === "string" ? mergedData.readonly_reason : "";
+        p.saving = false;
+        p.editing = false;
+        p.conflict = false;
+        p.editor = null;
+        p.statusEl = null;
+        p.statusText = "";
+        p.statusTone = "";
+        focusEditorPending = false;
+        lruSet(state.fileCache, fileCacheKey(p.scope, p.path), { data: mergedData, etag }, MAX_FILE_BROWSER_CACHE);
+        invalidateScopeDirCache(p.scope);
+        p.savedUntil = Date.now() + 2000;
+        render();
+        flashReportSaved(p, () => {
+          if (state.preview === p) syncPreviewChrome(p);
+        });
+        return true;
+      } catch {
+        if (state.preview !== p || state.threadKey !== reqThreadKey) return false;
+        p.saving = false;
+        if (p.editor) p.editor.readOnly = false;
+        setEditorStatus(p, "保存失败：网络异常，请重试（内容已保留）", "error");
+        syncPreviewChrome(p);
+        return false;
+      }
+    }
+
     function resetThreadData(nextId, nextKey) {
+      root.clearTimeout?.(state.preview?.savedTimer);
       closeExpandedModal();
+      focusEditorPending = false;
       state.threadId = nextId;
       state.threadKey = nextKey;
       state.scope = "cwd";
@@ -8528,22 +8788,27 @@
     }
 
     function navigateToDir(nextRelPath) {
+      if (!confirmDiscardPreviewEdits()) return false;
       closeExpandedModal();
       state.preview = null;
       state.selectedFile = "";
       state.currentPath = nextRelPath === undefined ? null : nextRelPath;
       render();
       void fetchDirectory(state.currentPath, { force: false });
+      return true;
     }
 
     async function openFile(relPath, { force = false } = {}) {
       if (!fetchFn || !state.threadId || !relPath) return;
       const scope = state.scope;
-      if (!force && state.preview && state.preview.path === relPath && state.preview.scope === scope && state.preview.data) {
+      if (!force && state.preview && state.preview.path === relPath && state.preview.scope === scope && (state.preview.data || state.preview.editing)) {
         state.selectedFile = relPath;
         render();
         return;
       }
+      if (!confirmDiscardPreviewEdits()) return;
+      root.clearTimeout?.(state.preview?.savedTimer);
+      focusEditorPending = false;
       const fKey = fileCacheKey(scope, relPath);
       const cachedFile = state.fileCache.get(fKey) || null;
       const token = ++state.fileToken;
@@ -8555,8 +8820,51 @@
         error: "",
         data: null,
         mdMode: "render",
+        content: "",
+        draftContent: "",
+        version: "",
+        writable: null,
+        readonlyReason: "",
+        editing: false,
+        saving: false,
+        conflict: false,
+        editor: null,
+        statusEl: null,
+        statusText: "",
+        statusTone: "",
+        savedUntil: 0,
+        savedTimer: 0,
+        roTag: null,
+        savedTag: null,
+        editBtn: null,
+        cancelBtn: null,
+        saveBtn: null,
+        controlsHost: null,
+        extraHideOnEdit: [],
       };
       render();
+      const applyFileData = (data) => {
+        const editable = isEditablePreviewData(data);
+        const content = typeof data?.content === "string" ? data.content : "";
+        state.preview = {
+          ...state.preview,
+          loading: false,
+          error: "",
+          data,
+          content,
+          draftContent: content,
+          version: typeof data?.version === "string" ? data.version : "",
+          writable: editable && typeof data?.writable === "boolean" ? data.writable : null,
+          readonlyReason: typeof data?.readonly_reason === "string" ? data.readonly_reason : "",
+          editing: false,
+          saving: false,
+          conflict: false,
+          editor: null,
+          statusEl: null,
+          statusText: "",
+          statusTone: "",
+        };
+      };
       try {
         const params = new URLSearchParams({ scope, base: "boundary", path: relPath });
         const url = `${apiBase}/threads/${encodeURIComponent(state.threadId)}/file?${params.toString()}`;
@@ -8570,7 +8878,7 @@
         }
         if (resp.status === 304 && cachedFile?.data) {
           lruSet(state.fileCache, fKey, cachedFile, MAX_FILE_BROWSER_CACHE);
-          state.preview = { ...state.preview, loading: false, error: "", data: cachedFile.data };
+          applyFileData(cachedFile.data);
           render();
           return;
         }
@@ -8584,7 +8892,7 @@
         const data = await resp.json();
         if (token !== state.fileToken) return;
         lruSet(state.fileCache, fKey, { data, etag }, MAX_FILE_BROWSER_CACHE);
-        state.preview = { ...state.preview, loading: false, error: "", data };
+        applyFileData(data);
         render();
       } catch {
         if (token !== state.fileToken) return;
@@ -8596,6 +8904,8 @@
     function switchScope(nextScope) {
       if (nextScope !== "cwd" && nextScope !== "artifacts") return;
       if (state.scope === nextScope && !state.preview && state.currentPath === null) return;
+      if (!confirmDiscardPreviewEdits()) return;
+      root.clearTimeout?.(state.preview?.savedTimer);
       closeExpandedModal();
       state.scope = nextScope;
       state.currentPath = null;
@@ -8607,6 +8917,7 @@
     }
 
     function refreshCurrent() {
+      if (state.preview?.editing && !confirmDiscardPreviewEdits()) return;
       const scope = state.scope;
       const prefix = `${scope}|`;
       const keepDirKey = dirCacheKey(scope, state.currentPath);
@@ -8788,6 +9099,34 @@
         return;
       }
 
+      if (preview.editing && isEditablePreviewData(data)) {
+        const draft = typeof preview.draftContent === "string" ? preview.draftContent : (preview.content || "");
+        const dirty = draft !== preview.content;
+        const statusText = preview.statusText || (preview.saving ? "正在保存…" : (dirty ? "有未保存修改" : "编辑中"));
+        const statusTone = preview.statusTone || (!preview.saving && dirty ? "warn" : "");
+        const mounted = mountInlineTextEditor(hostBody, {
+          value: draft,
+          readOnly: preview.saving,
+          statusText,
+          statusTone,
+          focus: focusEditorPending,
+          onSync: (ed) => {
+            if (!preview.editing || preview.saving) return;
+            preview.draftContent = String(ed.value ?? "");
+            if (isDrawerDirty(preview)) setEditorStatus(preview, "有未保存修改", "warn");
+            else setEditorStatus(preview, "编辑中");
+            syncPreviewChrome(preview);
+          },
+          onSave: () => savePreviewEdit(),
+          onCancel: () => cancelPreviewEdit(),
+        });
+        focusEditorPending = false;
+        preview.editor = mounted.editor;
+        preview.statusEl = mounted.statusEl;
+        syncPreviewChrome(preview);
+        return;
+      }
+
       if (data.kind === "markdown" && preview.mdMode !== "source") {
         const mdWrap = el("div", "sv-md sv-fb-md sv-media-scope");
         mdWrap.innerHTML = renderSafeMarkdown(data.content || "", { baseDir: data.base_dir || "", lazy: true });
@@ -8803,7 +9142,7 @@
       hostBody.appendChild(codeWrap);
     }
 
-    function buildPreviewHeader(preview, { inModal = false } = {}) {
+    function buildPreviewHeader(preview, { inModal = false, container = null, active = true } = {}) {
       const header = el("div", "sv-fb-preview-head");
       const topRow = el("div", "sv-fb-preview-top");
 
@@ -8813,9 +9152,11 @@
         backBtn.innerHTML = `${icon("back")}<span>目录</span>`;
         backBtn.title = "返回目录树";
         backBtn.addEventListener("click", () => {
+          if (!confirmDiscardPreviewEdits()) return;
           closeExpandedModal();
           state.preview = null;
           render();
+          void fetchDirectory(state.currentPath, { force: false });
         });
         topRow.appendChild(backBtn);
       }
@@ -8828,6 +9169,21 @@
       topRow.appendChild(titleWrap);
 
       const actions = el("div", "sv-fb-preview-actions");
+      const extraHideOnEdit = [];
+      let editControls = null;
+      if (!preview.loading && !preview.error && isEditablePreviewData(preview.data)) {
+        editControls = createFileEditControls({
+          onEdit: () => enterPreviewEdit(),
+          onCancel: () => cancelPreviewEdit(),
+          onSave: () => savePreviewEdit(),
+        });
+        actions.appendChild(editControls.roTag);
+        actions.appendChild(editControls.savedTag);
+        actions.appendChild(editControls.editBtn);
+        actions.appendChild(editControls.cancelBtn);
+        actions.appendChild(editControls.saveBtn);
+      }
+
       if (preview.data?.kind === "markdown") {
         const modeBtn = el("button", "sv-icon-btn sv-fb-mode-btn", preview.mdMode === "source" ? "预览" : "源码");
         modeBtn.type = "button";
@@ -8836,6 +9192,7 @@
           preview.mdMode = preview.mdMode === "source" ? "render" : "source";
           render();
         });
+        extraHideOnEdit.push(modeBtn);
         actions.appendChild(modeBtn);
       }
 
@@ -8855,6 +9212,7 @@
             copyBtn.classList.remove("is-done");
           }, 1400);
         });
+        extraHideOnEdit.push(copyBtn);
         actions.appendChild(copyBtn);
       }
 
@@ -8866,6 +9224,8 @@
       expandBtn.addEventListener("click", () => {
         if (inModal) closeExpandedModal();
         else {
+          if (preview.editor) preview.draftContent = String(preview.editor.value ?? "");
+          focusEditorPending = Boolean(preview.editing);
           state.expandedModal = true;
           render();
         }
@@ -8880,6 +9240,17 @@
         closeBtn.setAttribute("aria-label", "关闭");
         closeBtn.addEventListener("click", () => closeExpandedModal());
         actions.appendChild(closeBtn);
+      }
+
+      if (active) {
+        preview.roTag = editControls?.roTag || null;
+        preview.savedTag = editControls?.savedTag || null;
+        preview.editBtn = editControls?.editBtn || null;
+        preview.cancelBtn = editControls?.cancelBtn || null;
+        preview.saveBtn = editControls?.saveBtn || null;
+        preview.controlsHost = container || null;
+        preview.extraHideOnEdit = extraHideOnEdit;
+        syncEditControlsChrome(container || null, preview, { extraHideOnEdit, showSaved: false });
       }
 
       topRow.appendChild(actions);
@@ -8933,8 +9304,11 @@
         modalBackdrop.appendChild(modalHost);
         document.body.appendChild(modalBackdrop);
       }
+      if (modalHost && state.preview?.editor && modalHost.contains?.(state.preview.editor)) {
+        state.preview.draftContent = String(state.preview.editor.value ?? "");
+      }
       modalHost.innerHTML = "";
-      modalHost.appendChild(buildPreviewHeader(state.preview, { inModal: true }));
+      modalHost.appendChild(buildPreviewHeader(state.preview, { inModal: true, container: modalHost, active: true }));
       const body = el("div", "sv-fb-preview-body");
       buildPreviewBody(state.preview, body);
       modalHost.appendChild(body);
@@ -8959,6 +9333,9 @@
       if (!lastPaneLoading && !lastPaneSkippedForModal && lastPaneSlot) {
         const snap = captureScrollSnapshot(pane);
         if (snap) lruSet(paneScrollBySlot, lastPaneSlot, snap, MAX_FILE_BROWSER_CACHE);
+      }
+      if (state.preview?.editor && pane.contains?.(state.preview.editor)) {
+        state.preview.draftContent = String(state.preview.editor.value ?? "");
       }
 
       pane.innerHTML = "";
@@ -9051,7 +9428,11 @@
       const skipSidebarPreviewBody = Boolean(state.expandedModal && state.preview);
       if (state.preview) {
         const previewWrap = el("div", "sv-fb-preview");
-        previewWrap.appendChild(buildPreviewHeader(state.preview, { inModal: false }));
+        previewWrap.appendChild(buildPreviewHeader(state.preview, {
+          inModal: false,
+          container: previewWrap,
+          active: !skipSidebarPreviewBody,
+        }));
         const body = el("div", "sv-fb-preview-body");
         if (skipSidebarPreviewBody) {
           body.dataset.deferred = "modal";
@@ -9125,20 +9506,28 @@
     }
 
     function handleEscape() {
+      if (state.preview?.editing) {
+        cancelPreviewEdit();
+        return true;
+      }
       if (closeExpandedModal()) return true;
       if (!state.open) return false;
       if (isNarrow()) {
         if (state.preview) {
+          if (!confirmDiscardPreviewEdits()) return true;
           state.preview = null;
           render();
+          void fetchDirectory(state.currentPath, { force: false });
           return true;
         }
         close(false);
         return true;
       }
       if (state.preview && pane.contains?.(document.activeElement)) {
+        if (!confirmDiscardPreviewEdits()) return true;
         state.preview = null;
         render();
+        void fetchDirectory(state.currentPath, { force: false });
         return true;
       }
       return false;
@@ -9158,6 +9547,9 @@
       isDrawerOpen: () => state.open && Boolean(state.threadId) && isNarrow(),
       isExpanded: () => state.expandedModal,
       closeExpanded: closeExpandedModal,
+      isEditorOpen: () => Boolean(state.open && state.threadId && state.preview?.editing),
+      hasUnsavedEdits: hasUnsavedPreviewEdits,
+      confirmDiscardEdits: confirmDiscardPreviewEdits,
       setThread,
       handleEscape,
       syncLayout: () => syncButtonAndBackdrop(),

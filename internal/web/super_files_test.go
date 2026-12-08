@@ -690,3 +690,278 @@ func TestSuperThreadFilePreReadETag304AndSorting(t *testing.T) {
 		t.Fatalf("GET artifacts /file status=%d body=%s", recArt.Code, recArt.Body.String())
 	}
 }
+
+func TestSuperFilesEditAndSaveSecurity(t *testing.T) {
+	home := t.TempDir()
+	workspace := filepath.Join(home, "work", "proj")
+	roDir := filepath.Join(workspace, "rodir")
+	sshDir := filepath.Join(home, ".ssh")
+	for _, dir := range []string{workspace, roDir, sshDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	notesPath := filepath.Join(workspace, "notes.md")
+	roPath := filepath.Join(workspace, "ro.txt")
+	mainGoPath := filepath.Join(workspace, "main.go")
+	lockedPath := filepath.Join(roDir, "locked.txt")
+	sshKeyPath := filepath.Join(sshDir, "id_ed25519")
+	binPath := filepath.Join(workspace, "blob.bin")
+	bigPath := filepath.Join(workspace, "big.txt")
+
+	if err := os.WriteFile(notesPath, []byte("# Hello\nLine 2\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(notesPath, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(roPath, []byte("read only\n"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mainGoPath, []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(mainGoPath, filepath.Join(workspace, "main-link.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lockedPath, []byte("in ro dir\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(roDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(roDir, 0o755) }()
+	if err := os.WriteFile(sshKeyPath, []byte("PRIVATE KEY\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(binPath, []byte{0x00, 0x01, 0x02, 0xff}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bigPath, bytes.Repeat([]byte("a"), superFilePreviewMaxBytes+64), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	env := newSuperTestEnv(t)
+	env.cfg.FileBrowserRoot = home
+	srv, err := NewServer(env.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.srv = srv
+	artifactsDir := filepath.Join(env.cfg.SuperHome, "threads", "t103.d")
+	if err := os.MkdirAll(artifactsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	artifactPath := filepath.Join(artifactsDir, "report.md")
+	if err := os.WriteFile(artifactPath, []byte("# Report v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	metaBytes, _ := json.Marshal(map[string]any{"cwd": workspace, "machine": "local"})
+	seedSuperStore(t, env.cfg.ThreadsFile, []superThread{
+		{ID: "t103", Title: "文件浏览器可编辑测试", Meta: metaBytes, UpdatedAt: "2026-12-08T01:00:00Z"},
+	})
+
+	doGet := func(target string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, testOrigin+target, nil)
+		req.AddCookie(env.cookie)
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, req)
+		return rec
+	}
+	doPut := func(body any, originHeader string) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPut, testOrigin+testThreadsAPIPath+"/t103/file", bytes.NewReader(raw))
+		req.AddCookie(env.cookie)
+		req.Header.Set("Content-Type", "application/json")
+		if originHeader != "" {
+			req.Header.Set("Origin", originHeader)
+		}
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Editable markdown GET includes writable=true and non-empty version.
+	recNotes := doGet(testThreadsAPIPath + "/t103/file?scope=cwd&path=notes.md")
+	if recNotes.Code != http.StatusOK {
+		t.Fatalf("GET notes.md status=%d body=%s", recNotes.Code, recNotes.Body.String())
+	}
+	var notesResp map[string]any
+	if err := json.Unmarshal(recNotes.Body.Bytes(), &notesResp); err != nil {
+		t.Fatal(err)
+	}
+	ver1, _ := notesResp["version"].(string)
+	if notesResp["writable"] != true || ver1 == "" {
+		t.Fatalf("GET notes.md want writable=true & version, got %+v", notesResp)
+	}
+
+	// 2. PUT saves content atomically, preserves mode 0640, updates version & line_count, and sets no-store.
+	updated := "# Hello Updated\nLine 2\nLine 3\n"
+	recSave := doPut(map[string]any{
+		"scope":   "cwd",
+		"path":    "notes.md",
+		"content": updated,
+		"version": ver1,
+	}, testOrigin)
+	if recSave.Code != http.StatusOK {
+		t.Fatalf("PUT notes.md status=%d body=%s", recSave.Code, recSave.Body.String())
+	}
+	if cc := recSave.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("PUT Cache-Control=%q, want no-store", cc)
+	}
+	var saveResp map[string]any
+	if err := json.Unmarshal(recSave.Body.Bytes(), &saveResp); err != nil {
+		t.Fatal(err)
+	}
+	ver2, _ := saveResp["version"].(string)
+	if saveResp["ok"] != true || saveResp["content"] != updated || ver2 == "" || ver2 == ver1 {
+		t.Fatalf("unexpected PUT response: %+v", saveResp)
+	}
+	if int(saveResp["line_count"].(float64)) != 3 {
+		t.Fatalf("line_count=%v, want 3", saveResp["line_count"])
+	}
+	diskBytes, err := os.ReadFile(notesPath)
+	if err != nil || string(diskBytes) != updated {
+		t.Fatalf("disk content=%q err=%v", string(diskBytes), err)
+	}
+	if st, err := os.Stat(notesPath); err != nil || st.Mode().Perm() != 0o640 {
+		t.Fatalf("file mode=%v err=%v, want 0640", st.Mode().Perm(), err)
+	}
+
+	// 3. Stale version returns 409 Conflict without modifying disk; empty version returns 428.
+	recConflict := doPut(map[string]any{
+		"scope":   "cwd",
+		"path":    "notes.md",
+		"content": "stale overwrite\n",
+		"version": ver1,
+	}, testOrigin)
+	if recConflict.Code != http.StatusConflict {
+		t.Fatalf("stale PUT status=%d, want 409", recConflict.Code)
+	}
+	if got, _ := os.ReadFile(notesPath); string(got) != updated {
+		t.Fatalf("stale PUT modified disk: %q", string(got))
+	}
+	recNoVer := doPut(map[string]any{
+		"scope":   "cwd",
+		"path":    "notes.md",
+		"content": "missing ver\n",
+		"version": "",
+	}, testOrigin)
+	if recNoVer.Code != http.StatusPreconditionRequired {
+		t.Fatalf("empty version PUT status=%d, want 428", recNoVer.Code)
+	}
+
+	// 4. Cross-site Origin check blocks PUT.
+	if recCross := doPut(map[string]any{
+		"scope":   "cwd",
+		"path":    "notes.md",
+		"content": "evil\n",
+		"version": ver2,
+	}, "https://evil.example"); recCross.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin PUT status=%d, want 403", recCross.Code)
+	}
+
+	// 5. Symlink readable read-only on GET, blocked on PUT.
+	recLink := doGet(testThreadsAPIPath + "/t103/file?scope=cwd&path=main-link.go")
+	if recLink.Code != http.StatusOK {
+		t.Fatalf("GET symlink main-link.go status=%d", recLink.Code)
+	}
+	var linkResp map[string]any
+	_ = json.Unmarshal(recLink.Body.Bytes(), &linkResp)
+	linkVer, _ := linkResp["version"].(string)
+	if linkResp["kind"] != "code" || linkResp["writable"] != false || !strings.Contains(fmt.Sprint(linkResp["readonly_reason"]), "符号链接") {
+		t.Fatalf("GET symlink expected writable=false, got %+v", linkResp)
+	}
+	recPutLink := doPut(map[string]any{
+		"scope":   "cwd",
+		"path":    "main-link.go",
+		"content": "package hacked\n",
+		"version": linkVer,
+	}, testOrigin)
+	if recPutLink.Code != http.StatusForbidden {
+		t.Fatalf("PUT symlink status=%d, want 403", recPutLink.Code)
+	}
+
+	// 6. Read-only file & read-only directory report writable=false on GET and 403 on PUT.
+	if os.Geteuid() != 0 {
+		recRO := doGet(testThreadsAPIPath + "/t103/file?scope=cwd&path=ro.txt")
+		var roResp map[string]any
+		_ = json.Unmarshal(recRO.Body.Bytes(), &roResp)
+		if roResp["writable"] != false {
+			t.Fatalf("GET ro.txt want writable=false, got %+v", roResp)
+		}
+		if rec := doPut(map[string]any{
+			"scope":   "cwd",
+			"path":    "ro.txt",
+			"content": "nope\n",
+			"version": fmt.Sprint(roResp["version"]),
+		}, testOrigin); rec.Code != http.StatusForbidden {
+			t.Fatalf("PUT ro.txt status=%d, want 403", rec.Code)
+		}
+
+		recRODir := doGet(testThreadsAPIPath + "/t103/file?scope=cwd&path=rodir/locked.txt")
+		var roDirResp map[string]any
+		_ = json.Unmarshal(recRODir.Body.Bytes(), &roDirResp)
+		if roDirResp["writable"] != false {
+			t.Fatalf("GET rodir/locked.txt want writable=false, got %+v", roDirResp)
+		}
+		if rec := doPut(map[string]any{
+			"scope":   "cwd",
+			"path":    "rodir/locked.txt",
+			"content": "nope\n",
+			"version": fmt.Sprint(roDirResp["version"]),
+		}, testOrigin); rec.Code != http.StatusForbidden {
+			t.Fatalf("PUT rodir/locked.txt status=%d, want 403", rec.Code)
+		}
+	}
+
+	// 7. Sensitive .ssh path under boundary root blocked on PUT, binary 415, too_large 413.
+	if recSSH := doPut(map[string]any{
+		"scope":   "cwd",
+		"base":    "boundary",
+		"path":    ".ssh/id_ed25519",
+		"content": "owned\n",
+		"version": "dummy",
+	}, testOrigin); recSSH.Code != http.StatusForbidden {
+		t.Fatalf("PUT .ssh status=%d, want 403", recSSH.Code)
+	}
+	if recBin := doPut(map[string]any{
+		"scope":   "cwd",
+		"path":    "blob.bin",
+		"content": "text\n",
+		"version": "dummy",
+	}, testOrigin); recBin.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("PUT blob.bin status=%d, want 415", recBin.Code)
+	}
+	if recBig := doPut(map[string]any{
+		"scope":   "cwd",
+		"path":    "notes.md",
+		"content": strings.Repeat("x", superFilePreviewMaxBytes+10),
+		"version": ver2,
+	}, testOrigin); recBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("PUT >256KB status=%d, want 413", recBig.Code)
+	}
+
+	// 8. Artifacts scope file is editable & saveable via PUT.
+	recArtGet := doGet(testThreadsAPIPath + "/t103/file?scope=artifacts&base=boundary&path=report.md")
+	var artResp map[string]any
+	_ = json.Unmarshal(recArtGet.Body.Bytes(), &artResp)
+	if artResp["writable"] != true {
+		t.Fatalf("GET artifacts report.md want writable=true, got %+v", artResp)
+	}
+	recArtPut := doPut(map[string]any{
+		"scope":   "artifacts",
+		"base":    "boundary",
+		"path":    "report.md",
+		"content": "# Report v2\n",
+		"version": fmt.Sprint(artResp["version"]),
+	}, testOrigin)
+	if recArtPut.Code != http.StatusOK {
+		t.Fatalf("PUT artifacts report.md status=%d body=%s", recArtPut.Code, recArtPut.Body.String())
+	}
+	if got, _ := os.ReadFile(artifactPath); string(got) != "# Report v2\n" {
+		t.Fatalf("artifact disk content=%q", string(got))
+	}
+}

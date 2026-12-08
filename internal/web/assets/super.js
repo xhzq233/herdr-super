@@ -53,7 +53,6 @@
     syncText: $("sync-text"),
     statusline: $("super-statusline"),
     themeBtn: $("theme-toggle-btn"),
-    refreshBtn: $("refresh-btn"),
     threadSearch: $("thread-search"),
     threadSearchKbd: $("thread-search-kbd"),
     threadSearchClear: $("thread-search-clear"),
@@ -1709,11 +1708,21 @@
     syncComposerState();
   }
 
+  function hasAnyUnsavedEdits() {
+    return Boolean(core.hasUnsavedReportEdits?.(els.detailMessages) || fileBrowser?.hasUnsavedEdits?.());
+  }
+
+  function confirmDiscardAllEdits() {
+    if (!core.confirmDiscardReportEdits?.(els.detailMessages)) return false;
+    if (fileBrowser && !fileBrowser.confirmDiscardEdits()) return false;
+    return true;
+  }
+
   // The reader picked this thread: it opens at the newest message and is marked read at once.
   function selectThread(id, openDetailOnMobile = false) {
     const prevSelectedId = selectedId;
     const switching = prevSelectedId !== id;
-    if (switching && !composing && !core.confirmDiscardReportEdits?.(els.detailMessages)) return;
+    if (switching && !composing && !confirmDiscardAllEdits()) return;
     if (switching && core.isImageViewerOpen?.()) core.closeImageViewer?.({ immediate: true });
     resetSwipe();
     cancelActiveCardSwipe();
@@ -2662,7 +2671,6 @@
     polling = true;
     if (manual) {
       setSyncState("busy", "刷新中…");
-      els.refreshBtn.classList.add("is-spinning");
       invalidateListCache();
     }
     const seq = mutationSeq;
@@ -2809,7 +2817,6 @@
       if (gen === pollGen) {
         if (activePollController === controller) activePollController = null;
         polling = false;
-        if (manual) window.setTimeout(() => els.refreshBtn.classList.remove("is-spinning"), 250);
         if (refetchIncludeId) {
           sseThreadsPending = false;
           invalidateListCache();
@@ -2941,7 +2948,7 @@
 
   function openCompose() {
     if (!composing) {
-      if (!core.confirmDiscardReportEdits?.(els.detailMessages)) return;
+      if (!confirmDiscardAllEdits()) return;
       resetSwipe();
       closeOpenCardSwipe();
       fileBrowser?.closeExpanded?.();
@@ -3297,7 +3304,6 @@
     }, 1400);
   });
 
-  els.refreshBtn.addEventListener("click", () => void fetchThreads(true));
   els.scrollBottomBtn?.addEventListener("click", scrollToBottomSmooth);
   function cancelSmoothScrollOnUserInput() {
     if (!scrollingToBottom) return;
@@ -4034,7 +4040,7 @@
       closeCompose();
       return;
     }
-    if (!core.confirmDiscardReportEdits?.(els.detailMessages)) return;
+    if (!confirmDiscardAllEdits()) return;
     if (core.isImageViewerOpen?.()) core.closeImageViewer?.({ immediate: true });
     fileBrowser?.closeExpanded?.();
     if (isNarrowScreen()) fileBrowser?.close?.(false);
@@ -4168,7 +4174,7 @@
   });
 
   window.addEventListener("beforeunload", (event) => {
-    if (core.hasUnsavedReportEdits?.(els.detailMessages)) {
+    if (hasAnyUnsavedEdits()) {
       event.preventDefault?.();
       event.returnValue = "";
       return;
@@ -4178,7 +4184,7 @@
 
   els.terminalLink?.addEventListener("click", (event) => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || (typeof event.button === "number" && event.button !== 0)) return;
-    if (!core.confirmDiscardReportEdits?.(els.detailMessages)) {
+    if (!confirmDiscardAllEdits()) {
       event.preventDefault?.();
       return;
     }
