@@ -113,6 +113,27 @@ var (
 		".flac": "audio/flac",
 		".aac":  "audio/aac",
 	}
+
+	// Sensitive credential directories/files and system paths that the board
+	// never exposes through /api/file, /api/image, or /api/report.
+	superLocalSensitiveSegments = map[string]bool{
+		".ssh":             true,
+		".gnupg":           true,
+		".aws":             true,
+		".kube":            true,
+		".netrc":           true,
+		".git-credentials": true,
+		".npmrc":           true,
+		".pypirc":          true,
+		".pgpass":          true,
+	}
+	superLocalSensitivePrefixes = []string{
+		"/etc",
+		"/private/etc",
+		"/proc",
+		"/sys",
+		"/dev",
+	}
 )
 
 type superMessage struct {
@@ -1149,6 +1170,92 @@ func isPathWithinRoot(root, candidate string) bool {
 	return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+func isSensitiveSuperLocalPath(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	clean := filepath.ToSlash(filepath.Clean(s))
+	lower := strings.ToLower(clean)
+	for _, seg := range strings.Split(lower, "/") {
+		if seg == "" {
+			continue
+		}
+		if superFilesSensitiveNames[seg] || superLocalSensitiveSegments[seg] {
+			return true
+		}
+	}
+	for _, prefix := range superLocalSensitivePrefixes {
+		if lower == prefix || strings.HasPrefix(lower, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func isMacOSSystemPrefixAlias(cleanPath, realPath string) bool {
+	for _, prefix := range []string{"/tmp/", "/var/", "/etc/"} {
+		if strings.HasPrefix(cleanPath, prefix) && realPath == "/private"+cleanPath {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveReadableSuperPath validates any locally readable absolute file path
+// without imposing a super/threads directory whitelist. Only login auth
+// (enforced by the router) and sensitive credential/system path guards apply.
+func resolveReadableSuperPath(rawPath, noun string) (string, int, string) {
+	rawPath = strings.TrimSpace(rawPath)
+	if rawPath == "" {
+		return "", http.StatusBadRequest, "缺少" + noun + "路径"
+	}
+	if strings.ContainsRune(rawPath, 0) || strings.HasSuffix(rawPath, "/") {
+		return "", http.StatusBadRequest, "非法" + noun + "路径"
+	}
+	for _, seg := range strings.Split(rawPath, "/") {
+		if seg == ".." || seg == "." {
+			return "", http.StatusForbidden, noun + "路径不允许包含相对路径段"
+		}
+	}
+	if !filepath.IsAbs(rawPath) {
+		return "", http.StatusForbidden, noun + "路径必须为绝对路径"
+	}
+	cleanPath := filepath.Clean(rawPath)
+	if cleanPath != rawPath || cleanPath == "/" {
+		return "", http.StatusForbidden, "非法" + noun + "路径"
+	}
+	if isSensitiveSuperLocalPath(cleanPath) {
+		return "", http.StatusForbidden, "禁止访问敏感系统或凭据文件"
+	}
+
+	realPath, err := filepath.EvalSymlinks(cleanPath)
+	if err != nil && os.IsNotExist(err) {
+		if migrated, ok := migratedLegacyThreadPath(cleanPath); ok {
+			if rp, merr := filepath.EvalSymlinks(migrated); merr == nil {
+				realPath, err = rp, nil
+			}
+		}
+	}
+	if err != nil {
+		if os.IsNotExist(err) {
+			if strings.HasSuffix(noun, "文件") {
+				return "", http.StatusNotFound, noun + "不存在"
+			}
+			return "", http.StatusNotFound, noun + "文件不存在"
+		}
+		if os.IsPermission(err) {
+			return "", http.StatusForbidden, "没有访问权限"
+		}
+		return "", http.StatusInternalServerError, "无法解析" + noun + "路径"
+	}
+	realPath = filepath.Clean(realPath)
+	if isSensitiveSuperLocalPath(realPath) {
+		return "", http.StatusForbidden, "禁止访问敏感系统或凭据文件"
+	}
+	return realPath, 0, ""
+}
+
 func resolveAllowedReportPath(rawPath string, allowedRoots []string) (string, int, string) {
 	return resolveAllowedSuperPath(rawPath, allowedRoots, "报告")
 }
@@ -1699,7 +1806,7 @@ func serveSuperImage(w http.ResponseWriter, r *http.Request, cfg Config) {
 	}
 
 	rawPath := r.URL.Query().Get("path")
-	realPath, status, msg := resolveAllowedSuperPath(rawPath, cfg.imageRoots(), "图片")
+	realPath, status, msg := resolveReadableSuperPath(rawPath, "图片")
 	if status != 0 {
 		http.Error(w, msg, status)
 		return
@@ -1712,7 +1819,7 @@ func serveSuperImage(w http.ResponseWriter, r *http.Request, cfg Config) {
 	f, err := os.OpenFile(realPath, os.O_RDONLY|openNoFollowFlag, 0)
 	if err != nil {
 		if isSymlinkLoopErr(err) {
-			http.Error(w, "图片路径不在允许目录内", http.StatusForbidden)
+			http.Error(w, "禁止访问符号链接目标", http.StatusForbidden)
 			return
 		}
 		fileBrowserError(w, err)
@@ -1792,15 +1899,6 @@ func serveSuperImage(w http.ResponseWriter, r *http.Request, cfg Config) {
 	http.ServeContent(w, r, "", info.ModTime(), io.NewSectionReader(f, 0, info.Size()))
 }
 
-func hasSensitiveSuperPathSegment(path string) bool {
-	for _, seg := range strings.Split(filepath.ToSlash(filepath.Clean(path)), "/") {
-		if superFilesSensitiveNames[strings.ToLower(seg)] {
-			return true
-		}
-	}
-	return false
-}
-
 func superMediaMimeByExt(name string) (string, string, bool) {
 	ext := strings.ToLower(filepath.Ext(name))
 	if ct, ok := superVideoMimeByExt[ext]; ok {
@@ -1848,24 +1946,16 @@ func serveSuperFile(w http.ResponseWriter, r *http.Request, cfg Config) {
 	}
 
 	rawPath := r.URL.Query().Get("path")
-	if hasSensitiveSuperPathSegment(rawPath) {
-		http.Error(w, "禁止访问敏感系统或凭据文件", http.StatusForbidden)
-		return
-	}
-	realPath, status, msg := resolveAllowedSuperPath(rawPath, cfg.imageRoots(), "文件")
+	realPath, status, msg := resolveReadableSuperPath(rawPath, "文件")
 	if status != 0 {
 		http.Error(w, msg, status)
-		return
-	}
-	if hasSensitiveSuperPathSegment(realPath) {
-		http.Error(w, "禁止访问敏感系统或凭据文件", http.StatusForbidden)
 		return
 	}
 
 	f, err := os.OpenFile(realPath, os.O_RDONLY|openNoFollowFlag, 0)
 	if err != nil {
 		if isSymlinkLoopErr(err) {
-			http.Error(w, "文件路径不在允许目录内", http.StatusForbidden)
+			http.Error(w, "禁止访问符号链接目标", http.StatusForbidden)
 			return
 		}
 		fileBrowserError(w, err)
@@ -1997,11 +2087,7 @@ func superAllowedRootPairs(allowedRoots []string) []superRootPair {
 	return pairs
 }
 
-func inspectSuperReportEditPath(rawPath string, allowedRoots []string) (string, os.FileInfo, int, string) {
-	return inspectSuperReportEditPathWithPairs(rawPath, superAllowedRootPairs(allowedRoots))
-}
-
-func inspectSuperReportEditPathWithPairs(rawPath string, pairs []superRootPair) (string, os.FileInfo, int, string) {
+func inspectSuperReportEditPath(rawPath string) (string, os.FileInfo, int, string) {
 	rawPath = strings.TrimSpace(rawPath)
 	if rawPath == "" {
 		return "", nil, http.StatusBadRequest, "缺少报告路径"
@@ -2021,23 +2107,8 @@ func inspectSuperReportEditPathWithPairs(rawPath string, pairs []superRootPair) 
 	if cleanPath != rawPath || cleanPath == "/" {
 		return "", nil, http.StatusForbidden, "非法报告路径"
 	}
-
-	expectedResolved := make([]string, 0, len(pairs))
-	for _, pair := range pairs {
-		if isPathWithinRoot(pair.lexical, cleanPath) {
-			if rel, err := filepath.Rel(pair.lexical, cleanPath); err == nil {
-				expectedResolved = append(expectedResolved, filepath.Clean(filepath.Join(pair.resolved, rel)))
-			}
-			continue
-		}
-		if isPathWithinRoot(pair.resolved, cleanPath) {
-			if rel, err := filepath.Rel(pair.resolved, cleanPath); err == nil {
-				expectedResolved = append(expectedResolved, filepath.Clean(filepath.Join(pair.resolved, rel)))
-			}
-		}
-	}
-	if len(expectedResolved) == 0 {
-		return "", nil, http.StatusForbidden, "报告路径不在允许目录内"
+	if isSensitiveSuperLocalPath(cleanPath) {
+		return "", nil, http.StatusForbidden, "禁止访问敏感系统或凭据文件"
 	}
 
 	lstat, err := os.Lstat(cleanPath)
@@ -2068,26 +2139,11 @@ func inspectSuperReportEditPathWithPairs(rawPath string, pairs []superRootPair) 
 		return "", nil, http.StatusInternalServerError, "无法解析报告路径"
 	}
 	realPath = filepath.Clean(realPath)
-
-	inResolvedRoot := false
-	for _, pair := range pairs {
-		if isPathWithinRoot(pair.resolved, realPath) {
-			inResolvedRoot = true
-			break
-		}
-	}
-	if !inResolvedRoot {
-		return "", nil, http.StatusForbidden, "报告路径不在允许目录内"
+	if isSensitiveSuperLocalPath(realPath) {
+		return "", nil, http.StatusForbidden, "禁止访问敏感系统或凭据文件"
 	}
 
-	exactMatch := false
-	for _, want := range expectedResolved {
-		if realPath == want {
-			exactMatch = true
-			break
-		}
-	}
-	if !exactMatch {
+	if realPath != cleanPath && !isMacOSSystemPrefixAlias(cleanPath, realPath) {
 		return "", nil, http.StatusForbidden, "不支持通过符号链接路径编辑文件"
 	}
 	return realPath, lstat, 0, ""
@@ -2106,8 +2162,7 @@ func serveSuperReport(w http.ResponseWriter, r *http.Request, cfg Config) {
 	}
 
 	rawPath := r.URL.Query().Get("path")
-	allowedRoots := superAllowedRootPairs(cfg.AllowedReportRoots)
-	realPath, status, msg := resolveAllowedSuperPathWithPairs(rawPath, allowedRoots, "报告")
+	realPath, status, msg := resolveReadableSuperPath(rawPath, "报告")
 	if status != 0 {
 		http.Error(w, msg, status)
 		return
@@ -2116,7 +2171,7 @@ func serveSuperReport(w http.ResponseWriter, r *http.Request, cfg Config) {
 	f, err := os.OpenFile(realPath, os.O_RDONLY|openNoFollowFlag, 0)
 	if err != nil {
 		if isSymlinkLoopErr(err) {
-			http.Error(w, "报告路径不在允许目录内", http.StatusForbidden)
+			http.Error(w, "禁止访问符号链接目标", http.StatusForbidden)
 			return
 		}
 		fileBrowserError(w, err)
@@ -2149,7 +2204,7 @@ func serveSuperReport(w http.ResponseWriter, r *http.Request, cfg Config) {
 	}
 	writable := false
 	readonlyReason := ""
-	editReal, editInfo, editStatus, editMsg := inspectSuperReportEditPathWithPairs(editCandidate, allowedRoots)
+	editReal, editInfo, editStatus, editMsg := inspectSuperReportEditPath(editCandidate)
 	if editStatus != 0 {
 		readonlyReason = editMsg
 	} else if !isFileEditableWritable(editReal, editInfo) {
@@ -2222,7 +2277,7 @@ func serveSuperReportSave(w http.ResponseWriter, r *http.Request, cfg Config) {
 		return
 	}
 
-	realPath, _, status, msg := inspectSuperReportEditPath(req.Path, cfg.AllowedReportRoots)
+	realPath, _, status, msg := inspectSuperReportEditPath(req.Path)
 	if status != 0 {
 		http.Error(w, msg, status)
 		return
@@ -2236,7 +2291,7 @@ func serveSuperReportSave(w http.ResponseWriter, r *http.Request, cfg Config) {
 	defer unlock()
 
 	// Re-verify after acquiring per-path lock.
-	realPathAfterLock, _, status, msg := inspectSuperReportEditPath(req.Path, cfg.AllowedReportRoots)
+	realPathAfterLock, _, status, msg := inspectSuperReportEditPath(req.Path)
 	if status != 0 {
 		http.Error(w, msg, status)
 		return

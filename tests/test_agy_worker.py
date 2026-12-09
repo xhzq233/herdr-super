@@ -795,7 +795,7 @@ class TestAgyWorkerRunner(unittest.TestCase):
 
                 stale_sid = str(uuid.uuid4())
                 fresh_sid = str(uuid.uuid4())
-                note = "（原会话续不上，这是新会话；之前的产出和完整消息记录 messages.json 在产出目录里。）"
+                note = "（原会话续不上，这是新会话；之前的完整消息记录保存在该 Thread 历史 messages.json 中。）"
                 self.write_scenario({
                     "mode": "resume_fail_then_succeed",
                     "resume_fail_style": style,

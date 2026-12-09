@@ -129,12 +129,11 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Local images. A reference that resolves into one of the Super image roots
-  // (threads/, context/, state/media/) becomes a thumbnail served by
-  // <api_base>/image, which re-checks the roots and sniffs the file type.
-  // Nothing else ever becomes an image source: remote, data: and javascript:
-  // references stay text or plain links, so a message can neither make the
-  // board fetch from elsewhere nor run script.
+  // Local files, media, images and reports. Any readable local absolute path
+  // (excluding sensitive credential/system paths) renders as a thumbnail,
+  // native player, report drawer, or download chip via <api_base>/{image,file,report}.
+  // Remote, data:, blob: and javascript: references never become local media
+  // sources, so a message can neither make the board fetch elsewhere nor run script.
   // ---------------------------------------------------------------------------
 
   const SUPER_CONFIG = (typeof root !== "undefined" && root && root.__SUPER_CONFIG__) || {};
@@ -150,7 +149,9 @@
   const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
   const VIDEO_EXT_RE = /\.(?:mp4|webm|mov|m4v|ogv)$/i;
   const AUDIO_EXT_RE = /\.(?:mp3|wav|ogg|oga|m4a|flac|aac|opus)$/i;
-  const SENSITIVE_PATH_SEG_RE = /(?:^|\/)\.ssh(?:\/|$)/i;
+  const SENSITIVE_PATH_SEG_RE = /(?:^|\/)\.(?:ssh|gnupg|aws|kube|netrc|git-credentials|npmrc|pypirc|pgpass)(?:\/|$)/i;
+  const SENSITIVE_SYS_PATH_RE = /^\/(?:(?:private\/)?etc|proc|sys|dev)(?:\/|$)/i;
+  const APP_ROUTE_PREFIX_RE = /^\/(?:api|_herdr|assets)(?:\/|$)/i;
   const DEFAULT_IMAGE_ROOTS = Object.freeze(
     Array.isArray(SUPER_CONFIG.image_roots) && SUPER_CONFIG.image_roots.length
       ? SUPER_CONFIG.image_roots.slice()
@@ -267,23 +268,26 @@
     return "";
   }
 
-  // Maps a written reference to an absolute path inside the roots whose name
-  // matches extRe, or "". Accepted: file:///abs, /abs, ~/rel, a path whose
-  // first segment names a root (threads/…), and, given a report's folder as
-  // baseDir, paths relative to that report.
+  // Maps a written reference to a local absolute path whose name matches extRe,
+  // or "". Accepted: file:///abs, /abs, ~/rel, a shorthand path whose first
+  // segment names a known root (threads/…, context/…), and, given a report's
+  // folder as baseDir, paths relative to that report. Sensitive credential and
+  // system paths are always rejected.
   function resolveRootPath(ref, baseDir, extRe, roots = imageRoots) {
     let raw = String(ref ?? "").trim();
     if (raw.startsWith("<") && raw.endsWith(">")) raw = raw.slice(1, -1).trim();
     if (!raw || raw.length > 4096) return "";
     let path = "";
+    let isFileURI = false;
     if (/^file:/i.test(raw)) {
-      const m = raw.match(/^file:\/\/(?:localhost)?(\/[^?#]*)$/i);
+      const m = raw.match(/^file:\/\/(?:localhost)?(\/[^?#]*)(?:#[^?\s]*)?$/i);
       if (!m) return "";
       try {
         path = decodeURIComponent(m[1]);
       } catch {
         return "";
       }
+      isFileURI = true;
     } else if (/^[a-z][a-z0-9+.-]*:/i.test(raw) || raw.startsWith("//") || raw.includes("\\")) {
       return "";
     } else if (raw.startsWith("/")) {
@@ -301,9 +305,11 @@
     }
     if (!path || path.endsWith("/")) return "";
     const abs = normalizeAbsPath(path);
-    if (!abs || SENSITIVE_PATH_SEG_RE.test(abs)) return "";
+    if (!abs || abs.indexOf("/", 1) < 0) return "";
+    if (SENSITIVE_PATH_SEG_RE.test(abs) || SENSITIVE_SYS_PATH_RE.test(abs)) return "";
+    if (!extRe && !isFileURI && APP_ROUTE_PREFIX_RE.test(abs)) return "";
     if (extRe && !extRe.test(abs)) return "";
-    return roots.some((r) => abs.startsWith(`${r}/`)) ? abs : "";
+    return abs;
   }
 
   // A previewable local image, or "".
@@ -321,7 +327,7 @@
     return resolveRootPath(ref, baseDir, AUDIO_EXT_RE, imageRoots);
   }
 
-  // Any allowed non-sensitive local file inside imageRoots (for clickable download links), or "".
+  // Any non-sensitive local file path (for clickable download links), or "".
   function resolveLocalFilePath(ref, baseDir = "") {
     return resolveRootPath(ref, baseDir, null, imageRoots);
   }

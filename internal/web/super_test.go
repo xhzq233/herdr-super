@@ -352,12 +352,13 @@ func TestSuperReportSecurityAndReading(t *testing.T) {
 	if err := os.WriteFile(validContextReport, []byte("context body"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	secretFile := filepath.Join(env.outsideDir, "cred.md")
-	if err := os.WriteFile(secretFile, []byte("TOP SECRET"), 0o600); err != nil {
+	outsideReport := filepath.Join(env.outsideDir, "workspace-note.md")
+	if err := os.WriteFile(outsideReport, []byte("WORKSPACE REPORT"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	sshFile := writeTestFile(t, filepath.Join(env.outsideDir, ".ssh", "id_rsa"), []byte("TOP SECRET"))
 	escapeLink := filepath.Join(env.threadsDir, "escape.md")
-	if err := os.Symlink(secretFile, escapeLink); err != nil {
+	if err := os.Symlink(sshFile, escapeLink); err != nil {
 		t.Fatal(err)
 	}
 	binaryFile := filepath.Join(env.threadsDir, "bin.md")
@@ -386,13 +387,19 @@ func TestSuperReportSecurityAndReading(t *testing.T) {
 		t.Fatalf("valid context report status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
+	rec = getReport(outsideReport)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "WORKSPACE REPORT") {
+		t.Fatalf("valid outside workspace report status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
 	for _, badPath := range []string{
-		secretFile,
+		sshFile,
 		escapeLink,
-		env.threadsDir + "/../secret/cred.md",
+		env.threadsDir + "/../secret/workspace-note.md",
 		"/etc/passwd",
+		"/proc/self/environ",
 		"relative/report.md",
-		filepath.Join(env.outsideDir, "nonexistent.md"),
+		filepath.Join(env.outsideDir, ".ssh", "nonexistent.md"),
 	} {
 		rec := getReport(badPath)
 		if rec.Code != http.StatusForbidden {
@@ -1342,14 +1349,14 @@ func TestSuperLegacyThreadPathFallback(t *testing.T) {
 	_ = writeTestFile(t, filepath.Join(env.threadsDir, "th-076.d", "direct.md"), []byte("legacy direct"))
 	_ = writeTestFile(t, filepath.Join(env.threadsDir, "t076.d", "direct.md"), []byte("migrated shadowed"))
 
-	outsideReport := writeTestFile(t, filepath.Join(env.outsideDir, "threads", "t076.d", "report.md"), []byte("OUTSIDE SECRET"))
-	outsideImage := writeTestFile(t, filepath.Join(env.outsideDir, "threads", "t076.d", "shot.png"), pngData)
+	sshSecretReport := writeTestFile(t, filepath.Join(env.outsideDir, ".ssh", "threads", "t076.d", "report.md"), []byte("SSH SECRET"))
+	sshSecretImage := writeTestFile(t, filepath.Join(env.outsideDir, ".ssh", "threads", "t076.d", "shot.png"), pngData)
 	escapeReport := filepath.Join(env.threadsDir, "t076.d", "escape.md")
-	if err := os.Symlink(outsideReport, escapeReport); err != nil {
+	if err := os.Symlink(sshSecretReport, escapeReport); err != nil {
 		t.Fatal(err)
 	}
 	escapeImage := filepath.Join(env.threadsDir, "t076.d", "escape.png")
-	if err := os.Symlink(outsideImage, escapeImage); err != nil {
+	if err := os.Symlink(sshSecretImage, escapeImage); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1389,7 +1396,7 @@ func TestSuperLegacyThreadPathFallback(t *testing.T) {
 	for _, badReport := range []string{
 		env.threadsDir + "/th-076.d/../../secret/threads/t076.d/report.md",
 		env.threadsDir + "/th-076.d/../t076.d/report.md",
-		filepath.Join(env.outsideDir, "threads", "th-076.d", "report.md"),
+		filepath.Join(env.outsideDir, ".ssh", "threads", "th-076.d", "report.md"),
 		filepath.Join(env.threadsDir, "th-076.d", "escape.md"),
 		"threads/th-076.d/report.md",
 	} {
@@ -1400,7 +1407,7 @@ func TestSuperLegacyThreadPathFallback(t *testing.T) {
 	for _, badImage := range []string{
 		env.threadsDir + "/th-076.d/../../secret/threads/t076.d/shot.png",
 		env.threadsDir + "/th-076.d/../t076.d/shot.png",
-		filepath.Join(env.outsideDir, "threads", "th-076.d", "shot.png"),
+		filepath.Join(env.outsideDir, ".ssh", "threads", "th-076.d", "shot.png"),
 		filepath.Join(env.threadsDir, "th-076.d", "escape.png"),
 		"threads/th-076.d/shot.png",
 	} {

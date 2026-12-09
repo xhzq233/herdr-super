@@ -1154,11 +1154,10 @@ const srcsOf = (html) => [...html.matchAll(/<img\b[^>]*\bsrc="([^"]*)"/g)].map((
 const thumbsOf = (html) => [...html.matchAll(/<a class="sv-img" [^>]*data-sv-img="([^"]*)"/g)].map((m) => m[1]);
 const refsOf = (html) => [...html.matchAll(/<a class="sv-imgref" [^>]*data-sv-img="([^"]*)"/g)].map((m) => m[1]);
 
-test("resolveImagePath maps file://, absolute, root-relative, ~/ and report-relative paths into the roots only", () => {
+test("resolveImagePath maps file://, absolute, root-relative, ~/ and report-relative paths while blocking sensitive paths", () => {
   const { resolveImagePath, resolveBareImageRef, getImageRoots, DEFAULT_IMAGE_ROOTS } = require("./super-core.js");
   assert.deepEqual(getImageRoots(), [...DEFAULT_IMAGE_ROOTS]);
   assert.ok(DEFAULT_IMAGE_ROOTS.includes(`${ROOT}/state/media`), "default image roots include state/media");
-  assert.ok(!DEFAULT_IMAGE_ROOTS.includes(`${ROOT}/state`), "default image roots never whitelist whole state/");
   const shot = `${ROOT}/threads/th-014.d/ad512610_latest.png`;
   const report = `${ROOT}/threads/th-014.d`;
   for (const [ref, base, want] of [
@@ -1174,25 +1173,29 @@ test("resolveImagePath maps file://, absolute, root-relative, ~/ and report-rela
     ["~/super/state/media/pic.png", "", `${ROOT}/state/media/pic.png`],
     [`file://${ROOT}/state/media/img_v3_abc.jpg`, "", `${ROOT}/state/media/img_v3_abc.jpg`],
     [`<${ROOT}/threads/th-1.d/with space.jpeg>`, "", `${ROOT}/threads/th-1.d/with space.jpeg`],
+    // Arbitrary readable paths outside super/threads/ now resolve cleanly too.
+    ["/tmp/x.png", "", "/tmp/x.png"],
+    ["/rc/runs/preview.webp", "", "/rc/runs/preview.webp"],
+    ["~/work/out/shot.png", "", "/home/alice/work/out/shot.png"],
     ["wb_interaction.jpg", report, `${report}/wb_interaction.jpg`],
     ["./ad512610_latest.png", report, shot],
     ["shots/a.png", report, `${report}/shots/a.png`],
     ["../th-013.d/b.png", report, `${ROOT}/threads/th-013.d/b.png`],
     ["threads/th-2.d/c.png", report, `${ROOT}/threads/th-2.d/c.png`],
-    // Not previewable: no anchor, wrong type, outside the roots, other schemes.
+    // Not previewable: no anchor, wrong type, sensitive system/cred paths, other schemes.
     ["wb_interaction.jpg", "", ""],
     ["./a.png", "", ""],
+    ["/single.png", "", ""],
     ["threads/th-014.d/report.md", "", ""],
     [`${ROOT}/threads/th-014.d/evil.svg`, "", ""],
     [`${ROOT}/threads/th-014.d/old.bmp`, "", ""],
-    [`${ROOT}/state/threads.png`, "", ""],
-    [`${ROOT}/state/media/../threads.png`, "", ""],
     [`${ROOT}/state/media`, "", ""],
-    [`${ROOT}/threads/../state/a.png`, "", ""],
     [`${ROOT}/threads`, "", ""],
-    ["../../../../etc/a.png", report, ""],
+    ["../../../../../../etc/a.png", report, ""],
     ["/etc/passwd.png", "", ""],
+    ["/proc/self/a.png", "", ""],
     ["/home/alice/.ssh/id.png", "", ""],
+    ["/home/alice/.aws/cred.png", "", ""],
     ["https://evil.example/a.png", "", ""],
     ["http://10.0.0.1/a.png", "", ""],
     ["//evil.example/a.png", "", ""],
@@ -1220,7 +1223,7 @@ test("resolveImagePath maps file://, absolute, root-relative, ~/ and report-rela
     ["1440x900/lobby-host-ready.png", report, `${report}/1440x900/lobby-host-ready.png`],
     ["shots/../../th-013.d/b.png", report, `${ROOT}/threads/th-013.d/b.png`],
     ["trajectory/done/shots/desk-2-done.png", "", ""],
-    ["shots/../../../state/a.png", report, ""],
+    ["shots/../../../../.ssh/a.png", report, ""],
     ["shots/../../../../../../etc/a.png", report, ""],
     ["ls shots/a.png", report, ""],
     ["shots/a.png --full", report, ""],
@@ -1230,13 +1233,13 @@ test("resolveImagePath maps file://, absolute, root-relative, ~/ and report-rela
   }
 });
 
-test("setImageRoots follows the gateway's roots and ignores junk", () => {
+test("setImageRoots follows the gateway's roots for shorthand & ~/ expansion and ignores junk", () => {
   const core = require("./super-core.js");
   try {
     assert.equal(core.setImageRoots(["/srv/board/threads/", "relative", 7, "/", "/srv/board/threads"]), true);
     assert.deepEqual(core.getImageRoots(), ["/srv/board/threads"]);
     assert.equal(core.resolveImagePath("threads/a.png"), "/srv/board/threads/a.png");
-    assert.equal(core.resolveImagePath(`${ROOT}/threads/a.png`), "", "old roots no longer apply");
+    assert.equal(core.resolveImagePath(`${ROOT}/threads/a.png`), `${ROOT}/threads/a.png`, "explicit absolute paths remain allowed");
     assert.equal(core.resolveImagePath("~/x/threads/a.png"), "", "no home under /srv");
     for (const junk of [undefined, null, "x", [], ["relative"], [42]]) {
       assert.equal(core.setImageRoots(junk), false);
@@ -1309,7 +1312,7 @@ test("a report's own dir/… image paths in prose and code spans resolve against
     "- 大厅：`1440x900/lobby-host-ready.png`",
     "- 对照 `compare/p0-lobby-start-ready-1440.png`；命令 `ls shots/a.png` 不算",
     "",
-    "越界 shots/../../../state/x.png 与 ../../../../etc/y.png 都不算",
+    "敏感路径 shots/../../../../.ssh/x.png 与 ../../../../../../etc/y.png 都不算",
     "",
     "```",
     "trajectory/in-code-block.png",
@@ -1364,9 +1367,10 @@ test("plain-text messages auto-detect image paths and append thumbnails", () => 
   assert.match(html, /<\/a>，还有 <a class="sv-imgref"/);
   assert.match(html, /\n以及 <a href="https:\/\/x\.com\/a\.png" target="_blank" rel="noopener noreferrer">https:\/\/x\.com\/a\.png<\/a> &lt;script&gt;<div class="sv-gallery" data-layout="row">/);
   assert.deepEqual(thumbsOf(html), [a, `${ROOT}/threads/th-014.d/zoom.png`]);
-  // Quotes keep references but add no thumbnails; non-image text is untouched.
+  // Quotes keep references but add no thumbnails; non-path text and sensitive paths stay untouched.
   assert.doesNotMatch(renderSafeRichText(`引用 ${a}`, { gallery: false }), /sv-gallery/);
-  assert.equal(renderSafeRichText("普通文本 a.png /tmp/x.png 3/4.png"), "普通文本 a.png /tmp/x.png 3/4.png");
+  assert.equal(renderSafeRichText("普通文本 a.png /etc/passwd.png 3/4.png"), "普通文本 a.png /etc/passwd.png 3/4.png");
+  assert.deepEqual(thumbsOf(renderSafeRichText("外部图 /tmp/x.png")), ["/tmp/x.png"]);
 });
 
 test("previews flatten Markdown images", () => {
@@ -4000,7 +4004,7 @@ function loadBoardDOM(extraWindow = {}) {
   return { ...env, container };
 }
 
-test("resolveReportPath takes .md files in the roots only, written the way image paths are", () => {
+test("resolveReportPath takes .md files across readable local paths while blocking sensitive paths", () => {
   const { resolveReportPath, resolveBareReportRef, reportLabel } = require("./super-core.js");
   const r = `${ROOT}/threads/th-008.d/trajectory-and-clean-team-report.md`;
   const base = `${ROOT}/threads/th-008.d`;
@@ -4009,21 +4013,25 @@ test("resolveReportPath takes .md files in the roots only, written the way image
     [`file://${r}`, "", r],
     [`file://localhost${r}`, "", r],
     [`file://${ROOT}/threads/th-008.d/%E6%8A%A5%E5%91%8A.md`, "", `${ROOT}/threads/th-008.d/报告.md`],
+    [`file://${r}#L10-L20`, "", r],
     ["threads/th-008.d/trajectory-and-clean-team-report.md", "", r],
     ["threads/legacy-workers/w-005.md", "", `${ROOT}/threads/legacy-workers/w-005.md`],
     ["context/projects/terminal.md", "", `${ROOT}/context/projects/terminal.md`],
     ["~/super/threads/th-001.d/notes.MD", "", `${ROOT}/threads/th-001.d/notes.MD`],
     [`<${ROOT}/threads/th-1.d/with space.md>`, "", `${ROOT}/threads/th-1.d/with space.md`],
+    // Readable .md files outside super/threads/ now resolve cleanly too.
+    [`${ROOT}/README.md`, "", `${ROOT}/README.md`],
+    ["/tmp/design-doc.md", "", "/tmp/design-doc.md"],
     ["notes.md", base, `${base}/notes.md`],
     ["./notes.md", base, `${base}/notes.md`],
     ["../th-007.d/report.md", base, `${ROOT}/threads/th-007.d/report.md`],
     // Not a report the drawer may open.
     ["notes.md", "", ""],
-    [`${ROOT}/README.md`, "", ""],
-    [`${ROOT}/state/threads.md`, "", ""],
-    [`${ROOT}/threads/../roles/super/AGENTS.md`, "", ""],
+    ["/single.md", "", ""],
     [`${ROOT}/threads`, "", ""],
     ["/etc/notes.md", "", ""],
+    ["/proc/self/notes.md", "", ""],
+    ["/home/alice/.ssh/config.md", "", ""],
     [`${ROOT}/threads/th-008.d/a.png`, "", ""],
     [`${ROOT}/threads/th-008.d/a.mdx`, "", ""],
     [`${ROOT}/threads/th-008.d/a.md.txt`, "", ""],
@@ -4033,7 +4041,7 @@ test("resolveReportPath takes .md files in the roots only, written the way image
     [`file://evil.example${r}`, "", ""],
     [`file://${ROOT}/threads/a.md?x=1`, "", ""],
     [`${ROOT}\\threads\\a.md`, "", ""],
-    ["../../../../etc/x.md", base, ""],
+    ["../../../../../../etc/x.md", base, ""],
     ["", "", ""],
   ]) {
     assert.equal(resolveReportPath(ref, dir), want, `resolveReportPath(${JSON.stringify(ref)}, ${JSON.stringify(dir)})`);
@@ -4078,7 +4086,7 @@ test("report chips never come from fenced code, other folders, web URLs or link 
   const fenced = renderSafeMarkdown(["```", r, `[x](${r})`, "```", "", "~~~md", "see threads/th-008.d/report.md", "~~~"].join("\n"));
   assert.doesNotMatch(fenced, /sv-mdref/);
   assert.match(fenced, /<pre><code>\/home\/alice\/super\/threads\/th-008\.d\/report\.md\n\[x\]/);
-  assert.doesNotMatch(renderSafeMarkdown(`看 /etc/notes.md、${ROOT}/README.md、${ROOT}/state/a.md、docs/x.md 和 notes.md`), /sv-mdref/);
+  assert.doesNotMatch(renderSafeMarkdown(`看 /etc/notes.md、/home/alice/.ssh/x.md、docs/x.md 和 notes.md`), /sv-mdref/);
   const web = renderSafeMarkdown("https://example.com/threads/th-008.d/report.md");
   assert.doesNotMatch(web, /sv-mdref/);
   assert.match(web, /href="https:\/\/example\.com\/threads\/th-008\.d\/report\.md"/);
@@ -12348,48 +12356,64 @@ test("local video, audio, and arbitrary file links render native players & downl
   const glb = `${ROOT}/threads/t126.d/hero.glb`;
   const zip = `${ROOT}/threads/t126.d/导出 包.zip`;
 
-  // 1. Path resolvers: allowed roots pass, out-of-root / .ssh / remote file:// / dirs rejected.
+  // 1. Path resolvers: arbitrary readable local paths pass (outside super/ too!), while sensitive / remote / app-route paths stay blocked.
+  const extVid = "/home/alice/work/out/render-demo/compare_v1.mp4";
+  const extVid2 = "/rc/runs/demo-spike/turn.mp4";
+  const extFile = "/tmp/build-output/model.glb";
   assert.equal(resolveVideoPath(`file://${vid}`), vid);
+  assert.equal(resolveVideoPath(`file://${extVid}`), extVid);
+  assert.equal(resolveVideoPath(extVid2), extVid2);
   assert.equal(resolveVideoPath("threads/t126.d/glb_explorer_actions.mp4"), vid);
   assert.equal(resolveAudioPath(`file://localhost${aud}`), aud);
   assert.equal(resolveLocalFilePath(`file://${ROOT}/threads/t126.d/%E5%AF%BC%E5%87%BA%20%E5%8C%85.zip`), zip);
+  assert.equal(resolveLocalFilePath(`file://${extFile}`), extFile);
+  assert.equal(resolveLocalFilePath(`file://${extFile}#L10-L20`), extFile);
+  assert.equal(resolveLocalFilePath("/terminal"), "");
+  assert.equal(resolveLocalFilePath("/api/threads"), "");
   assert.equal(resolveLocalFilePath(`file:///etc/passwd`), "");
+  assert.equal(resolveLocalFilePath(`file:///proc/self/environ`), "");
   assert.equal(resolveLocalFilePath(`file://${ROOT}/threads/.ssh/id_ed25519`), "");
+  assert.equal(resolveLocalFilePath(`file:///home/alice/.aws/credentials`), "");
   assert.equal(resolveLocalFilePath(`file://evil.example${glb}`), "");
   assert.equal(resolveLocalFilePath(`file://${ROOT}/threads/t126.d/`), "");
   assert.equal(resolveVideoPath(`file://${ROOT}/threads/../../.ssh/x.mp4`), "");
 
-  // 2. Real t126 list + italic Markdown links render video chips, native <video controls>, download buttons, and deduplicate players.
+  // 2. Real t126 + arbitrary non-super/ workspace links render video chips, native <video controls>, download buttons, and deduplicate players.
   const md = [
     `- 主角演练：[glb_explorer_actions.mp4](file://${vid})`,
     `*（原始视频：[glb_explorer_actions.mp4](file://${vid}) 与 [怪物动作](file://${vid2})）*`,
+    `外部项目：[compare_v1.mp4](file://${extVid}) 与 ${extVid2}，模型：[model.glb](file://${extFile})`,
     `音频：[配乐](file://${aud})，模型：[hero.glb](file://${glb})，打包：file://${ROOT}/threads/t126.d/%E5%AF%BC%E5%87%BA%20%E5%8C%85.zip`,
     `![纯视频嵌入](file://${ROOT}/threads/t126.d/demo.webm)`,
-    `危险链接：[passwd](file:///etc/passwd) [ssh](file://${ROOT}/threads/.ssh/id_rsa) [remote](file://evil.example${vid}) [xss](javascript:alert(1))`,
+    `危险链接：[passwd](file:///etc/passwd) [ssh](file://${ROOT}/threads/.ssh/id_rsa) [aws](file:///home/alice/.aws/credentials) [remote](file://evil.example${vid}) [xss](javascript:alert(1))`,
   ].join("\n\n");
   const html = renderSafeMarkdown(md);
 
-  // Video players: glb_explorer_actions.mp4 deduplicated to 1 player, plus vid2 and demo.webm = 3 <video> tags.
+  // Video players: glb_explorer_actions.mp4 deduplicated to 1 player, plus vid2, extVid, extVid2, and demo.webm = 5 <video> tags.
   const videos = [...html.matchAll(/<video\b[^>]*\bsrc="([^"]+)"/g)].map((m) => m[1].replaceAll("&amp;", "&"));
   assert.deepEqual(videos, [
     fileStreamURL(vid),
     fileStreamURL(vid2),
+    fileStreamURL(extVid),
+    fileStreamURL(extVid2),
     fileStreamURL(`${ROOT}/threads/t126.d/demo.webm`),
   ]);
   const escRe = (s) => s.replaceAll("&", "&amp;").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   assert.match(html, /<video class="sv-video-el" controls playsinline preload="metadata" src="\/api\/file\?path=/);
   assert.match(html, new RegExp(`class="sv-media-dl" href="${escRe(fileDownloadURL(vid))}" download="glb_explorer_actions\\.mp4"`));
+  assert.match(html, new RegExp(`class="sv-media-dl" href="${escRe(fileDownloadURL(extVid))}" download="compare_v1\\.mp4"`));
 
   // Audio player rendered with <audio controls> + download button.
   assert.match(html, new RegExp(`<audio class="sv-audio-el" controls preload="metadata" src="${escRe(fileStreamURL(aud))}">`));
 
-  // Arbitrary allowed local files (.glb and bare file:// .zip) render clickable download chips.
+  // Arbitrary readable local files (.glb inside/outside super and bare file:// .zip) render clickable download chips.
+  assert.match(html, new RegExp(`<a class="sv-fileref" href="${escRe(fileDownloadURL(extFile))}" download="model\\.glb"`));
   assert.match(html, new RegExp(`<a class="sv-fileref" href="${escRe(fileDownloadURL(glb))}" download="hero\\.glb"`));
   assert.match(html, new RegExp(`<a class="sv-fileref" href="${escRe(fileDownloadURL(zip))}" download="导出 包\\.zip"`));
 
   // Security: blocked targets never turn into links or media.
-  assert.doesNotMatch(html, /href="[^"]*(?:\/etc\/passwd|\.ssh|evil\.example|javascript:)/i);
-  assert.match(html, /危险链接：passwd ssh remote xss/);
+  assert.doesNotMatch(html, /href="[^"]*(?:\/etc\/passwd|\.ssh|\.aws|evil\.example|javascript:)/i);
+  assert.match(html, /危险链接：passwd ssh aws remote xss/);
 
   // 3. Plain-text rich renderer detects bare video & file:// attachment links too.
   const rich = renderSafeRichText(`视频 ${vid}，模型 file://${glb}，越界 file:///etc/passwd`);

@@ -1445,7 +1445,6 @@ def _thread_header(tid, cfg, title):
     lines = [f"{tid}：{title}"]
     if cfg.get("machine") and not _is_local_machine(cfg["machine"]):
         lines.append(f"远端：{cfg['machine']}:{cfg['cwd']}（经 ssh {cfg['machine']} 操作）")
-    lines.append(f"产出目录：{_tdir(tid)}/")
     return "\n".join(lines)
 
 
@@ -1468,7 +1467,7 @@ def _thread_followup(tid, prompt):
     return text or f"继续推进 {tid}。"
 
 
-RESUME_LOST_NOTE = "（原会话续不上，这是新会话；之前的产出和完整消息记录 messages.json 在产出目录里。）"
+RESUME_LOST_NOTE = "（原会话续不上，这是新会话；之前的完整消息记录保存在该 Thread 历史 messages.json 中。）"
 
 
 SCREEN_TAIL = 15
@@ -1803,7 +1802,7 @@ def _agy_transcript_first_line(conv_id):
         return ""
 
 
-# 首条消息的头一行写明归属；任务正文里可能还会提到别的 Thread，所以头一行/产出目录说了算。
+# 首条消息的头一行写明归属；同时保留旧版「产出目录」正则以兼容历史会话。
 HEADER_TID_RE = re.compile(
     r"(?:你负责 Thread\s+|(?:^|<USER_REQUEST>(?:\r?\n|\\n)))\s*((?:th-|t)\d+)(?=[：:\s]|$)"
     r"|产出目录[：:]\s*\S*?/threads/((?:th-|t)\d+)\.d/",

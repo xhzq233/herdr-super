@@ -147,13 +147,15 @@ func TestSuperImageRejectsUnauthenticatedEscapesAndNonImages(t *testing.T) {
 	pngData := encodeTestImage(t, "png")
 
 	valid := writeTestFile(t, filepath.Join(env.threadsDir, "th-2.d", "ok.png"), pngData)
-	secret := writeTestFile(t, filepath.Join(env.outsideDir, "secret.png"), pngData)
+	externalPNG := writeTestFile(t, filepath.Join(env.outsideDir, "external.png"), pngData)
+	sshDir := filepath.Join(env.outsideDir, ".ssh")
+	sshPNG := writeTestFile(t, filepath.Join(sshDir, "key.png"), pngData)
 	escapeLink := filepath.Join(env.threadsDir, "escape.png")
-	if err := os.Symlink(secret, escapeLink); err != nil {
+	if err := os.Symlink(sshPNG, escapeLink); err != nil {
 		t.Fatal(err)
 	}
 	escapeDir := filepath.Join(env.threadsDir, "linked.d")
-	if err := os.Symlink(env.outsideDir, escapeDir); err != nil {
+	if err := os.Symlink(sshDir, escapeDir); err != nil {
 		t.Fatal(err)
 	}
 	svgScript := []byte(`<svg xmlns="http://www.w3.org/2000/svg" onload="alert(document.cookie)"><script>alert(1)</script></svg>`)
@@ -188,13 +190,15 @@ func TestSuperImageRejectsUnauthenticatedEscapesAndNonImages(t *testing.T) {
 		return rec
 	}
 
-	for _, p := range []string{valid, secret, "/etc/passwd"} {
+	for _, p := range []string{valid, externalPNG, "/etc/passwd"} {
 		if rec := get(p, false); rec.Code != http.StatusUnauthorized || rec.Header().Get("Content-Type") == "image/png" {
 			t.Fatalf("unauthenticated %s status=%d ct=%q", p, rec.Code, rec.Header().Get("Content-Type"))
 		}
 	}
-	if rec := get(valid, true); rec.Code != http.StatusOK {
-		t.Fatalf("valid image status=%d body=%q", rec.Code, rec.Body.String())
+	for _, p := range []string{valid, externalPNG} {
+		if rec := get(p, true); rec.Code != http.StatusOK {
+			t.Fatalf("valid image %s status=%d body=%q", p, rec.Code, rec.Body.String())
+		}
 	}
 
 	expect := func(status int, paths ...string) {
@@ -217,17 +221,22 @@ func TestSuperImageRejectsUnauthenticatedEscapesAndNonImages(t *testing.T) {
 	}
 
 	expect(http.StatusForbidden,
-		secret,
+		sshPNG,
 		escapeLink,
-		filepath.Join(escapeDir, "secret.png"),
-		env.threadsDir+"/../secret/secret.png",
+		filepath.Join(escapeDir, "key.png"),
+		filepath.Join(sshDir, "nonexistent.png"),
+		env.threadsDir+"/../secret/external.png",
 		env.threadsDir+"/./th-2.d/ok.png",
 		"/etc/passwd",
+		"/etc/passwd.png",
+		"/proc/self/environ",
 		"threads/th-2.d/ok.png",
 		"file://"+valid,
+	)
+	expect(http.StatusNotFound,
+		filepath.Join(env.threadsDir, "th-2.d", "missing.png"),
 		filepath.Join(env.outsideDir, "missing.png"),
 	)
-	expect(http.StatusNotFound, filepath.Join(env.threadsDir, "th-2.d", "missing.png"))
 	expect(http.StatusBadRequest, "", env.threadsDir+"/th-2.d/", dirPNG)
 	expect(http.StatusUnsupportedMediaType, svgFile, svgAsPNG, xmlSVGAsPNG, htmlAsPNG, textAsJPG, emptyPNG, pngAsMD, bmpLike)
 	expect(http.StatusRequestEntityTooLarge, huge)
@@ -340,11 +349,22 @@ func TestSuperImageAllowsMediaRootWhileProtectingStateAndReports(t *testing.T) {
 		}
 	}
 
+	// Media, state, and external readable images/reports are all previewable
+	// without directory whitelisting, while non-image types, relative traversal,
+	// and sensitive credential/system paths stay blocked.
+	if rec := get(testImageAPIPath, stateThreadsPNG); rec.Code != http.StatusOK {
+		t.Fatalf("image %q status=%d, want 200", stateThreadsPNG, rec.Code)
+	}
+	if rec := get(testImageAPIPath, escapeLink); rec.Code != http.StatusOK {
+		t.Fatalf("non-sensitive symlink image %q status=%d, want 200", escapeLink, rec.Code)
+	}
+	if rec := get(testImageAPIPath, stateThreadsJSON); rec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("non-image %q status=%d, want 415", stateThreadsJSON, rec.Code)
+	}
 	for _, forbidden := range []string{
-		stateThreadsJSON,
-		stateThreadsPNG,
 		mediaDir + "/../threads.png",
-		escapeLink,
+		"/etc/passwd",
+		filepath.Join(stateDir, ".ssh", "id.png"),
 	} {
 		rec := get(testImageAPIPath, forbidden)
 		if rec.Code != http.StatusForbidden {
@@ -352,14 +372,13 @@ func TestSuperImageAllowsMediaRootWhileProtectingStateAndReports(t *testing.T) {
 		}
 	}
 
-	for _, forbiddenReport := range []string{mediaReport, mediaText} {
-		rec := get(testReportAPIPath, forbiddenReport)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("report %q status=%d, want 403 (body=%q)", forbiddenReport, rec.Code, rec.Body.String())
+	for _, readableReport := range []string{mediaReport, mediaText, threadReport} {
+		if rec := get(testReportAPIPath, readableReport); rec.Code != http.StatusOK {
+			t.Fatalf("report %q status=%d, want 200 (body=%q)", readableReport, rec.Code, rec.Body.String())
 		}
 	}
-	if rec := get(testReportAPIPath, threadReport); rec.Code != http.StatusOK {
-		t.Fatalf("report %q status=%d, want 200 (body=%q)", threadReport, rec.Code, rec.Body.String())
+	if rec := get(testReportAPIPath, filepath.Join(stateDir, ".aws", "credentials")); rec.Code != http.StatusForbidden {
+		t.Fatalf("sensitive report status=%d, want 403", rec.Code)
 	}
 }
 
@@ -823,8 +842,10 @@ func TestSuperFileStreamingAndDownloadSecurity(t *testing.T) {
 	htmlPath := filepath.Join(threadsDir, "evil.html")
 	fakeMP4Path := filepath.Join(threadsDir, "fake.mp4")
 	sshKeyPath := filepath.Join(sshDir, "id_ed25519")
-	outsidePath := filepath.Join(outsideDir, "secret.txt")
+	outsidePath := filepath.Join(outsideDir, "notes.txt")
+	outsideMP4Path := filepath.Join(outsideDir, "compare_v1.mp4")
 	escapeLink := filepath.Join(threadsDir, "escape.mp4")
+	awsPath := filepath.Join(outsideDir, ".aws", "credentials")
 
 	writeTestFile(t, mp4Path, mp4Bytes)
 	writeTestFile(t, mp3Path, mp3Bytes)
@@ -833,8 +854,10 @@ func TestSuperFileStreamingAndDownloadSecurity(t *testing.T) {
 	writeTestFile(t, htmlPath, htmlBytes)
 	writeTestFile(t, fakeMP4Path, htmlBytes)
 	writeTestFile(t, sshKeyPath, []byte("PRIVATE KEY"))
-	writeTestFile(t, outsidePath, []byte("secret"))
-	if err := os.Symlink(outsidePath, escapeLink); err != nil {
+	writeTestFile(t, awsPath, []byte("aws_secret_access_key=xxx"))
+	writeTestFile(t, outsidePath, []byte("external-note"))
+	writeTestFile(t, outsideMP4Path, mp4Bytes)
+	if err := os.Symlink(sshKeyPath, escapeLink); err != nil {
 		t.Fatal(err)
 	}
 
@@ -934,17 +957,28 @@ func TestSuperFileStreamingAndDownloadSecurity(t *testing.T) {
 		}
 	}
 
-	// 6. Security rejections: out-of-root, traversal, symlink escape, .ssh, directory, missing.
+	// 6. Arbitrary readable files outside super/threads/ stream and download cleanly.
+	recOutMP4 := doReq(http.MethodGet, "?path="+url.QueryEscape(outsideMP4Path), true, "bytes=0-15")
+	if recOutMP4.Code != http.StatusPartialContent || recOutMP4.Header().Get("Content-Type") != "video/mp4" {
+		t.Fatalf("outside mp4 range status=%d ct=%q", recOutMP4.Code, recOutMP4.Header().Get("Content-Type"))
+	}
+	recOutTxt := doReq(http.MethodGet, "?path="+url.QueryEscape(outsidePath), true, "")
+	if recOutTxt.Code != http.StatusOK || !strings.HasPrefix(recOutTxt.Header().Get("Content-Disposition"), "attachment") {
+		t.Fatalf("outside txt status=%d cd=%q", recOutTxt.Code, recOutTxt.Header().Get("Content-Disposition"))
+	}
+
+	// 7. Security rejections: sensitive creds/system paths, traversal, symlink to .ssh, directory, missing.
 	for _, tc := range []struct {
 		name   string
 		path   string
 		status int
 	}{
-		{"outside", outsidePath, http.StatusForbidden},
 		{"etc-passwd", "/etc/passwd", http.StatusForbidden},
-		{"traversal", filepath.Join(threadsDir, "..", "..", "state", "threads.json"), http.StatusForbidden},
-		{"symlink-escape", escapeLink, http.StatusForbidden},
+		{"proc-environ", "/proc/self/environ", http.StatusForbidden},
+		{"traversal", threadsDir + "/../../state/threads.json", http.StatusForbidden},
+		{"symlink-to-ssh", escapeLink, http.StatusForbidden},
 		{"ssh-secret", sshKeyPath, http.StatusForbidden},
+		{"aws-secret", awsPath, http.StatusForbidden},
 		{"dir", threadsDir, http.StatusBadRequest},
 		{"missing", filepath.Join(threadsDir, "nope.mp4"), http.StatusNotFound},
 	} {

@@ -344,7 +344,6 @@ class TeamTestBase(unittest.TestCase):
         lines = [f"{tid}：{title}"]
         if machine and machine != "local":
             lines.append(f"远端：{machine}:{cwd or self.proj}（经 ssh {machine} 操作）")
-        lines.append(f"产出目录：{self.super}/threads/{tid}.d/")
         return "\n".join(lines)
 
 
@@ -730,7 +729,7 @@ class TestThreadRun(TeamTestBase):
     def test_first_message_per_kind_and_level(self):
         th = self.thread()
         hint = self.team.RUN_WORKFLOW_HINT
-        expected_head = f"t001：修个 bug\n产出目录：{self.super}/threads/t001.d/"
+        expected_head = "t001：修个 bug"
         for kind in ("agy", "claude"):
             for level in ("deep", "fast"):
                 cfg = {"cwd": self.proj, "machine": "local", "kind": kind, "level": level, "model": "m", "effort": None}
@@ -743,20 +742,20 @@ class TestThreadRun(TeamTestBase):
                         self.assertEqual(msg, f"{expected_head}\n\n修掉它")
                         self.assertNotIn("workflow", msg)
                     for word in ("【Super】", "项目：", "## 看板上下文", "## 任务", "Alice", "线上报错了",
-                                 "子代理", "team job", "t001.md", "th-001.md", "任务文件", "deep", "fast"):
+                                 "子代理", "team job", "t001.md", "th-001.md", "任务文件", "deep", "fast", "产出目录"):
                         self.assertNotIn(word, msg)
         cfg_remote = {"cwd": "/Users/alice/dev/x", "machine": "buildbox", "kind": "claude", "level": "fast", "model": "m", "effort": "high"}
         msg_remote_empty = self.team._thread_first_prompt("t001", cfg_remote, self.thread(title="多行\n标题  x", messages=[]), "")
         self.assertEqual(
             msg_remote_empty,
-            f"t001：多行 标题 x\n远端：buildbox:/Users/alice/dev/x（经 ssh buildbox 操作）\n产出目录：{self.super}/threads/t001.d/",
+            "t001：多行 标题 x\n远端：buildbox:/Users/alice/dev/x（经 ssh buildbox 操作）",
         )
         cfg_remote_agy = {"cwd": "/Users/alice/dev/x", "machine": "buildbox", "kind": "agy", "level": "deep", "model": "m", "effort": None}
         msg_remote_task = self.team._thread_first_prompt("t001", cfg_remote_agy, self.thread(title="多行\n标题  x"), "在远端跑单测")
         self.assertEqual(
             msg_remote_task,
             "\n\n".join([
-                f"t001：多行 标题 x\n远端：buildbox:/Users/alice/dev/x（经 ssh buildbox 操作）\n产出目录：{self.super}/threads/t001.d/",
+                "t001：多行 标题 x\n远端：buildbox:/Users/alice/dev/x（经 ssh buildbox 操作）",
                 hint,
                 "在远端跑单测",
             ]),
@@ -1824,7 +1823,7 @@ class TestThreadAutoResume(TeamTestBase):
         spec_deep = self.fake_agy.launched[-1]
         self.assertEqual(spec_deep["resume_sid"], agy_cid)
         self.assertEqual(spec_deep["model"], "gemini-2.5-pro")
-        head_t002 = f"t002：修个 bug\n产出目录：{self.super}/threads/t002.d/"
+        head_t002 = "t002：修个 bug"
         self.assertEqual(
             spec_deep["prompt"],
             "\n\n".join([head_t002, self.team.RUN_WORKFLOW_HINT, "agy 升档 deep"]),
@@ -1972,7 +1971,7 @@ class TestThreadAutoResume(TeamTestBase):
         self.assertIn("已启动", out_mch)
         self.assertNotIn("--resume", self.fake.started[-1][2])
         self.assertIn(f"远端：buildbox:{self.proj}", self.fake.prompts[-1][1])
-        self.assertIn(f"产出目录：{self.super}/threads/t001.d/", self.fake.prompts[-1][1])
+        self.assertNotIn("产出目录：", self.fake.prompts[-1][1])
 
         # 5) 显式 --fresh
         sid_old = str(uuid.uuid4())

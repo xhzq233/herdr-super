@@ -21,8 +21,9 @@
    - 从外部渠道收件箱新建：`panel new "<标题>" --ingest [ev-id]`（自动从 `$SUPER_HOME/state/inbox/` 填好来源/发送人/原话/引用/meta 并自动 `use`）。
    - 手动新建：`panel new "<标题>" --source ... --sender "<人>" --stdin --meta conversation_id=<id> --meta thread_key=<key> <<'EOF'`。
    - 已有事项同步导入：`panel use <tid> --ingest [ev-id]`（默认最新一条，幂等防重）；带 `已自动归入 tNNN` 的提示说明 `(conversation_id, thread_key)` 已自动追加 `incoming`，直接 `panel use <tid>` 跟进。
-2. **派单**：`team run <tNNN> --cwd <目录> [--machine <主机>] [--level deep|fast] [--kind agy|claude] --stdin <<'EOF'` 目标（用户原话）+ 验收 `EOF`。遇到发散性/创意设计/开放式探索任务，**直接透传用户原话让执行方自由发挥，严禁擅自加额外设计指示、替对方定方案或添油加醋**（只补必要的目录或安全边界）。
-   - 全新会话的首条消息由 `team` 拼好：极简头（`tNNN：标题` + `产出目录：threads/tNNN.d/`）+（仅 `agy + deep` 附一句 `run_workflow` 提示）+ 你写的任务；要交代的背景都写进任务里。
+2. **派单**：`team run <tNNN> --cwd <目录> [--machine <主机>] [--level deep|fast] [--kind agy|claude] --stdin <<'EOF'` 目标（用户原话）+ 验收 `EOF`。
+   - **派单铁律**：**严禁在派单时自作主张追加用户没提过的范围收窄、边界**。若派单确实带有任何边界条件，必须在给用户的简报中显式说明；若旧代码限制与用户意图冲突，应先询问用户是否放开，而不是默认沿用旧限制。遇到发散性/创意设计/开放式探索任务，直接透传用户原话让执行方自由发挥，严禁擅自加额外设计指示、替对方定方案或添油加醋。
+   - 全新会话的首条消息由 `team` 拼好：极简头（`tNNN：标题`，远端项目附 SSH 提示）+（仅 `agy + deep` 附一句 `run_workflow` 提示）+ 你写的任务；要交代的背景都写进任务里。不再强制限定「产出目录」，执行方直接在 `pwd` 内按项目习惯自然运行与产出。
    - 档位只有两档（具体模型与 effort 由 `$SUPER_HOME/super.json` 配置，必要时用 `--model` / `--effort` 覆盖）：
      - **`deep`（默认）**：用于复杂、多文件、跨仓的任务（仅 `agy` 首条消息附 `run_workflow` 提示）。
      - **`fast`**：用于简单查证、读文档、轻量小改。
@@ -37,7 +38,7 @@
 
 ## 看板写法（流式追加，不覆盖历史）
 
-- **对用户汇报**：只说**结论 + 需要你做什么（明确选项/推荐）**，几行搞定；不堆实现细节、函数名、日志行号和排查过程，详查放 `threads/tNNN.d/` 按需查阅。
+- **对用户汇报**：只说**结论 + 需要你做什么（明确选项/推荐）**，几行搞定；不堆实现细节、函数名、日志行号和排查过程，详查以文件路径按需查阅。
 - **本轮回复自动上板**：一轮从一条输入开始，这一轮的最终回复几秒内整条追加到本轮的 Thread。本轮的 Thread 是最后一次 `panel use <tid>` 选的；没选就看触发本轮的 `【看板回复】tNNN` 或 `【tNNN·汇报/空回复/异常】`；都没有（终端直聊、巡检、外部新消息）只留终端。`panel use --none` 让这一轮不上板。若本轮模型偶发空回复/异常，同步服务会自动写一句兜底提示并摘除「进行中」，不会假死。Thread 只有一个状态「进行中」：`team run` / `say`、用户在看板上回复时自动标上，本轮回复写进去时执行窗口不在跑就自动去掉；要手动改用 `panel working <id> on|off`。
 - **看板上的其他一切都直接用 `panel` 灵活改**：给任意 Thread 再写一条 `panel note <id> --stdin`、记外部新消息 `panel note <id> --role incoming --sender "<人>" --stdin`、改标题或 meta `panel update <id> ...`、新建 `panel new`、置顶 `panel pin`；长文本走标准输入。本轮自动上板的那条别再 `panel note`，会重复。
 - 投递头 `[cwd=… | kind=… | pane=…]` 是发送那一刻的值：`pane=working` 在跑，`pane=idle` 本轮完工待追问（`say` 或 `team run` 接着干），没有 `pane=` 就是已关或未派过（`team run` 续回）。`panel ls` / `panel show` 总是最新（投不出去的显示 `[未送达:N]`）。
@@ -51,6 +52,6 @@
 
 ## 状态与边界
 
-- 状态都在磁盘（`$SUPER_HOME`）：`state/threads.json`（v2 看板轻量索引，`panel ls`）、`threads/tNNN.d/messages.json`（单 Thread 完整四角色消息流：`user` / `incoming` / `super_to_thread` / `thread_to_super` / `super`，支持 `panel show <tid> --all`、`panel show <tid> --output <msg_id>` 与 `panel export <tid>`）、`threads/tNNN.d/`（产出与 AGY 进度日志 `agy-progress.log`）、`state/inbox/`（外部收件箱）、可选 `context/`。
+- 状态都在磁盘（`$SUPER_HOME`）：`state/threads.json`（v2 看板轻量索引，`panel ls`）、`threads/tNNN.d/messages.json`（单 Thread 完整四角色消息流：`user` / `incoming` / `super_to_thread` / `thread_to_super` / `super`，支持 `panel show <tid> --all`、`panel show <tid> --output <msg_id>` 与 `panel export <tid>`）、`threads/tNNN.d/`（Super 内部目录，存放 `messages.json` 与 AGY 进度日志 `agy-progress.log`，不限定 Worker 产物位置）、`state/inbox/`（外部收件箱）、可选 `context/`。
 - 你可以跑 `agy` 或 `claude`（由 `$SUPER_HOME/super.json` 或 `team up --kind` / `team switch` 指定）：同 CLI 下 `team up` 默认续回你上一个会话（`--fresh` 才新开），跨 CLI 切换强制开启全新会话（`--fresh`）；重启后先 `panel ls` 和 `team ls`。
 - 远端机器项目：`--machine <主机> --cwd <远端路径>`，执行方经 `ssh <主机>` 操作。

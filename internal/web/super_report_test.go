@@ -293,12 +293,13 @@ func TestSuperReportSavePathSymlinkBinaryAndSizeSecurity(t *testing.T) {
 	if err := os.WriteFile(realFile, []byte("real content\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	outsideFile := filepath.Join(env.outsideDir, "secret.md")
-	if err := os.WriteFile(outsideFile, []byte("secret\n"), 0o600); err != nil {
+	outsideFile := filepath.Join(env.outsideDir, "workspace-note.md")
+	if err := os.WriteFile(outsideFile, []byte("workspace note\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	sshFile := writeTestFile(t, filepath.Join(env.outsideDir, ".ssh", "config"), []byte("Host demo\n"))
 	escapeLink := filepath.Join(env.threadsDir, "escape.md")
-	if err := os.Symlink(outsideFile, escapeLink); err != nil {
+	if err := os.Symlink(sshFile, escapeLink); err != nil {
 		t.Fatal(err)
 	}
 	internalLink := filepath.Join(env.threadsDir, "internal-link.md")
@@ -346,14 +347,38 @@ func TestSuperReportSavePathSymlinkBinaryAndSizeSecurity(t *testing.T) {
 		}
 	}
 
+	// Non-sensitive files outside super/threads/ are readable and editable directly.
+	outGet := getSuperReportJSON(t, env.srv, env.cookie, outsideFile)
+	if outGet.Code != http.StatusOK {
+		t.Fatalf("GET outsideFile status=%d body=%s", outGet.Code, outGet.Body.String())
+	}
+	var outFetched struct {
+		Path     string `json:"path"`
+		Writable bool   `json:"writable"`
+		Version  string `json:"version"`
+	}
+	_ = json.Unmarshal(outGet.Body.Bytes(), &outFetched)
+	if !outFetched.Writable {
+		t.Fatalf("outsideFile should be writable: %+v", outFetched)
+	}
+	outPut := putSuperReportJSON(t, env.srv, env.cookie, map[string]any{
+		"path":    outFetched.Path,
+		"content": "updated workspace note\n",
+		"version": outFetched.Version,
+	}, testOrigin, "same-origin", "application/json")
+	if outPut.Code != http.StatusOK {
+		t.Fatalf("PUT outsideFile status=%d body=%s", outPut.Code, outPut.Body.String())
+	}
+
 	for _, badPath := range []string{
-		outsideFile,
+		sshFile,
 		escapeLink,
-		env.threadsDir + "/../secret/secret.md",
+		env.threadsDir + "/../secret/workspace-note.md",
 		env.threadsDir + "/./real.d/report.md",
 		"/etc/passwd",
+		"/proc/self/environ",
 		"threads/real.d/report.md",
-		filepath.Join(env.outsideDir, "nonexistent.md"),
+		filepath.Join(env.outsideDir, ".ssh", "nonexistent.md"),
 	} {
 		p := putSuperReportJSON(t, env.srv, env.cookie, map[string]any{
 			"path":    badPath,
@@ -439,8 +464,11 @@ func TestSuperReportSavePathSymlinkBinaryAndSizeSecurity(t *testing.T) {
 	if b, _ := os.ReadFile(realFile); string(b) != "real content\n" {
 		t.Fatalf("realFile altered: %q", string(b))
 	}
-	if b, _ := os.ReadFile(outsideFile); string(b) != "secret\n" {
-		t.Fatalf("outsideFile altered: %q", string(b))
+	if b, _ := os.ReadFile(outsideFile); string(b) != "updated workspace note\n" {
+		t.Fatalf("outsideFile unexpected content: %q", string(b))
+	}
+	if b, _ := os.ReadFile(sshFile); string(b) != "Host demo\n" {
+		t.Fatalf("sshFile altered: %q", string(b))
 	}
 	if lst, err := os.Lstat(internalLink); err != nil || lst.Mode()&os.ModeSymlink == 0 {
 		t.Fatalf("internalLink no longer a symlink: %v %v", lst, err)
