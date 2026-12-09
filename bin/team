@@ -29,11 +29,10 @@ Thread（tNNN，兼容旧 th-NNN）是唯一的任务单元：看板条目用 bi
         若上一轮仍在后台跑：参数变了或 --replace/--fresh 会发 SIGTERM 停止旧进程后重启，否则提示等待完工。
       - claude：起名为 tNNN 的轻量热窗 PTY pane，配合异步 Stop Hook 自动记录 thread_to_super 并通知 Super；
         pane 已在跑且参数未变时直接把新任务原文投递，参数变了或 --replace/--fresh 才换窗。
-      同一 CLI/cwd/machine 且未传 --fresh 时自动以 --resume 续回原上下文，并按新配置重新拼接前缀（极简头 + 仅
-      agy+deep 的 run_workflow 提示）后投递；仅 --fresh、跨 CLI/cwd/machine 或续不上时清掉旧会话开全新会话。
+      同一 CLI/cwd/machine 且未传 --fresh 时自动以 --resume 续回原上下文，并按新配置重新拼接极简头后投递；仅 --fresh、跨 CLI/cwd/machine 或续不上时清掉旧会话开全新会话。
       档位只有两档（可在 $SUPER_HOME/super.json 覆盖）：
-        deep（默认）  复杂/多文件/跨仓；只有 agy 的首条消息附一句 run_workflow 提示
-        fast          轻量查证、小改动；首条消息不加任何策略话
+        deep（默认）  复杂/多文件/跨仓
+        fast          轻量查证、小改动
       旧的 std 自动按 deep。
 
   team say <tNNN> <消息> | --stdin           向该 Thread 追问（原文，不拼首条头）并记 super_to_thread，标为进行中；
@@ -111,7 +110,9 @@ SESSION_CAPTURE_POLL = float(os.environ.get("TEAM_SESSION_CAPTURE_POLL", "0.2"))
 JOB_DEFAULT_MODEL = str(CFG.get("job_default_model") or "gemini-2.5-flash")
 LEVELS = _normalize_levels(CFG.get("levels"))
 DEFAULT_LEVEL = "deep"
-RUN_WORKFLOW_HINT = str(CFG.get("run_workflow_hint") or "")
+# 向后兼容读取旧 super.json 中的 run_workflow_hint 字段（不再拼接到 Worker 首条消息）。
+_LEGACY_RUN_WORKFLOW_HINT = str(CFG.get("run_workflow_hint") or "")
+RUN_WORKFLOW_HINT = ""
 LEVEL_ALIASES = {"std": "deep"}
 REPORT_KINDS = ["progress", "waiting", "ready", "blocked", "failed", "dropped"]
 URGENT = {"waiting", "ready", "blocked", "failed"}
@@ -1449,10 +1450,8 @@ def _thread_header(tid, cfg, title):
 
 
 def _thread_first_prompt(tid, cfg, th, prompt, note=""):
-    """新窗或 --resume 续接后的首条消息：极简头 + （仅 agy+deep）一句 run_workflow 提示 + 任务正文。"""
+    """新窗或 --resume 续接后的首条消息：极简头 + 任务正文。"""
     parts = [_thread_header(tid, cfg, th.get("title", ""))]
-    if cfg["kind"] == "agy" and cfg["level"] == "deep" and RUN_WORKFLOW_HINT:
-        parts.append(RUN_WORKFLOW_HINT)
     if note:
         parts.append(note)
     task = (prompt or "").strip()

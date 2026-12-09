@@ -34,7 +34,6 @@
     }
   },
   "job_default_model": "gemini-2.5-flash",
-  "run_workflow_hint": "遇到多文件、跨仓或可并行的任务，先读 run-workflow skill，用 run_workflow（Dynamic workflow）编排；单点小改直接做。",
   "context_files": [
     "context/README.md",
     "context/projects/README.md",

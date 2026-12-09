@@ -442,14 +442,14 @@ class TestThreadRun(TeamTestBase):
         self.assertTrue(os.path.isdir(spec["role_dir"]))
         self.assertTrue(os.path.isfile(os.path.join(spec["role_dir"], "AGENTS.md")))
         self.assertEqual(spec["prompt"], "\n\n".join([
-            self.header(), self.team.RUN_WORKFLOW_HINT,
+            self.header(),
             "按日志定位根因\n验收：复现并修复",
         ]))
         self.assertEqual(spec["fallback_prompt"], "\n\n".join([
-            self.header(), self.team.RUN_WORKFLOW_HINT, self.team.RESUME_LOST_NOTE,
+            self.header(), self.team.RESUME_LOST_NOTE,
             "按日志定位根因\n验收：复现并修复",
         ]))
-        for forbidden in ("t001.md", "th-001.md", "【Super】", "项目：", "## 看板上下文", "## 任务"):
+        for forbidden in ("t001.md", "th-001.md", "【Super】", "项目：", "## 看板上下文", "## 任务", "run_workflow"):
             self.assertNotIn(forbidden, spec["prompt"])
 
         th = self.store()["t001"]
@@ -728,19 +728,14 @@ class TestThreadRun(TeamTestBase):
 
     def test_first_message_per_kind_and_level(self):
         th = self.thread()
-        hint = self.team.RUN_WORKFLOW_HINT
         expected_head = "t001：修个 bug"
         for kind in ("agy", "claude"):
             for level in ("deep", "fast"):
                 cfg = {"cwd": self.proj, "machine": "local", "kind": kind, "level": level, "model": "m", "effort": None}
                 msg = self.team._thread_first_prompt("t001", cfg, th, "  修掉它\n")
                 with self.subTest(kind=kind, level=level):
-                    if (kind, level) == ("agy", "deep"):
-                        self.assertEqual(msg, f"{expected_head}\n\n{hint}\n\n修掉它")
-                        self.assertEqual(msg.count("workflow"), hint.count("workflow"))
-                    else:
-                        self.assertEqual(msg, f"{expected_head}\n\n修掉它")
-                        self.assertNotIn("workflow", msg)
+                    self.assertEqual(msg, f"{expected_head}\n\n修掉它")
+                    self.assertNotIn("workflow", msg)
                     for word in ("【Super】", "项目：", "## 看板上下文", "## 任务", "Alice", "线上报错了",
                                  "子代理", "team job", "t001.md", "th-001.md", "任务文件", "deep", "fast", "产出目录"):
                         self.assertNotIn(word, msg)
@@ -756,7 +751,6 @@ class TestThreadRun(TeamTestBase):
             msg_remote_task,
             "\n\n".join([
                 "t001：多行 标题 x\n远端：buildbox:/Users/alice/dev/x（经 ssh buildbox 操作）",
-                hint,
                 "在远端跑单测",
             ]),
         )
@@ -1674,7 +1668,7 @@ class TestThreadAutoResume(TeamTestBase):
         self.assertTrue(spec2["allow_resume_fallback"])
         self.assertEqual(
             spec2["prompt"],
-            "\n\n".join([self.header(), self.team.RUN_WORKFLOW_HINT, "顺便看下内存曲线"]),
+            "\n\n".join([self.header(), "顺便看下内存曲线"]),
         )
 
     def test_close_backfills_missing_session_id_for_claude_pty(self):
@@ -1707,7 +1701,7 @@ class TestThreadAutoResume(TeamTestBase):
         self.assertEqual(spec["resume_sid"], "")
         self.assertFalse(spec["allow_resume_fallback"])
         self.assertEqual(spec["prompt"], "\n\n".join([
-            self.header(), self.team.RUN_WORKFLOW_HINT, self.team.RESUME_LOST_NOTE, "继续排查",
+            self.header(), self.team.RESUME_LOST_NOTE, "继续排查",
         ]))
         new_cid = self.store()["t001"]["meta"]["session_id"]
         self.assertNotEqual(new_cid, stale_cid)
@@ -1826,9 +1820,9 @@ class TestThreadAutoResume(TeamTestBase):
         head_t002 = "t002：修个 bug"
         self.assertEqual(
             spec_deep["prompt"],
-            "\n\n".join([head_t002, self.team.RUN_WORKFLOW_HINT, "agy 升档 deep"]),
+            "\n\n".join([head_t002, "agy 升档 deep"]),
         )
-        self.assertIn(self.team.RUN_WORKFLOW_HINT, spec_deep["prompt"])
+        self.assertNotIn("run_workflow", spec_deep["prompt"])
 
         # After finish, team say sends pure text with --resume (no Turn 1 header)
         self.fake_agy.mark_finished("t002")
@@ -1836,7 +1830,7 @@ class TestThreadAutoResume(TeamTestBase):
         self.assertEqual(self.fake_agy.launched[-1]["prompt"], "say 原文")
         self.assertEqual(self.fake_agy.launched[-1]["resume_sid"], agy_cid)
 
-        # Running AGY deep -> fast stops old process, resumes with fast model & no RUN_WORKFLOW_HINT
+        # Running AGY deep -> fast stops old process, resumes with fast model & no run_workflow hint
         out_agy_fast, _ = self.quiet(self.team.thread_run, "t002", level="fast", prompt="agy 降档 fast")
         self.assertIn("已替换旧进程（level/model 变了）", out_agy_fast)
         self.assertIn("已续接", out_agy_fast)

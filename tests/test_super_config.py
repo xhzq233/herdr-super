@@ -85,6 +85,7 @@ class TestSuperConfig(unittest.TestCase):
             json.dump(
                 {
                     "local_machine": "workstation",
+                    "run_workflow_hint": "legacy custom hint should remain harmless",
                     "levels": {"fast": {"agy": ["gemini-2.5-flash-lite", None]}},
                     "board": {"extra_context_keys": ["ticket_id"]},
                     "inbox": {"max_events": 50, "legacy_dirs": ["state/old-inbox"]},
