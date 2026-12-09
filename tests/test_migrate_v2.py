@@ -576,12 +576,12 @@ class TestCutoverV2Script(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.ws, "threads", "t002.d", "messages.json")))
         self.assertTrue(os.path.isfile(self.t003_mp))
 
-        # Verify roles were freshly re-rendered (super includes local overlay, worker rendered)
+        # Verify roles were freshly re-rendered (super includes local overlay; no worker AGENTS.md rendered)
         new_super_prompt = _read_text(self.old_rendered_super)
         self.assertIn("# Staging Local Rule", new_super_prompt)
         self.assertNotEqual(new_super_prompt.encode("utf-8"), self.orig_rendered_bytes)
         new_worker_prompt = os.path.join(self.ws, "jobs", "rendered", "roles", "worker", "AGENTS.md")
-        self.assertTrue(os.path.isfile(new_worker_prompt))
+        self.assertFalse(os.path.exists(new_worker_prompt))
 
         # User artifacts and historical reports untouched
         self.assertEqual(_read_bytes(self.reports_md), orig_reports)

@@ -13,7 +13,7 @@ This directory stores private workspace context (project catalog, host topology,
     "context/infra/README.md"
   ]
   ```
-- 每次 `team` 渲染角色指令（`$SUPER_HOME/jobs/rendered/roles/<role>/AGENTS.md`）时，引擎会解析 `context_files` 中的条目（支持相对 `$SUPER_HOME` 路径、绝对路径与 `~` 展开），仅保留**磁盘上实际存在**的文件，去重后自动追加为 `## Workspace Context 入口` 列表。
+- 每次 `team` 渲染 Super 角色指令（`$SUPER_HOME/jobs/rendered/roles/super/AGENTS.md`）时，引擎会解析 `context_files` 中的条目（支持相对 `$SUPER_HOME` 路径、绝对路径与 `~` 展开），仅保留**磁盘上实际存在**的文件，去重后自动追加为 `## Workspace Context 入口` 列表。
 - 如需增加自定义文档，直接把路径加入 `super.json` 的 `context_files`；如需彻底关闭自动注入，将其设为 `[]`。
 
 ## 推荐结构 / Recommended Layout

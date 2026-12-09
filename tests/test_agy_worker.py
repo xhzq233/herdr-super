@@ -692,6 +692,7 @@ class TestAgyWorkerRunner(unittest.TestCase):
         argv = invocations[0]["argv"]
         self.assertEqual(argv[-2:], ["-p", spec["prompt"]])
         self.assertNotIn("--effort", argv)
+        self.assertNotIn("--add-dir", argv)
         self.assertEqual(invocations[0]["cwd"], self.proj)
 
         # Verify final threads.json meta

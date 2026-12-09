@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | **代码位置** | `bin/`、`scripts/`、`roles/` 与私有数据混在同一目录 | 通用引擎代码独立在 `$ENGINE_DIR`（如 `~/dev/herdr-super`），可随时升级或分享 |
 | **运行态数据** | `$HOME/super/{state,threads,jobs,context}/` | **完全留在原位** `$HOME/super/`（作为私有 `$SUPER_HOME`） |
-| **个性化配置** | 硬编码在 `bin/team`、`bin/panel` 与 `service` 文件中 | 集中到 `$HOME/super/super.json` 与 `roles/*/AGENTS.local.md` |
+| **个性化配置** | 硬编码在 `bin/team`、`bin/panel` 与 `service` 文件中 | 集中到 `$HOME/super/super.json` 与 `roles/super/AGENTS.local.md` |
 | **旧路径兼容** | 外部 cron / statusline / hook 直接调 `$HOME/super/bin/*` | 由薄 exec wrapper 自动注入 `SUPER_HOME` 并委托给 `$ENGINE_DIR` |
 | **Web 看板** | 内嵌在旧反代网关 / 上游 Web 终端中 | 独立零依赖 Go 二进制 `herdr-super-web`（兼容别名 `super-web`），支持独立运行、内置 `/terminal` 或挂在反代之后 |
 
@@ -23,13 +23,13 @@
 │  Engine 仓 ($ENGINE_DIR, e.g. ~/dev/herdr-super)         │
 │    bin/{team,panel,panel-deliver,super-web}              │
 │    scripts/{super-trajectory-sync.py,claude-stop-hook.py}│
-│    roles/{super,worker}/AGENTS.md   (通用基线)            │
+│    roles/super/AGENTS.md            (Super 通用基线)      │
 └──────────────────────────▲───────────────────────────────┘
                            │ 薄 exec wrapper (自动注入 SUPER_HOME)
 ┌──────────────────────────┴───────────────────────────────┐
 │  私有 Workspace ($SUPER_HOME, 保留原 $HOME/super 不动)    │
 │    super.json                       (本机/模型/会话配置)  │
-│    roles/{super,worker}/AGENTS.local.md (私有规则叠加)   │
+│    roles/super/AGENTS.local.md      (Super 私有规则叠加) │
 │    state/threads.json · threads/tNNN.d/ · context/ · jobs/│
 └──────────────────────────────────────────────────────────┘
 ```
@@ -83,8 +83,7 @@ make build
 
 1. **提取私有提示词到 `AGENTS.local.md`**
    - 将你原 `$HOME/super/roles/super/AGENTS.md` 中的个人规则（如项目表路径、远端 `<ssh-host>` 约定、外部渠道纪律）整理到 `$HOME/super/roles/super/AGENTS.local.md`。
-   - 如有 Worker 补充约定，写入 `$HOME/super/roles/worker/AGENTS.local.md`。
-   - **注意叠加优先级**：若工作区仍保留旧的 `$HOME/super/roles/<role>/AGENTS.md`，引擎会优先用它覆盖 Engine 仓的通用基线。建议拆分完私有段后将旧 `AGENTS.md` 归档或移除，以便后续同步享用 Engine 仓的通用基线更新（再自动叠加你的 `AGENTS.local.md`）。
+   - **注意叠加优先级**：若工作区仍保留旧的 `$HOME/super/roles/super/AGENTS.md`，引擎会优先用它覆盖 Engine 仓的通用基线。建议拆分完私有段后将旧 `AGENTS.md` 归档或移除，以便后续同步享用 Engine 仓的通用基线更新（再自动叠加你的 `AGENTS.local.md`）。
 
 2. **核对 `$HOME/super/super.json`**（`--apply` 会在文件不存在时从 `super.example.json` 自动生成，已有则保留）：
    - `local_machine`：填你原来在 `threads.json` meta 里使用的本机名（保持已有 Thread 的本地/远端判定一致）。
@@ -223,7 +222,7 @@ location /_super/ {
 | **存储结构** | `state/threads.json` 内嵌全部 `threads[].messages` | `state/threads.json`（`version: 2`）仅存轻量 Thread 索引与缓存统计（`msg_count`、`total_msg_count`、`unread_count`、`first_unread_id`、`latest_msg_id`、`preview`、`pending_count`、`failed_count`、`has_draft`），零内嵌 `messages`；全量消息独立存于 `threads/<tid>.d/messages.json`（`version: 1`，独立 `.lock` 原子写，严格按 `threads.json.lock` → `messages.json.lock` 顺序加锁） |
 | **四角色消息模型** | 仅可见消息 + `reports.md` 文本追加 | 统一记录在 `messages.json`：对话可见角色 `user` / `incoming`（输入）与 `super`（Super 回复），叠加内部编排角色 `super_to_thread`（Super 派单/追问）与 `thread_to_super`（Thread 汇报输出）；短回报（`< 5` 非空行且 `≤ 1200` 字）直接内联给 Super，长回报推送 `panel show <tid> --output [m-id]`。历史 `reports.md` / `last-report.md` 只读保留在磁盘不动 |
 | **记录导出** | 无统一导出 | CLI 提供 `panel export <tid> [--format md\|json] [--scope all\|visible] [--output <path>]`；`herdr-super-web` 后端保留 `/api/threads/{id}/export` 导出接口，看板界面支持切换「仅对话 / 全部记录」 |
-| **AGY Worker 执行** | 交互式 PTY pane + 抓屏/轮询 | `lib/agy_worker.py` 改为无头 `agy --output-format stream-json --dangerously-skip-permissions [--add-dir ...] [--resume <cid>] [--model ...] [--effort ...] -p <prompt>`：实时写入 `agy-progress.log` / `agy-worker.json`（`team peek` / `team ls` / `team watch` 可见），首条 `init` 即持久化 `conversation_id` 供续聊，完结原子写入 `thread_to_super` 并自动退出（0 残留内存）。Claude Worker 与交互式 Super pane 保持不变 |
+| **AGY Worker 执行** | 交互式 PTY pane + 抓屏/轮询 | `lib/agy_worker.py` 改为无头 `agy --output-format stream-json --dangerously-skip-permissions [--resume <cid>] [--model ...] [--effort ...] -p <prompt>`：实时写入 `agy-progress.log` / `agy-worker.json`（`team peek` / `team ls` / `team watch` 可见），首条 `init` 即持久化 `conversation_id` 供续聊，完结原子写入 `thread_to_super` 并自动退出（0 残留内存）。Worker 只读取目标项目 `cwd` 本身的 `AGENTS.md`，不再注入 `worker/AGENTS.md`。Claude Worker 与交互式 Super pane 保持不变 |
 
 ### 2. 一键原子切换（`scripts/cutover-v2.sh`）
 
@@ -259,7 +258,7 @@ rm -rf /tmp/super-staging
 2. 优雅停止相关用户服务；
 3. 在 `$SUPER_HOME/.v2-backup-<YYYYMMDD-HHMMSS>/` 创建完整备份（完整拷贝 `state/`、`jobs/rendered/`、已有 `messages.json`，并在 `manifest.json` 记录新建 `messages.json` 的 Thread 清单）；
 4. 执行幂等迁移与全量校验：`python3 scripts/migrate-v2-messages.py --super-home "$SUPER_HOME" --apply --verify`；
-5. 通过 `super_config.prepare_role_dir` 重渲染 `jobs/rendered/roles/{super,worker}/AGENTS.md`；
+5. 通过 `super_config.prepare_role_dir` 重渲染 `jobs/rendered/roles/super/AGENTS.md`；
 6. 校验（或配合 `--build` 编译）`bin/herdr-super-web`；
 7. 启动服务并执行健康检查（服务存活、`bin/panel ls`、可选 `--health-url` 探测 `/api/counts`）。
 

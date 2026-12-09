@@ -386,7 +386,7 @@ class TestLevels(TeamTestBase):
             r("agy", "turbo")
         self.assertEqual(self.team.JOB_DEFAULT_MODEL, "gemini-2.5-flash")
 
-    def test_start_passes_model_effort_rendered_roles_and_dynamic_hooks(self):
+    def test_start_passes_model_effort_and_dynamic_hooks_without_worker_agents(self):
         self.quiet(self.team.start, "worker-claude", "t001", "w9:p1", "lbl", "opus", "max")
         name, kind, args = self.fake.started[-1]
         self.assertEqual(kind, "claude")
@@ -397,10 +397,8 @@ class TestLevels(TeamTestBase):
         self.assertEqual(args[disallowed_idx + 1], "AskUserQuestion,EnterPlanMode")
         self.assertTrue(args[disallowed_idx + 2].startswith("-"),
                         "variadic --disallowedTools must be followed by a flag so it cannot swallow positional args")
-        self.assertIn("--append-system-prompt-file", args)
-        prompt_file = args[args.index("--append-system-prompt-file") + 1]
-        self.assertTrue(prompt_file.endswith(os.path.join("jobs", "rendered", "roles", "worker", "AGENTS.md")))
-        self.assertTrue(os.path.isfile(prompt_file))
+        self.assertNotIn("--append-system-prompt-file", args)
+        self.assertNotIn("--add-dir", args)
         self.assertIn("--settings", args)
         hooks_path = args[args.index("--settings") + 1]
         self.assertTrue(hooks_path.endswith(os.path.join("jobs", "claude-hooks.json")))
@@ -411,7 +409,8 @@ class TestLevels(TeamTestBase):
         self.assertNotIn("--effort", args)
         self.assertNotIn("--settings", args)
         self.assertNotIn("--disallowedTools", args)
-        self.assertIn(os.path.join(self.super, "jobs", "rendered", "roles", "worker"), args)
+        self.assertNotIn("--add-dir", args)
+        self.assertFalse(os.path.exists(os.path.join(self.super, "jobs", "rendered", "roles", "worker")))
 
 
 class TestThreadRun(TeamTestBase):
@@ -439,8 +438,9 @@ class TestThreadRun(TeamTestBase):
         self.assertEqual(spec["effort"], "")
         self.assertEqual(spec["resume_sid"], "")
         self.assertFalse(spec["allow_resume_fallback"])
-        self.assertTrue(os.path.isdir(spec["role_dir"]))
-        self.assertTrue(os.path.isfile(os.path.join(spec["role_dir"], "AGENTS.md")))
+        self.assertNotIn("role_dir", spec)
+        self.assertNotIn("super_home", spec)
+        self.assertFalse(os.path.exists(os.path.join(self.super, "jobs", "rendered", "roles", "worker")))
         self.assertEqual(spec["prompt"], "\n\n".join([
             self.header(),
             "按日志定位根因\n验收：复现并修复",
@@ -2090,7 +2090,12 @@ class TestSuperUp(TeamTestBase):
         wkind, _, wargs = t._profile("worker-claude")
         self.assertEqual(wkind, "claude")
         self.assertEqual(wargs[wargs.index("--disallowedTools") + 1], "AskUserQuestion,EnterPlanMode")
-        self.assertFalse(os.path.exists(os.path.join(self.super, "jobs", "rendered", "roles", "worker", ".agents", "hooks.json")))
+        self.assertNotIn("--append-system-prompt-file", wargs)
+        self.assertNotIn("--add-dir", wargs)
+        self.assertTrue(wargs[wargs.index("--settings") + 1].endswith(os.path.join("jobs", "claude-hooks.json")))
+        wagy_kind, _, wagy_args = t._profile("worker")
+        self.assertEqual((wagy_kind, wagy_args), ("agy", ["--dangerously-skip-permissions"]))
+        self.assertFalse(os.path.exists(os.path.join(self.super, "jobs", "rendered", "roles", "worker")))
 
         code, _, err = self.main("up", "--kind", "bogus")
         self.assertEqual(code, 2)
@@ -2578,7 +2583,7 @@ class TestTeamInitAndContext(TeamTestBase):
         self.assertIn("[create file] context/projects/README.md", out)
         self.assertIn("[create file] context/infra/README.md", out)
         self.assertIn("[create file] roles/super/AGENTS.local.md", out)
-        self.assertIn("[create file] roles/worker/AGENTS.local.md", out)
+        self.assertNotIn("roles/worker/AGENTS.local.md", out)
         self.assertIn("完成：", out)
 
         # Edit a file and re-run init -> never overwrites and prints skip checklist
@@ -2625,32 +2630,33 @@ class TestTeamInitAndContext(TeamTestBase):
         for p in (ctx_readme, ctx_projects, ctx_infra):
             self.assertIn(f"- `{p}`", super_md)
 
-        # 2) worker (agy) profile
+        # 2) worker profiles inject NO AGENTS.md and NO --add-dir
         _, _, worker_args = self.team._profile("worker")
-        worker_dir = worker_args[worker_args.index("--add-dir") + 1]
-        worker_md = read(os.path.join(worker_dir, "AGENTS.md"))
-        self.assertIn("## Workspace Context 入口", worker_md)
-        for p in (ctx_readme, ctx_projects, ctx_infra):
-            self.assertIn(f"- `{p}`", worker_md)
+        self.assertNotIn("--add-dir", worker_args)
+        self.assertFalse(os.path.exists(os.path.join(self.super, "jobs", "rendered", "roles", "worker")))
 
-        # 3) worker-claude profile picks up custom context_files from super.json
+        # 3) super-claude profile picks up custom context_files from super.json; worker-claude does not
         extra_ctx = os.path.join(self.super, "context", "custom-guide.md")
         with open(extra_ctx, "w", encoding="utf-8") as fh:
             fh.write("# Custom Guide\n")
         with open(os.path.join(self.super, "super.json"), "w", encoding="utf-8") as fh:
             json.dump({"context_files": ["context/custom-guide.md"]}, fh)
 
-        _, _, claude_args = self.team._profile("worker-claude")
+        _, _, claude_args = self.team._profile("super", kind="claude")
         claude_prompt_file = claude_args[claude_args.index("--append-system-prompt-file") + 1]
         claude_md = read(claude_prompt_file)
         self.assertIn("## Workspace Context 入口", claude_md)
         self.assertIn(f"- `{extra_ctx}`", claude_md)
         self.assertNotIn(f"- `{ctx_infra}`", claude_md)
 
+        _, _, worker_claude_args = self.team._profile("worker-claude")
+        self.assertNotIn("--append-system-prompt-file", worker_claude_args)
+        self.assertNotIn("--add-dir", worker_claude_args)
+
         # 4) Explicit empty context_files removes the section
         with open(os.path.join(self.super, "super.json"), "w", encoding="utf-8") as fh:
             json.dump({"context_files": []}, fh)
-        _, _, claude_args2 = self.team._profile("worker-claude")
+        _, _, claude_args2 = self.team._profile("super", kind="claude")
         claude_md2 = read(claude_args2[claude_args2.index("--append-system-prompt-file") + 1])
         self.assertNotIn("## Workspace Context 入口", claude_md2)
 

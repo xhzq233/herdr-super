@@ -5,7 +5,7 @@ Thread（tNNN，兼容旧 th-NNN）是唯一的任务单元：看板条目用 bi
 
   team init [dir]
       初始化 Workspace 目录（默认 $SUPER_HOME 或 ~/super）：创建目录树，复制 super.json、
-      .gitignore、context/ 模板与 roles/*/AGENTS.local.md 模板；已有文件绝不覆盖（无需运行 herdr）。
+      .gitignore、context/ 模板与 roles/super/AGENTS.local.md 模板；已有文件绝不覆盖（无需运行 herdr）。
 
   team up [--kind agy|claude] [--model 模型] [--effort 档位] [--fresh] [--replace] [--json]
       起 Super（agent 名默认 super，支持 agy / claude）。已经在且未传 --replace 时不会重起，只记下它当前的会话。
@@ -205,19 +205,13 @@ def _profile(role, kind=None):
         base_extra = list(scfg.get("extra_args") or ["--dangerously-skip-permissions"])
         return ("agy", model, [*base_extra, "--add-dir", role_dir])
     if role == "worker":
-        role_dir = super_config.prepare_role_dir("worker", super_home=SUPER, engine_dir=ENGINE_DIR)
-        return ("agy", LEVELS["deep"]["agy"][0], [
-            "--dangerously-skip-permissions", "--add-dir", role_dir, "--add-dir", SUPER,
-        ])
+        return ("agy", LEVELS["deep"]["agy"][0], ["--dangerously-skip-permissions"])
     if role == "worker-claude":
-        role_dir = super_config.prepare_role_dir("worker", super_home=SUPER, engine_dir=ENGINE_DIR)
         hooks_path = super_config.prepare_claude_hooks(super_home=SUPER, engine_dir=ENGINE_DIR)
         return ("claude", LEVELS["deep"]["claude"][0], [
             "--permission-mode", "bypassPermissions",
             "--disallowedTools", CLAUDE_DISALLOWED_TOOLS,
-            "--append-system-prompt-file", os.path.join(role_dir, "AGENTS.md"),
             "--settings", hooks_path,
-            "--add-dir", SUPER,
         ])
     raise KeyError(f"Unknown profile role: {role!r}")
 
@@ -2228,7 +2222,6 @@ def _launch_agy_headless_turn(
         working=True,
         touch=touch,
     )
-    role_dir = super_config.prepare_role_dir("worker", super_home=SUPER, engine_dir=ENGINE_DIR)
     spec = {
         "tid": tid,
         "run_id": run_id,
@@ -2242,8 +2235,6 @@ def _launch_agy_headless_turn(
         "level": level,
         "model": model,
         "effort": effort or "",
-        "role_dir": role_dir,
-        "super_home": SUPER,
         "agy_bin": agy_worker.agy_bin_path(),
         "resume_sid": saved_sid if can_resume else "",
         "allow_resume_fallback": bool(can_resume),
@@ -3202,7 +3193,7 @@ def main():
                             metavar="{init,up,switch,run,say,report,close,ls,ask,job,peek,watch,down}")
     ini = sub.add_parser(
         "init",
-        help="初始化 Workspace 目录、super.json、context/ 模板与 AGENTS.local.md 模板（不覆盖已有文件）",
+        help="初始化 Workspace 目录、super.json、context/ 模板与 Super AGENTS.local.md 模板（不覆盖已有文件）",
     )
     ini.add_argument(
         "dir",

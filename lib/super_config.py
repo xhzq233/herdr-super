@@ -38,7 +38,6 @@ WORKSPACE_DIRS: tuple[str, ...] = (
     "context/infra",
     "roles",
     "roles/super",
-    "roles/worker",
 )
 
 DEFAULT_CONFIG: dict[str, Any] = {

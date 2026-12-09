@@ -10,11 +10,11 @@ Lifecycle per turn:
    module detached (`start_new_session=True`).
 2. Runner launches:
      agy --output-format stream-json --dangerously-skip-permissions
-         [--add-dir <role_dir>] [--add-dir <super_home>]
          [--resume <cid>] [--model <model>] [--effort <effort>]
          -p <prompt>
-   strictly keeping `-p <prompt>` last and omitting `--effort` when `--model`
-   already carries an effort suffix (`-low|-medium|-high|-xhigh|-max`).
+   strictly keeping `-p <prompt>` last, omitting `--effort` when `--model`
+   already carries an effort suffix (`-low|-medium|-high|-xhigh|-max`), and
+   never passing `--add-dir` so the worker loads only its target `cwd`.
 3. First `init` event immediately persists `conversation_id` -> `meta.session_id`.
 4. `step_update` events stream readable progress into `threads/<tid>.d/agy-progress.log`
    and `threads/<tid>.d/agy-worker.json` (for `team peek` / `team ls` / `team watch`).
@@ -454,8 +454,6 @@ def _run_single_attempt(
         model=spec.get("model"),
         effort=spec.get("effort"),
         resume_sid=resume_sid,
-        role_dir=spec.get("role_dir"),
-        super_home=spec.get("super_home"),
     )
 
     mode_label = f"resume={resume_sid[:8]}" if resume_sid else "fresh"

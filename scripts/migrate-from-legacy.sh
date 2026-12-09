@@ -461,7 +461,7 @@ fi
 
 # Inspect untouched runtime assets
 log_info "In-place assets that will remain UNTOUCHED:"
-for keep in state/threads.json threads context jobs team.jsonl roles/super/AGENTS.local.md roles/worker/AGENTS.local.md; do
+for keep in state/threads.json threads context jobs team.jsonl roles/super/AGENTS.local.md; do
   if [[ -e "${LEGACY_HOME}/${keep}" ]]; then
     printf '  [keep]    %s/%s\n' "${LEGACY_HOME}" "${keep}"
   else
@@ -520,13 +520,11 @@ if [[ "${#SERVICE_SPECS[@]}" -gt 0 ]]; then
   done
 fi
 
-# Check legacy AGENTS.md prompt layering hint
-for role in super worker; do
-  if [[ -f "${LEGACY_HOME}/roles/${role}/AGENTS.md" && ! -f "${LEGACY_HOME}/roles/${role}/AGENTS.local.md" ]]; then
-    log_warn "Found ${LEGACY_HOME}/roles/${role}/AGENTS.md without AGENTS.local.md."
-    log_warn "Keep your private rules in ${LEGACY_HOME}/roles/${role}/AGENTS.local.md so the Engine's generic roles/${role}/AGENTS.md overlays cleanly."
-  fi
-done
+# Check legacy Super AGENTS.md prompt layering hint
+if [[ -f "${LEGACY_HOME}/roles/super/AGENTS.md" && ! -f "${LEGACY_HOME}/roles/super/AGENTS.local.md" ]]; then
+  log_warn "Found ${LEGACY_HOME}/roles/super/AGENTS.md without AGENTS.local.md."
+  log_warn "Keep your private rules in ${LEGACY_HOME}/roles/super/AGENTS.local.md so the Engine's generic roles/super/AGENTS.md overlays cleanly."
+fi
 
 if [[ "${MODE}" == "dry-run" ]]; then
   cat <<EOF
@@ -568,8 +566,7 @@ mkdir -p \
   "${LEGACY_HOME}/state/media" \
   "${LEGACY_HOME}/threads/uploads" \
   "${LEGACY_HOME}/jobs" \
-  "${LEGACY_HOME}/roles/super" \
-  "${LEGACY_HOME}/roles/worker"
+  "${LEGACY_HOME}/roles/super"
 
 # 3. Generate super.json if absent
 if [[ "${CREATED_SUPER_JSON}" -eq 1 ]]; then
@@ -643,9 +640,8 @@ Required review & manual activation steps:
   1. Edit ${TARGET_CFG} to match your machine name, herdr session, models, and
      any custom board/inbox keys (e.g. local_machine, herdr_session, super, levels,
      board.extra_context_keys, board.extra_image_roots, inbox.legacy_dirs).
-  2. Move any private prompt rules into:
+  2. Move any private Super prompt rules into:
        ${LEGACY_HOME}/roles/super/AGENTS.local.md
-       ${LEGACY_HOME}/roles/worker/AGENTS.local.md
   3. Verify CLI wrappers against your existing board (read-only):
        ${LEGACY_HOME}/bin/panel ls
        ${LEGACY_HOME}/bin/team ls

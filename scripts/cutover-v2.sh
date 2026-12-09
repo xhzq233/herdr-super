@@ -423,7 +423,7 @@ engine_dir, super_home = sys.argv[1:3]
 sys.path.insert(0, engine_dir)
 from lib import super_config
 
-for role in ("super", "worker"):
+for role in ("super",):
     out_dir = super_config.prepare_role_dir(role, super_home=super_home, engine_dir=engine_dir)
     print(f"[cutover] Rendered role '{role}' -> {os.path.join(out_dir, 'AGENTS.md')}")
 PY
@@ -809,7 +809,7 @@ if [[ "${MODE}" == "dry-run" ]]; then
   "${PYTHON_BIN}" "${MIGRATE_SCRIPT}" --super-home "${SUPER_HOME_DIR}" --dry-run
   echo
   log_step "Role re-render targets (via super_config.prepare_role_dir):"
-  for role in super worker; do
+  for role in super; do
     target_role="${SUPER_HOME_DIR}/jobs/rendered/roles/${role}/AGENTS.md"
     local_overlay="${SUPER_HOME_DIR}/roles/${role}/AGENTS.local.md"
     if [[ -f "${local_overlay}" ]]; then
@@ -870,7 +870,7 @@ BACKUP_CREATED=1
 log_step "Running v2 message migration + verification..."
 "${PYTHON_BIN}" "${MIGRATE_SCRIPT}" --super-home "${SUPER_HOME_DIR}" --apply --verify
 
-# 6. Re-render super and worker role prompts
+# 6. Re-render super role prompt
 log_step "Re-rendering role prompts into ${SUPER_HOME_DIR}/jobs/rendered/roles/..."
 render_roles
 

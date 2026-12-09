@@ -307,7 +307,6 @@ class TestSuperConfig(unittest.TestCase):
             "context/infra/README.md",
             "context/projects/README.md",
             "roles/super/AGENTS.local.md",
-            "roles/worker/AGENTS.local.md",
             "super.json",
         ]
         self.assertEqual(res1["created_files"], expected_files)

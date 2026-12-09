@@ -313,7 +313,6 @@ WORKSPACE_DIRS=(
   "${SUPER_HOME_DIR}/context/infra"
   "${SUPER_HOME_DIR}/roles"
   "${SUPER_HOME_DIR}/roles/super"
-  "${SUPER_HOME_DIR}/roles/worker"
 )
 
 for d in "${WORKSPACE_DIRS[@]}"; do
@@ -423,7 +422,6 @@ Next steps:
        ${SUPER_HOME_DIR}/context/projects/README.md
        ${SUPER_HOME_DIR}/context/infra/README.md
        ${SUPER_HOME_DIR}/roles/super/AGENTS.local.md
-       ${SUPER_HOME_DIR}/roles/worker/AGENTS.local.md
   3. Export SUPER_HOME in your shell profile (optional if using default ~/super):
        export SUPER_HOME="${SUPER_HOME_DIR}"
        export PATH="${LINK_BIN_DIR}:\$PATH"
