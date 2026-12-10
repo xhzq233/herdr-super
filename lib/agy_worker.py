@@ -75,6 +75,41 @@ def agy_bin_path(override: str | None = None) -> str:
     return str(override or os.environ.get("SUPER_AGY_BIN") or "agy").strip() or "agy"
 
 
+def pi_bin_path(override: str | None = None) -> str:
+    return str(override or os.environ.get("SUPER_PI_BIN") or "pi").strip() or "pi"
+
+
+def build_pi_print_cmd(
+    prompt: str,
+    *,
+    pi_bin: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+    resume_sid: str | None = None,
+    extra_args: list[str] | None = None,
+) -> list[str]:
+    """Build `pi` headless JSON-stream argv (`pi --mode json --approve ... -p <prompt>`)."""
+    cmd = [
+        pi_bin_path(pi_bin),
+        "--mode",
+        "json",
+        "--approve",
+    ]
+    if extra_args:
+        cmd += [str(a) for a in extra_args if str(a)]
+    sid = str(resume_sid or "").strip()
+    if sid:
+        cmd += ["--session-id", sid]
+    norm_model = str(model or "").strip()
+    if norm_model:
+        cmd += ["--model", norm_model]
+    norm_effort = str(effort or "").strip()
+    if norm_effort:
+        cmd += ["--thinking", norm_effort]
+    cmd += ["-p", str(prompt or "")]
+    return cmd
+
+
 def build_agy_print_cmd(
     prompt: str,
     *,
@@ -397,9 +432,11 @@ def _record_completion(
             "last_active": stamp_sec,
             "last_report": f"{kind} · {stamp_min} · {first_line}",
         }
+        cli_kind = str(spec.get("cli_kind") or "agy").strip().lower()
+        runner_name = "pi-headless" if cli_kind == "pi" else "agy-headless"
         if conversation_id:
             meta_patch["session_id"] = conversation_id
-            meta_patch["session_kind"] = "agy"
+            meta_patch["session_kind"] = cli_kind
             if spec.get("cwd"):
                 meta_patch["session_cwd"] = str(spec["cwd"])
         thread_store.apply_meta(th, meta_patch)
@@ -419,14 +456,14 @@ def _record_completion(
 
     spool_event = {
         "version": 1,
-        "source": "agy-headless",
+        "source": runner_name,
         "already_recorded": True,
         "tid": tid,
         "run_id": run_id,
         "msg_id": msg_id,
         "kind": kind,
         "body_short": body_short,
-        "key": f"w:agy-headless|{tid}|{run_id or int(time.time())}|{msg_id}",
+        "key": f"w:{runner_name}|{tid}|{run_id or int(time.time())}|{msg_id}",
         "ts": time.time(),
     }
     _write_spool_notification(events_dir, spool_event)
@@ -448,13 +485,24 @@ def _run_single_attempt(
     run_id = str(spec.get("run_id") or "")
     threads_file = str(spec["threads_file"])
     pane_cwd = str(spec.get("pane_cwd") or spec.get("cwd") or os.getcwd())
-    cmd = build_agy_print_cmd(
-        prompt,
-        agy_bin=spec.get("agy_bin"),
-        model=spec.get("model"),
-        effort=spec.get("effort"),
-        resume_sid=resume_sid,
-    )
+    cli_kind = str(spec.get("cli_kind") or "agy").strip().lower()
+    if cli_kind == "pi":
+        cmd = build_pi_print_cmd(
+            prompt,
+            pi_bin=spec.get("pi_bin"),
+            model=spec.get("model"),
+            effort=spec.get("effort"),
+            resume_sid=resume_sid,
+        )
+    else:
+        cmd = build_agy_print_cmd(
+            prompt,
+            agy_bin=spec.get("agy_bin"),
+            model=spec.get("model"),
+            effort=spec.get("effort"),
+            resume_sid=resume_sid,
+        )
+    attempt_started = time.time()
 
     mode_label = f"resume={resume_sid[:8]}" if resume_sid else "fresh"
     _append_progress(
@@ -495,6 +543,9 @@ def _run_single_attempt(
     conv_id = str(resume_sid or "").strip()
     result_obj: dict[str, Any] | None = None
     delta_buf: list[str] = []
+    pi_last_text = ""
+    pi_error = ""
+    pi_turns = 0
 
     def _flush_delta() -> None:
         if not delta_buf:
@@ -522,6 +573,97 @@ def _run_single_attempt(
                 _append_progress(progress_path, f"[{_stamp_hms()}] raw: {line[:240]}")
                 continue
             if not isinstance(ev, dict):
+                continue
+            if cli_kind == "pi":
+                ptype = ev.get("type")
+                if ptype == "session":
+                    got_init = True
+                    init_sid = str(ev.get("id") or "").strip().lower()
+                    if init_sid:
+                        conv_id = init_sid
+                    state["status"] = "running"
+                    state["init_received"] = True
+                    state["conversation_id"] = conv_id
+                    _write_json_atomic(state_path, state)
+                    _append_progress(
+                        progress_path,
+                        f"[{_stamp_hms()}] init sid={conv_id[:8] if conv_id else '-'} model={state.get('model') or ''}",
+                    )
+                    if conv_id:
+                        patch = {
+                            "session_id": conv_id,
+                            "session_kind": "pi",
+                            "last_active": now_s,
+                        }
+                        if spec.get("cwd"):
+                            patch["session_cwd"] = str(spec["cwd"])
+                        _update_board_meta_fenced(threads_file, tid, run_id, patch)
+                elif ptype == "tool_execution_start":
+                    tname = str(ev.get("toolName") or "tool")
+                    state["step_count"] = int(state.get("step_count") or 0) + 1
+                    state["last_step_type"] = "tool"
+                    state["last_tool"] = tname
+                    brief = _brief_params(ev.get("args"))
+                    _append_progress(
+                        progress_path,
+                        f"[{_stamp_hms()}] step {state['step_count']} TOOL START {tname}"
+                        + (f" ({brief})" if brief else ""),
+                    )
+                    _write_json_atomic(state_path, state)
+                elif ptype == "tool_execution_end":
+                    tname = str(ev.get("toolName") or state.get("last_tool") or "tool")
+                    dur_ms = ev.get("durationMs")
+                    dur_s = f" ({dur_ms / 1000.0:.1f}s)" if isinstance(dur_ms, (int, float)) else ""
+                    _append_progress(
+                        progress_path,
+                        f"[{_stamp_hms()}] step {state.get('step_count', 0)} TOOL DONE  {tname}{dur_s}",
+                    )
+                    _write_json_atomic(state_path, state)
+                elif ptype == "message_end":
+                    msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+                    if msg.get("role") == "assistant":
+                        pi_turns += 1
+                        if isinstance(msg.get("usage"), dict):
+                            state["usage"] = msg["usage"]
+                        if msg.get("stopReason") == "error" or msg.get("errorMessage"):
+                            pi_error = str(msg.get("errorMessage") or msg.get("stopReason") or "error")
+                        content = msg.get("content")
+                        parts: list[str] = []
+                        if isinstance(content, str) and content.strip():
+                            parts.append(content.strip())
+                        elif isinstance(content, list):
+                            for blk in content:
+                                if isinstance(blk, dict) and blk.get("type") == "text":
+                                    txt = blk.get("text")
+                                    if isinstance(txt, str) and txt.strip():
+                                        parts.append(txt.strip())
+                        if parts:
+                            pi_last_text = "\n\n".join(parts)
+                            preview = " ".join(pi_last_text.splitlines())
+                            if len(preview) > 200:
+                                preview = preview[:200] + "…"
+                            _append_progress(progress_path, f"[{_stamp_hms()}] response: {preview}")
+                        _write_json_atomic(state_path, state)
+                elif ptype == "agent_end":
+                    msgs = ev.get("messages") if isinstance(ev.get("messages"), list) else []
+                    for msg in reversed(msgs):
+                        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                            continue
+                        if msg.get("stopReason") == "error" or msg.get("errorMessage"):
+                            pi_error = str(msg.get("errorMessage") or msg.get("stopReason") or pi_error)
+                        content = msg.get("content")
+                        parts = []
+                        if isinstance(content, str) and content.strip():
+                            parts.append(content.strip())
+                        elif isinstance(content, list):
+                            for blk in content:
+                                if isinstance(blk, dict) and blk.get("type") == "text":
+                                    txt = blk.get("text")
+                                    if isinstance(txt, str) and txt.strip():
+                                        parts.append(txt.strip())
+                        if parts:
+                            pi_last_text = "\n\n".join(parts)
+                            break
                 continue
             etype = ev.get("event")
             if etype == "init":
@@ -620,6 +762,24 @@ def _run_single_attempt(
     if stderr_text:
         _append_progress(progress_path, f"[{_stamp_hms()}] stderr: {stderr_text[:400]}")
 
+    if cli_kind == "pi" and result_obj is None:
+        dur_sec = max(0.0, time.time() - attempt_started)
+        ok = (rc == 0 and not pi_error)
+        result_obj = {
+            "status": "SUCCESS" if ok else "ERROR",
+            "response": pi_last_text,
+            "conversation_id": conv_id,
+            "duration_seconds": dur_sec,
+            "num_turns": pi_turns,
+            "usage": state.get("usage"),
+            "error": pi_error or (stderr_text if rc != 0 else ""),
+        }
+        _append_progress(
+            progress_path,
+            f"[{_stamp_hms()}] result status={result_obj['status']} {dur_sec:.1f}s turns={pi_turns}"
+            + (f" err={result_obj['error'][:160]}" if result_obj["error"] else ""),
+        )
+
     return {
         "exit_code": rc,
         "got_init": got_init,
@@ -683,12 +843,15 @@ def run_worker_from_spec(spec_path: str) -> int:
         "exit_code": None,
         "error": "",
     }
+    cli_kind = str(spec.get("cli_kind") or "agy").strip().lower()
+    runner_name = "pi-headless" if cli_kind == "pi" else "agy-headless"
+    state["runner"] = runner_name
     _write_json_atomic(state_path, state)
     _update_board_meta_fenced(
         threads_file,
         tid,
         run_id,
-        {"worker_pid": pid, "worker_pid_token": pid_token, "runner": "agy-headless"},
+        {"worker_pid": pid, "worker_pid_token": pid_token, "runner": runner_name},
         require_working=True,
     )
 
@@ -868,8 +1031,9 @@ def format_peek_output(
     model = state.get("model") or (meta or {}).get("model") or "-"
     last_tool = state.get("last_tool") or "-"
     steps = state.get("step_count", 0)
+    runner_label = (meta or {}).get("runner") or state.get("runner") or "agy-headless"
     header = (
-        f"[{tid} · agy-headless] status={status} alive={'yes' if alive else 'no'} "
+        f"[{tid} · {runner_label}] status={status} alive={'yes' if alive else 'no'} "
         f"pid={pid} sid={str(cid)[:8]} model={model} steps={steps} last_tool={last_tool}"
     )
     log_path = worker_progress_path(tid, threads_dir)

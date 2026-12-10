@@ -1023,6 +1023,92 @@ class TestAgyWorkerRunner(unittest.TestCase):
         self.assertEqual(self.read_thread("t001")["meta"]["run_state"], "ended")
         self.assertEqual(len(self.read_spool_events()), 2)  # suppressed on cancel!
 
+    def test_pi_headless_worker_cmd_and_run_lifecycle(self):
+        cmd = agy_worker.build_pi_print_cmd(
+            "check status",
+            pi_bin="/usr/bin/pi",
+            model="provider/fast-model",
+            effort="low",
+            resume_sid="11111111-2222-3333-4444-555555555555",
+        )
+        self.assertEqual(
+            cmd,
+            [
+                "/usr/bin/pi",
+                "--mode",
+                "json",
+                "--approve",
+                "--session-id",
+                "11111111-2222-3333-4444-555555555555",
+                "--model",
+                "provider/fast-model",
+                "--thinking",
+                "low",
+                "-p",
+                "check status",
+            ],
+        )
+
+        fake_pi = os.path.join(self.root, "fake-pi.py")
+        sid = "99999999-8888-7777-6666-555555555555"
+        with open(fake_pi, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                f"print(json.dumps({{'type': 'session', 'id': '{sid}', 'cwd': '/tmp'}}), flush=True)\n"
+                "print(json.dumps({'type': 'tool_execution_start', 'toolName': 'bash', 'args': {'command': 'echo hi'}}), flush=True)\n"
+                "print(json.dumps({'type': 'tool_execution_end', 'toolName': 'bash', 'durationMs': 12}), flush=True)\n"
+                "print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Pi worker 完成'}], 'stopReason': 'stop'}}), flush=True)\n"
+                "print(json.dumps({'type': 'agent_end', 'messages': [{'role': 'assistant', 'content': [{'type': 'text', 'text': 'Pi worker 完成'}]}]}), flush=True)\n"
+            )
+        os.chmod(fake_pi, 0o755)
+
+        spec_path = os.path.join(self.threads_dir, "t001.d", "pi-run.json")
+        os.makedirs(os.path.dirname(spec_path), exist_ok=True)
+        with open(spec_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "tid": "t001",
+                    "run_id": "run-pi-1",
+                    "action": "run",
+                    "cli_kind": "pi",
+                    "threads_file": self.threads_file,
+                    "threads_dir": self.threads_dir,
+                    "events_dir": self.events_dir,
+                    "cwd": self.root,
+                    "pane_cwd": self.root,
+                    "machine": "local",
+                    "level": "fast",
+                    "model": "provider/fast-model",
+                    "effort": "low",
+                    "pi_bin": fake_pi,
+                    "resume_sid": "",
+                    "allow_resume_fallback": False,
+                    "prompt": "跑一下检查",
+                    "fallback_prompt": "跑一下检查",
+                },
+                fh,
+            )
+
+        self.seed_working_thread("t001", run_id="run-pi-1", extra_meta={"runner": "pi-headless"})
+        rc = agy_worker.run_worker_from_spec(spec_path)
+        self.assertEqual(rc, 0)
+
+        th = self.read_thread("t001")
+        self.assertEqual(th["meta"]["run_state"], "idle")
+        self.assertEqual(th["meta"]["session_id"], sid)
+        self.assertEqual(th["meta"]["session_kind"], "pi")
+        self.assertEqual(th["meta"]["runner"], "pi-headless")
+
+        spools = self.read_spool_events()
+        self.assertEqual(len(spools), 1)
+        self.assertEqual(spools[0]["source"], "pi-headless")
+        self.assertIn("Pi worker 完成", spools[0]["body_short"])
+
+        peek_out = agy_worker.format_peek_output("t001", self.threads_dir, meta=th["meta"])
+        self.assertIn("[t001 · pi-headless]", peek_out)
+        self.assertIn("TOOL START bash", peek_out)
+
 
 if __name__ == "__main__":
     unittest.main()

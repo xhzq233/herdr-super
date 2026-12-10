@@ -107,6 +107,11 @@ AGY_HOME = super_config.agy_home()
 CLAUDE_HOME = super_config.claude_home()
 PI_HOME = super_config.pi_home()
 SUPER_KINDS = ("agy", "claude", "pi")
+WORKER_KINDS = ("agy", "claude", "pi")
+HEADLESS_KINDS = ("agy", "pi")
+HEADLESS_RUNNERS = ("agy-headless", "pi-headless")
+_RAW_DEFAULT_WORKER_KIND = str(CFG.get("default_worker_kind") or "agy").strip().lower()
+DEFAULT_WORKER_KIND = _RAW_DEFAULT_WORKER_KIND if _RAW_DEFAULT_WORKER_KIND in WORKER_KINDS else "agy"
 SESSION_CAPTURE_WAIT = float(os.environ.get("TEAM_SESSION_CAPTURE_WAIT", "3.0"))
 SESSION_CAPTURE_POLL = float(os.environ.get("TEAM_SESSION_CAPTURE_POLL", "0.2"))
 JOB_DEFAULT_MODEL = str(CFG.get("job_default_model") or "gemini-2.5-flash")
@@ -1253,8 +1258,12 @@ def resolve_level(kind="agy", level=None, model=None, effort=None):
     if level not in LEVELS:
         sys.exit(f"level 只能是：{' / '.join(LEVELS)}")
     if kind not in LEVELS[level]:
-        sys.exit(f"kind 只能是：{' / '.join(LEVELS[level])}")
-    default_model, default_effort = LEVELS[level][kind]
+        if kind == "pi":
+            default_model, default_effort = ("gemini-2.5-pro", None)
+        else:
+            sys.exit(f"kind 只能是：{' / '.join(LEVELS[level])}")
+    else:
+        default_model, default_effort = LEVELS[level][kind]
     resolved_effort = (str(effort).strip() or None) if effort is not None else default_effort
     return level, model or default_model, resolved_effort
 
@@ -1426,7 +1435,9 @@ def _record_dispatch_and_update(tid, text, msg_meta, *, meta_patch=None, working
     return th, msg
 
 
-def _update_agy_post_start_fenced(tid, run_id, *, pid=None, pid_token="", init_cid="", cwd="", finished=False):
+def _update_agy_post_start_fenced(
+    tid, run_id, *, pid=None, pid_token="", init_cid="", cwd="", finished=False, session_kind="agy"
+):
     """启动后按 run_id 围栏补写 worker_pid / session_id，不覆盖已结束或已换轮的状态。"""
     p = _panel()
     path = p.threads_file_path()
@@ -1448,7 +1459,7 @@ def _update_agy_post_start_fenced(tid, run_id, *, pid=None, pid_token="", init_c
         norm_cid = str(init_cid or "").strip().lower()
         if norm_cid and meta.get("session_id") != norm_cid:
             patch["session_id"] = norm_cid
-            patch["session_kind"] = "agy"
+            patch["session_kind"] = str(session_kind or "agy")
             if cwd:
                 patch["session_cwd"] = cwd
         if patch:
@@ -2252,15 +2263,17 @@ def _launch_agy_headless_turn(
     level = cfg["level"]
     model = cfg["model"]
     effort = cfg["effort"]
+    cli_kind = str(cfg.get("kind") or "agy").strip().lower()
+    runner_name = "pi-headless" if cli_kind == "pi" else "agy-headless"
 
     session_patch = (
-        {"session_id": saved_sid, "session_kind": "agy", "session_cwd": cwd}
+        {"session_id": saved_sid, "session_kind": cli_kind, "session_cwd": cwd}
         if can_resume
         else {"session_id": None, "session_kind": None, "session_cwd": None}
     )
     meta_patch = {
         **cfg,
-        "runner": "agy-headless",
+        "runner": runner_name,
         "run_id": run_id,
         "pane": None,
         "pane_id": None,
@@ -2272,7 +2285,7 @@ def _launch_agy_headless_turn(
     }
     msg_meta = _build_dispatch_msg_meta(
         action,
-        "agy",
+        cli_kind,
         level,
         model,
         effort,
@@ -2294,6 +2307,7 @@ def _launch_agy_headless_turn(
         "tid": tid,
         "run_id": run_id,
         "action": action,
+        "cli_kind": cli_kind,
         "threads_file": _panel().threads_file_path(),
         "threads_dir": THREADS_DIR,
         "events_dir": _events_dir(),
@@ -2304,6 +2318,7 @@ def _launch_agy_headless_turn(
         "model": model,
         "effort": effort or "",
         "agy_bin": agy_worker.agy_bin_path(),
+        "pi_bin": agy_worker.pi_bin_path(),
         "resume_sid": saved_sid if can_resume else "",
         "allow_resume_fallback": bool(can_resume),
         "prompt": prompt_to_send,
@@ -2333,6 +2348,7 @@ def _launch_agy_headless_turn(
         init_cid=init_cid,
         cwd=cwd,
         finished=finished,
+        session_kind=cli_kind,
     )
     sid = init_cid or (saved_sid.lower() if can_resume else "")
     actually_resumed = bool(can_resume and (not init_cid or init_cid == saved_sid.lower()))
@@ -2347,9 +2363,9 @@ def thread_run(tid, cwd=None, machine=None, level=None, kind=None, model=None, e
     bmeta = _thread_meta(th)
     raw_kind, raw_level, raw_model, raw_effort = kind, level, model, effort
     prev_kind = bmeta.get("kind")
-    kind = raw_kind or prev_kind or "agy"
-    if kind not in ("agy", "claude"):
-        sys.exit("kind 只能是 agy / claude")
+    kind = raw_kind or prev_kind or DEFAULT_WORKER_KIND
+    if kind not in WORKER_KINDS:
+        sys.exit("kind 只能是 agy / claude / pi")
     prev_level_raw = bmeta.get("level")
     prev_level = LEVEL_ALIASES.get(str(prev_level_raw).lower(), str(prev_level_raw).lower()) if prev_level_raw else None
     req_level_raw = raw_level or prev_level_raw
@@ -2409,8 +2425,8 @@ def thread_run(tid, cwd=None, machine=None, level=None, kind=None, model=None, e
     changed = bool(changed_fields)
     pane_cwd = cwd if local else _tdir(tid)
 
-    # ------------------------------------------------------------ AGY headless worker
-    if kind == "agy":
+    # ------------------------------------------------------------ AGY / Pi headless worker
+    if kind in HEADLESS_KINDS:
         live = _live_agents_safe()
         pane_name = _live_pane_name(tid, bmeta, live)
         if pane_name is not None:
@@ -2441,11 +2457,11 @@ def thread_run(tid, cwd=None, machine=None, level=None, kind=None, model=None, e
         can_resume = (
             not fresh
             and bool(saved_sid)
-            and saved_kind == "agy"
+            and saved_kind == kind
             and saved_cwd == cwd
             and saved_machine == machine
         )
-        if can_resume and _local_session_missing("agy", saved_sid):
+        if can_resume and _local_session_missing(kind, saved_sid):
             sys.stderr.write(f"{tid} 旧会话 {saved_sid[:8]} 本地文件不存在，已自动降级为新会话\n")
             update_board_thread(tid, {"session_id": None, "session_kind": None, "session_cwd": None}, touch=False)
             note = RESUME_LOST_NOTE
@@ -2470,10 +2486,10 @@ def thread_run(tid, cwd=None, machine=None, level=None, kind=None, model=None, e
             touch=True,
         )
         if actually_resumed:
-            print(f"{tid} 已续接（agy/{level} · {model} · resume {sid[:8]} · pid={pid}）")
+            print(f"{tid} 已续接（{kind}/{level} · {model} · resume {sid[:8]} · pid={pid}）")
         else:
             print(
-                f"{tid} 已启动（agy/{level} · {model}{' · ' + effort if effort else ''}"
+                f"{tid} 已启动（{kind}/{level} · {model}{' · ' + effort if effort else ''}"
                 f"{' · sid ' + sid[:8] if sid else ''} · pid={pid}）"
             )
         return
@@ -2637,11 +2653,20 @@ def thread_say(tid, text):
         bmeta = _thread_meta(th)
     except (OSError, ValueError):
         pass
-    is_agy_hint = bmeta.get("kind") == "agy" or bmeta.get("runner") == "agy-headless"
-    live = _live_agents_safe() if is_agy_hint else live_agents()
+    is_headless_hint = (
+        bmeta.get("kind") in HEADLESS_KINDS
+        or bmeta.get("runner") in HEADLESS_RUNNERS
+    )
+    live = _live_agents_safe() if is_headless_hint else live_agents()
     pane_name = _live_pane_name(tid, bmeta, live)
 
-    if is_agy_hint and not pane_name:
+    if is_headless_hint and not pane_name:
+        headless_kind = (
+            "pi"
+            if (bmeta.get("kind") == "pi" or bmeta.get("runner") == "pi-headless")
+            else "agy"
+        )
+        runner_name = f"{headless_kind}-headless"
         cwd = bmeta.get("cwd")
         if not cwd:
             sys.exit(f"{tid} 还没绑项目目录（先 team run {tid}）")
@@ -2657,8 +2682,8 @@ def thread_say(tid, text):
         raw_level = bmeta.get("level") or DEFAULT_LEVEL
         saved_model = bmeta.get("model")
         saved_effort = (bmeta.get("effort") or "") if ("model" in bmeta or "effort" in bmeta) else None
-        level, model, effort = resolve_level("agy", raw_level, saved_model, saved_effort)
-        cfg = {"cwd": cwd, "machine": machine, "kind": "agy", "level": level, "model": model, "effort": effort}
+        level, model, effort = resolve_level(headless_kind, raw_level, saved_model, saved_effort)
+        cfg = {"cwd": cwd, "machine": machine, "kind": headless_kind, "level": level, "model": model, "effort": effort}
         os.makedirs(_tdir(tid), exist_ok=True)
         pane_cwd = cwd if local else _tdir(tid)
 
@@ -2669,10 +2694,10 @@ def thread_say(tid, text):
             saved_cwd = os.path.abspath(os.path.expanduser(saved_cwd))
         can_resume = (
             bool(saved_sid)
-            and (not saved_kind or saved_kind == "agy")
+            and (not saved_kind or saved_kind == headless_kind)
             and (not saved_cwd or saved_cwd == cwd)
         )
-        if can_resume and _local_session_missing("agy", saved_sid):
+        if can_resume and _local_session_missing(headless_kind, saved_sid):
             sys.stderr.write(f"{tid} 旧会话 {saved_sid[:8]} 本地文件不存在，已自动降级为新会话\n")
             saved_sid = ""
             can_resume = False
@@ -2706,7 +2731,7 @@ def thread_say(tid, text):
             run_patch=run_patch,
             touch=False,
         )
-        print(f"已投递给 {tid}（agy-headless · pid={pid}）")
+        print(f"已投递给 {tid}（{runner_name} · pid={pid}）")
         return
 
     if not pane_name:
@@ -2981,9 +3006,10 @@ def _watch_one(rid, pane, rec, live, stale_min, started_at=None):
     """[(问题, 复核)]：复核为 stopped / blocked 的要等二次采样确认，None 直接算。"""
     issues = []
     now_ts = time.time()
-    if rec.get("runner") == "agy-headless":
+    if rec.get("runner") in HEADLESS_RUNNERS:
+        runner_label = str(rec.get("runner") or "agy-headless").replace("-", " ")
         if rec.get("run_state") == "idle":
-            return []  # AGY headless 本轮完结自动退出：正常状态
+            return []  # headless 本轮完结自动退出：正常状态
         meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
         wstate_raw = agy_worker.read_worker_state(rid, THREADS_DIR) or {}
         run_id = str(meta.get("run_id") or "")
@@ -2992,7 +3018,7 @@ def _watch_one(rid, pane, rec, live, stale_min, started_at=None):
         if not alive:
             if started_at and now_ts - started_at < WATCH_GRACE_SEC:
                 return []
-            return [(f"{rid}：agy headless 进程已退出但未切回 idle", None)]
+            return [(f"{rid}：{runner_label} 进程已退出但未切回 idle", None)]
         last_ev = wstate.get("last_event_at")
         if isinstance(last_ev, (int, float)) and last_ev > 0:
             upd = float(last_ev)
@@ -3002,7 +3028,7 @@ def _watch_one(rid, pane, rec, live, stale_min, started_at=None):
         act = _last_activity(rec.get("cwd", "")) if _is_local_machine(rec.get("machine")) else None
         act_min = (now_ts - act) / 60 if act else None
         if idle_min > stale_min and (act_min is None or act_min > stale_min):
-            issues.append((f"{rid}：agy headless 一直在 working，{idle_min:.0f} 分钟没事件，项目目录"
+            issues.append((f"{rid}：{runner_label} 一直在 working，{idle_min:.0f} 分钟没事件，项目目录"
                            + (f" {act_min:.0f} 分钟没动静" if act_min is not None else "无法检查"), None))
         return issues
 
@@ -3099,7 +3125,7 @@ def peek(name, lines=None):
             bmeta = _thread_meta(board_thread(tid))
         except (OSError, ValueError):
             pass
-        if bmeta.get("runner") == "agy-headless":
+        if bmeta.get("runner") in HEADLESS_RUNNERS:
             print(agy_worker.format_peek_output(tid, THREADS_DIR, lines=lines, meta=bmeta))
             return
         alt = _live_pane_name(tid, bmeta, _live_agents_safe())
@@ -3142,7 +3168,7 @@ def ls():
             continue
         tid = norm_tid(th["id"])
         meta = _thread_meta(th)
-        if meta.get("runner") != "agy-headless":
+        if meta.get("runner") not in HEADLESS_RUNNERS:
             continue
         wstate_raw = agy_worker.read_worker_state(tid, THREADS_DIR) or {}
         run_id = str(meta.get("run_id") or "")
@@ -3155,9 +3181,10 @@ def ls():
         pid = meta.get("worker_pid") or wstate.get("pid") or "-"
         model = meta.get("model") or wstate.get("model") or ""
         cwd = meta.get("cwd") or wstate.get("cwd") or ""
-        agy_rows.append((tid, status, pid, model, cwd))
-    for tid, status, pid, model, cwd in agy_rows:
-        print(f"{tid:<14} {'agy-p':<7} {status:<8} {'pid=' + str(pid):<12} {model:<24} {cwd}")
+        runner_tag = "pi-p" if meta.get("runner") == "pi-headless" else "agy-p"
+        agy_rows.append((tid, runner_tag, status, pid, model, cwd))
+    for tid, runner_tag, status, pid, model, cwd in agy_rows:
+        print(f"{tid:<14} {runner_tag:<7} {status:<8} {'pid=' + str(pid):<12} {model:<24} {cwd}")
     if not rows and not agy_rows:
         print("还没有 pane 成员。先运行 team up。")
         return
@@ -3214,7 +3241,7 @@ def _read_prompt(a):
 def _level_arg(p, default=None):
     p.add_argument("--level", choices=[*LEVELS, *LEVEL_ALIASES], default=default,
                    help="deep（默认，复杂任务）/ fast（轻量）")
-    p.add_argument("--kind", choices=["agy", "claude"], default=None)
+    p.add_argument("--kind", choices=["agy", "claude", "pi"], default=None)
     p.add_argument("--model")
     p.add_argument("--effort")
 

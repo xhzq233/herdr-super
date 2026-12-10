@@ -1410,7 +1410,7 @@ class Syncer:
                 continue
 
             ev_source = ev.get("source")
-            if ev_source == "agy-headless":
+            if ev_source in ("agy-headless", "pi-headless"):
                 tid = str(ev.get("tid") or "").strip()
                 if not tid:
                     if not self.dry_run:
@@ -1422,13 +1422,13 @@ class Syncer:
                 body_short = str(ev.get("body_short") or "")
                 msg_id = str(ev.get("msg_id") or "")
                 run_id = str(ev.get("run_id") or "")
-                key = str(ev.get("key") or "").strip() or f"w:agy-headless|{tid}|{run_id or fn}|{msg_id}"
+                key = str(ev.get("key") or "").strip() or f"w:{ev_source}|{tid}|{run_id or fn}|{msg_id}"
                 if key in self.seen_set:
                     if not self.dry_run:
                         self._unlink_quiet(fpath)
                     continue
                 if self.dry_run:
-                    self.log(f"[dry-run] 会入队 {tid} 自动汇报（agy-headless/{kind}，{len(body_short)} 字）")
+                    self.log(f"[dry-run] 会入队 {tid} 自动汇报（{ev_source}/{kind}，{len(body_short)} 字）")
                     continue
                 self.state.setdefault("pending_deliveries", []).append({
                     "key": key,
@@ -1441,7 +1441,7 @@ class Syncer:
                 })
                 self._mark(key)
                 self._unlink_quiet(fpath)
-                self.log(f"已接收入队 {tid} 自动汇报（agy-headless/{kind}，msg={msg_id or '-'}）")
+                self.log(f"已接收入队 {tid} 自动汇报（{ev_source}/{kind}，msg={msg_id or '-'}）")
                 continue
 
             if ev_source != "claude":
