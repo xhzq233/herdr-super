@@ -477,6 +477,82 @@ def parse_claude_super_turn(transcript_path, fallback_text=""):
     }
 
 
+def _pi_content_texts(content):
+    """提取 Pi message.content 中的纯文本块列表。"""
+    if isinstance(content, str):
+        return [content] if content.strip() else []
+    if not isinstance(content, list):
+        return []
+    out = []
+    for blk in content:
+        if isinstance(blk, dict) and blk.get("type") == "text":
+            txt = blk.get("text")
+            if isinstance(txt, str) and txt.strip():
+                out.append(txt)
+    return out
+
+
+def parse_pi_super_turn(transcript_path, fallback_text=""):
+    """解析 Pi Super JSONL session 文件的最后一轮，还原触发 Thread、panel use 回执与最终可见文本。"""
+    turn = new_turn()
+    assistant_texts = []
+    if transcript_path:
+        try:
+            with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
+                for raw in f:
+                    if not raw.strip():
+                        continue
+                    try:
+                        rec = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(rec, dict) or rec.get("type") != "message":
+                        continue
+                    msg = rec.get("message")
+                    if not isinstance(msg, dict):
+                        continue
+                    role = msg.get("role")
+                    content = msg.get("content")
+                    if role == "user":
+                        parts = _pi_content_texts(content)
+                        if parts:
+                            turn = new_turn()
+                            turn["trigger"] = trigger_thread("\n".join(parts))
+                            turn["open"] = True
+                            assistant_texts = []
+                    elif role == "toolResult":
+                        for chunk in _pi_content_texts(content):
+                            u = use_receipt(chunk)
+                            if u:
+                                turn["use"] = u
+                        assistant_texts = []
+                    elif role == "assistant":
+                        if isinstance(content, str):
+                            if content.strip():
+                                assistant_texts.append(content)
+                        elif isinstance(content, list):
+                            for blk in content:
+                                if not isinstance(blk, dict):
+                                    continue
+                                btype = blk.get("type")
+                                if btype == "toolCall":
+                                    assistant_texts = []
+                                elif btype == "text":
+                                    txt = blk.get("text")
+                                    if isinstance(txt, str) and txt.strip():
+                                        assistant_texts.append(txt)
+        except OSError:
+            pass
+    turn["assistant_texts"] = list(assistant_texts)
+    text = reply_body(fallback_text) or reply_body("\n".join(assistant_texts))
+    return {
+        "turn": turn,
+        "tid": bound_thread(turn),
+        "binding": describe_binding(turn),
+        "text": text,
+    }
+
+
 # ---------------------------------------------------------------- 后台任务辅助（Super Stage 1 使用）
 
 def _strip_generic_header(text):
@@ -931,26 +1007,28 @@ class Syncer:
                     except OSError:
                         pass
                 continue
-            if not isinstance(ev, dict) or ev.get("source") != "claude":
+            ev_source = str(ev.get("source") or "").strip().lower() if isinstance(ev, dict) else ""
+            if not isinstance(ev, dict) or ev_source not in ("claude", "pi"):
                 if not self.dry_run:
                     self._unlink_quiet(fpath)
                 continue
+            src_label = "Pi" if ev_source == "pi" else "Claude"
             agent_id = str(ev.get("agent_id") or "").strip()
             if agent_id:
-                self.log(f"跳过 Claude Super spool 事件 {fn}：子代理事件（agent_id={agent_id}）")
+                self.log(f"跳过 {src_label} Super spool 事件 {fn}：子代理事件（agent_id={agent_id}）")
                 if not self.dry_run:
                     self._unlink_quiet(fpath)
                 continue
             ev_ts = float(ev.get("ts") or 0)
             if ev_ts and now - ev_ts > MAX_AGE_SEC:
-                self.log(f"warning: Claude Super spool 事件 {fn} 已超过 {MAX_AGE_SEC // 3600} 小时，丢弃")
+                self.log(f"warning: {src_label} Super spool 事件 {fn} 已超过 {MAX_AGE_SEC // 3600} 小时，丢弃")
                 if not self.dry_run:
                     self._unlink_quiet(fpath)
                 continue
 
             ev_name = str(ev.get("event") or "Stop")
             if ev_name == "Stop" and (ev.get("background_tasks") or ev.get("session_crons")):
-                self.log("Claude Super：仍有后台任务/定时唤醒，跳过中间暂停回复")
+                self.log(f"{src_label} Super：仍有后台任务/定时唤醒，跳过中间暂停回复")
                 if not self.dry_run:
                     self._unlink_quiet(fpath)
                 continue
@@ -959,30 +1037,41 @@ class Syncer:
             sid = str(ev.get("session_id") or "").strip().lower()
             pane_id = str(ev.get("pane_id") or "").strip()
             is_stop_failure = (ev_name == "StopFailure" or str(ev.get("kind") or "") == "error")
-            if is_stop_failure:
-                if _is_superseded_by_newer_stop(batch, idx, ev, session_id=sid, pane_id=pane_id, now=now):
-                    self.log(f"忽略已被后续 Stop 取代的 Claude Super StopFailure 事件 {fn}")
-                    if not self.dry_run:
-                        self._unlink_quiet(fpath)
-                    continue
-                if ev_ts > 0 and self.stop_failure_settle_sec > 0 and (now - ev_ts) < self.stop_failure_settle_sec:
-                    continue
-                tpath = self._resolve_claude_transcript(ev)
-                if self._is_claude_agent_still_working(
-                    agent_name=SUPER_AGENT_NAME,
-                    pane_id=pane_id,
-                    transcript_path=tpath,
-                    ev_ts=ev_ts,
-                    anchor=anchor,
+            if ev_source == "pi":
+                tpath = str(ev.get("transcript_path") or "").strip()
+                if is_stop_failure and _is_superseded_by_newer_stop(
+                    batch, idx, ev, session_id=sid, pane_id=pane_id, now=now
                 ):
-                    self.log(f"忽略非终态 Claude Super StopFailure 事件 {fn}：{SUPER_AGENT_NAME} 仍在运行或持续产出")
+                    self.log(f"忽略已被后续 Stop 取代的 Pi Super StopFailure 事件 {fn}")
                     if not self.dry_run:
                         self._unlink_quiet(fpath)
                     continue
+                parsed = parse_pi_super_turn(tpath, fallback_text=ev.get("text") or "")
             else:
-                tpath = self._resolve_claude_transcript(ev)
+                if is_stop_failure:
+                    if _is_superseded_by_newer_stop(batch, idx, ev, session_id=sid, pane_id=pane_id, now=now):
+                        self.log(f"忽略已被后续 Stop 取代的 Claude Super StopFailure 事件 {fn}")
+                        if not self.dry_run:
+                            self._unlink_quiet(fpath)
+                        continue
+                    if ev_ts > 0 and self.stop_failure_settle_sec > 0 and (now - ev_ts) < self.stop_failure_settle_sec:
+                        continue
+                    tpath = self._resolve_claude_transcript(ev)
+                    if self._is_claude_agent_still_working(
+                        agent_name=SUPER_AGENT_NAME,
+                        pane_id=pane_id,
+                        transcript_path=tpath,
+                        ev_ts=ev_ts,
+                        anchor=anchor,
+                    ):
+                        self.log(f"忽略非终态 Claude Super StopFailure 事件 {fn}：{SUPER_AGENT_NAME} 仍在运行或持续产出")
+                        if not self.dry_run:
+                            self._unlink_quiet(fpath)
+                        continue
+                else:
+                    tpath = self._resolve_claude_transcript(ev)
+                parsed = parse_claude_super_turn(tpath, fallback_text=ev.get("text") or "")
 
-            parsed = parse_claude_super_turn(tpath, fallback_text=ev.get("text") or "")
             tid = parsed["tid"]
             binding = parsed["binding"]
             body = parsed["text"]
@@ -992,9 +1081,9 @@ class Syncer:
 
             if not tid:
                 if is_fallback:
-                    self.log(f"warning: Claude Super 返回空正文/异常（event={ev_name}），{binding}，不写看板")
+                    self.log(f"warning: {src_label} Super 返回空正文/异常（event={ev_name}），{binding}，不写看板")
                 else:
-                    self.log(f"Claude Super：{binding}，这条回复只留终端")
+                    self.log(f"{src_label} Super：{binding}，这条回复只留终端")
                 if not self.dry_run:
                     self._unlink_quiet(fpath)
                 continue
@@ -1008,27 +1097,27 @@ class Syncer:
                     post_body = f"{body}\n\n{SUPER_ERROR_SUFFIX}" if body else SUPER_ERROR_FALLBACK
                 else:
                     post_body = SUPER_EMPTY_FALLBACK
-                why = f"空回复兜底（Claude {ev_name}" + (f": {err}" if err else "") + f"），{binding}"
+                why = f"空回复兜底（{src_label} {ev_name}" + (f": {err}" if err else "") + f"），{binding}"
                 digest = hashlib.sha1(f"{ev_name}\n{err}\n{err_details}\n{body}".encode("utf-8")).hexdigest()[:12]
-                key = f"s:claude|{sid_or_pane}|{anchor}|{digest}|empty"
-                self.log(f"warning: Claude Super 返回空正文/异常（event={ev_name}，{tid}，{binding}），写入兜底提示并释放进行中")
+                key = f"s:{ev_source}|{sid_or_pane}|{anchor}|{digest}|empty"
+                self.log(f"warning: {src_label} Super 返回空正文/异常（event={ev_name}，{tid}，{binding}），写入兜底提示并释放进行中")
             else:
                 post_body = body
                 why = binding
                 digest = hashlib.sha1(f"{ev_name}\n{body}".encode("utf-8")).hexdigest()[:12]
-                key = f"s:claude|{sid_or_pane}|{anchor}|{digest}"
+                key = f"s:{ev_source}|{sid_or_pane}|{anchor}|{digest}"
 
             if key in self.seen_set:
                 if not self.dry_run:
                     self._unlink_quiet(fpath)
                 continue
 
-            result = self._post(tid, post_body, f"claude:{anchor[:24]}", why)
+            result = self._post(tid, post_body, f"{ev_source}:{anchor[:24]}", why)
             if result == RETRY:
                 self.attempts[key] = self.attempts.get(key, 0) + 1
                 if self.attempts[key] < POST_RETRIES:
                     break
-                self.log(f"error: {tid}（Claude Super {anchor[:24]} 整条回复）连续 {POST_RETRIES} 次写不进去，放弃")
+                self.log(f"error: {tid}（{src_label} Super {anchor[:24]} 整条回复）连续 {POST_RETRIES} 次写不进去，放弃")
             self.attempts.pop(key, None)
             if not self.dry_run:
                 self._mark(key)

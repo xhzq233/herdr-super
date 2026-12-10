@@ -2660,6 +2660,32 @@ class TestTeamInitAndContext(TeamTestBase):
         claude_md2 = read(claude_args2[claude_args2.index("--append-system-prompt-file") + 1])
         self.assertNotIn("## Workspace Context 入口", claude_md2)
 
+    def test_super_pi_profile_and_session_lookup(self):
+        kind, _model, pi_args = self.team._profile("super", kind="pi")
+        self.assertEqual(kind, "pi")
+        self.assertIn("--approve", pi_args)
+        self.assertIn("--append-system-prompt", pi_args)
+        prompt_path = pi_args[pi_args.index("--append-system-prompt") + 1]
+        self.assertTrue(os.path.isfile(prompt_path))
+        self.assertIn("-e", pi_args)
+        ext_path = pi_args[pi_args.index("-e") + 1]
+        self.assertTrue(ext_path.endswith(os.path.join("scripts", "pi-super-hook.ts")))
+
+        # _local_session_missing for pi locates *_<uuid>.jsonl under PI_HOME/sessions
+        pi_home = os.path.join(self.tmp.name, "pi-home")
+        sess_dir = os.path.join(pi_home, "sessions", "--tmp-ws--")
+        os.makedirs(sess_dir, exist_ok=True)
+        sid = "11111111-2222-3333-4444-555555555555"
+        orig_pi_home = self.team.PI_HOME
+        self.team.PI_HOME = pi_home
+        try:
+            self.assertTrue(self.team._local_session_missing("pi", sid))
+            with open(os.path.join(sess_dir, f"2026-12-10T00-00-00-000Z_{sid}.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write('{"type":"session","id":"' + sid + '"}\n')
+            self.assertFalse(self.team._local_session_missing("pi", sid))
+        finally:
+            self.team.PI_HOME = orig_pi_home
+
 
 if __name__ == "__main__":
     unittest.main()

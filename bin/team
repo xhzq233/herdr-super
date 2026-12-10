@@ -105,6 +105,8 @@ THREADS_DIR = super_config.threads_dir(SUPER)
 PANEL_BIN = os.path.join(BIN_DIR, "panel")
 AGY_HOME = super_config.agy_home()
 CLAUDE_HOME = super_config.claude_home()
+PI_HOME = super_config.pi_home()
+SUPER_KINDS = ("agy", "claude", "pi")
 SESSION_CAPTURE_WAIT = float(os.environ.get("TEAM_SESSION_CAPTURE_WAIT", "3.0"))
 SESSION_CAPTURE_POLL = float(os.environ.get("TEAM_SESSION_CAPTURE_POLL", "0.2"))
 JOB_DEFAULT_MODEL = str(CFG.get("job_default_model") or "gemini-2.5-flash")
@@ -176,18 +178,20 @@ CLAUDE_DISALLOWED_TOOLS = "AskUserQuestion,EnterPlanMode"
 
 def _profile(role, kind=None):
     """Build runtime launch profile `(kind, default_model, extra_args)` with rendered roles & hooks."""
-    if role in ("super", "super-agy", "super-claude"):
+    if role in ("super", "super-agy", "super-claude", "super-pi"):
         role_dir = super_config.prepare_role_dir("super", super_home=SUPER, engine_dir=ENGINE_DIR)
         scfg = _current_super_cfg()
         if role == "super-agy":
             resolved_kind = "agy"
         elif role == "super-claude":
             resolved_kind = "claude"
+        elif role == "super-pi":
+            resolved_kind = "pi"
         elif kind is not None:
             resolved_kind = str(kind).strip().lower()
         else:
             resolved_kind = str(scfg.get("kind") or "agy").strip().lower()
-        if resolved_kind not in ("agy", "claude"):
+        if resolved_kind not in SUPER_KINDS:
             raise ValueError(f"Unsupported super kind: {resolved_kind!r}")
         model = _default_super_model(scfg, resolved_kind)
         if resolved_kind == "claude":
@@ -202,6 +206,16 @@ def _profile(role, kind=None):
             if isinstance(scfg.get("claude_extra_args"), list):
                 extra.extend(str(x) for x in scfg["claude_extra_args"])
             return ("claude", model, extra)
+        if resolved_kind == "pi":
+            pi_hook_path = os.path.join(ENGINE_DIR, "scripts", "pi-super-hook.ts")
+            extra = [
+                "--approve",
+                "--append-system-prompt", os.path.join(role_dir, "AGENTS.md"),
+                "-e", pi_hook_path,
+            ]
+            if isinstance(scfg.get("pi_extra_args"), list):
+                extra.extend(str(x) for x in scfg["pi_extra_args"])
+            return ("pi", model, extra)
         base_extra = list(scfg.get("extra_args") or ["--dangerously-skip-permissions"])
         return ("agy", model, [*base_extra, "--add-dir", role_dir])
     if role == "worker":
@@ -413,8 +427,8 @@ def start(role, name, pane, label, model=None, effort=None, extra_args=None, res
     kind, default_model, extra = _profile(role)
     args = ["--model", model or default_model, *extra]
     if effort:
-        args += ["--effort", effort]
-    if kind == "claude":
+        args += ["--thinking" if kind == "pi" else "--effort", effort]
+    if kind in ("claude", "pi"):
         args += ["-n", label]
     if extra_args:
         args += list(extra_args)
@@ -514,7 +528,7 @@ def read_super_session_info():
     if not UUID_RE.match(raw_cid):
         raw_cid = raw_sid
     raw_kind = str(data.get("kind") or "agy").strip().lower()
-    if raw_kind not in ("agy", "claude"):
+    if raw_kind not in SUPER_KINDS:
         raw_kind = "agy"
     return {
         "session_id": raw_sid,
@@ -537,7 +551,7 @@ def read_super_session():
 def write_super_session(sid, pane_id=None, via="", kind="agy", model="", effort=""):
     norm_sid = str(sid or "").strip().lower()
     norm_kind = str(kind or "agy").strip().lower()
-    if norm_kind not in ("agy", "claude"):
+    if norm_kind not in SUPER_KINDS:
         norm_kind = "agy"
     payload = {
         "conversation_id": norm_sid,
@@ -570,13 +584,17 @@ def _inspect_super_pane(pane_id, kind):
         proc = _find_pane_agent_proc(pane_id, "claude")
         sid = _claude_session_from_pane(pane_id)
         return proc, sid
+    if kind == "pi":
+        proc = _find_pane_agent_proc(pane_id, "pi")
+        sid = _pi_session_from_pane(pane_id)
+        return proc, sid
     proc = _find_pane_agent_proc(pane_id, "agy")
     sid = _agy_session_from_pid(proc.get("pid")) if proc else None
     return proc, sid
 
 
 def capture_super_session(pane_id=None, wait_sec=0.0, via="", kind=None, model=None, effort=None):
-    """读 super pane 里 agy/claude 进程持有的会话，和记录不同就记下；读不到不动记录。"""
+    """读 super pane 里 agy/claude/pi 进程持有的会话，和记录不同就记下；读不到不动记录。"""
     live_agent = None
     if pane_id is None or kind is None:
         try:
@@ -588,9 +606,11 @@ def capture_super_session(pane_id=None, wait_sec=0.0, via="", kind=None, model=N
     if not pane_id:
         return None
     resolved_kind = str(kind or (live_agent.get("agent") if live_agent else "") or "").strip().lower()
-    if resolved_kind not in ("agy", "claude"):
+    if resolved_kind not in SUPER_KINDS:
         if _find_pane_agent_proc(pane_id, "claude"):
             resolved_kind = "claude"
+        elif _find_pane_agent_proc(pane_id, "pi"):
+            resolved_kind = "pi"
         else:
             resolved_kind = "agy"
 
@@ -608,7 +628,7 @@ def capture_super_session(pane_id=None, wait_sec=0.0, via="", kind=None, model=N
     prev = read_super_session_info()
     argv = (proc or {}).get("argv") or []
     argv_model = _flag_value_from_argv(argv, ("--model", "-m"))
-    argv_effort = _flag_value_from_argv(argv, ("--effort",))
+    argv_effort = _flag_value_from_argv(argv, ("--effort", "--thinking"))
     scfg = _current_super_cfg()
     cfg_kind = str(scfg.get("kind") or "agy").strip().lower()
 
@@ -668,7 +688,10 @@ def _super_pane(exclude_pane=None):
 def _exec_super_here(pane, resume_sid=None, kind=None, model=None, effort=None):
     """在要用的这个 pane 里直接运行 team up：herdr 没法往正忙着的 pane 里起 agent，
     所以就地 exec 成目标 CLI，再让一个后台小进程等它就绪后改名、登记、记下会话。不返回。"""
-    role = "super-claude" if kind == "claude" else ("super-agy" if kind == "agy" else "super")
+    role = (
+        "super-claude" if kind == "claude"
+        else ("super-pi" if kind == "pi" else ("super-agy" if kind == "agy" else "super"))
+    )
     prof_kind, default_model, extra = _profile(role)
     use_model = model or default_model
     herdr("pane", "rename", pane, "Super")
@@ -677,11 +700,11 @@ def _exec_super_here(pane, resume_sid=None, kind=None, model=None, effort=None):
     os.chdir(SUPER)
     argv = [prof_kind, "--model", use_model, *extra]
     if effort:
-        argv += ["--effort", effort]
-    if prof_kind == "claude":
+        argv += ["--thinking" if prof_kind == "pi" else "--effort", effort]
+    if prof_kind in ("claude", "pi"):
         argv += ["-n", "Super"]
     if resume_sid:
-        argv += ["--resume", resume_sid]
+        argv += ["--session-id" if prof_kind == "pi" else "--resume", resume_sid]
     os.execvp(prof_kind, argv)
 
 
@@ -698,13 +721,13 @@ def _super_profile_snapshot(kind="", model="", effort="", pane_id="", session_id
 def up(fresh=False, kind=None, model=None, effort=None, replace=False, json_out=False):
     scfg = _current_super_cfg()
     cfg_kind = str(scfg.get("kind") or "agy").strip().lower()
-    if cfg_kind not in ("agy", "claude"):
+    if cfg_kind not in SUPER_KINDS:
         cfg_kind = "agy"
 
     if kind is not None:
         target_kind = str(kind).strip().lower()
-        if target_kind not in ("agy", "claude"):
-            sys.exit(f"kind 只能是 agy / claude（收到：{kind}）")
+        if target_kind not in SUPER_KINDS:
+            sys.exit(f"kind 只能是 agy / claude / pi（收到：{kind}）")
     else:
         target_kind = cfg_kind
 
@@ -733,7 +756,7 @@ def up(fresh=False, kind=None, model=None, effort=None, replace=False, json_out=
     live_kind = ""
     if live_super:
         lk = str(live_super.get("agent") or "").strip().lower()
-        if lk in ("agy", "claude"):
+        if lk in SUPER_KINDS:
             live_kind = lk
 
     if live_super and not replace:
@@ -749,7 +772,7 @@ def up(fresh=False, kind=None, model=None, effort=None, replace=False, json_out=
             or (str(scfg.get("model") or "").strip() if cfg_kind == eff_kind else "")
         )
         eff_effort = (
-            _flag_value_from_argv(argv, ("--effort",))
+            _flag_value_from_argv(argv, ("--effort", "--thinking"))
             or ("" if _flag_value_from_argv(argv, ("--model", "-m")) else (
                 cur_info["effort"] if cur_info and cur_info["kind"] == eff_kind else (
                     str(scfg.get("effort") or "").strip() if cfg_kind == eff_kind else ""
@@ -795,7 +818,7 @@ def up(fresh=False, kind=None, model=None, effort=None, replace=False, json_out=
         proc, peek_sid = _inspect_super_pane(prev_pane, inspect_kind)
         argv = (proc or {}).get("argv") or []
         argv_model = _flag_value_from_argv(argv, ("--model", "-m"))
-        argv_effort = _flag_value_from_argv(argv, ("--effort",))
+        argv_effort = _flag_value_from_argv(argv, ("--effort", "--thinking"))
         prev_model = (
             argv_model
             or (saved_info["model"] if saved_info and saved_info["kind"] == inspect_kind and saved_info.get("model") else "")
@@ -854,6 +877,8 @@ def up(fresh=False, kind=None, model=None, effort=None, replace=False, json_out=
 
     if target_kind == "claude":
         role = "super-claude"
+    elif target_kind == "pi":
+        role = "super-pi"
     elif cfg_kind != "agy":
         role = "super-agy"
     else:
@@ -864,10 +889,11 @@ def up(fresh=False, kind=None, model=None, effort=None, replace=False, json_out=
     sid = None
     if saved:
         try:
+            resume_flag = "--session-id" if target_kind == "pi" else "--resume"
             out = spawn(
                 role, SUPER_AGENT_NAME, SUPER, "Super",
                 pane=pane, model=target_model, effort=(target_effort or None),
-                quiet=True, extra_args=["--resume", saved], resume_mode=True,
+                quiet=True, extra_args=[resume_flag, saved], resume_mode=True,
             )
             if not wait_interactive(SUPER_AGENT_NAME, resume_mode=True) and _agent_info(SUPER_AGENT_NAME) is None:
                 raise ResumeFailedError(f"{SUPER_AGENT_NAME} 续接后进程已退出")
@@ -886,8 +912,8 @@ def up(fresh=False, kind=None, model=None, effort=None, replace=False, json_out=
             saved = None
 
     if not resumed:
-        new_claude_sid = str(uuid.uuid4()) if target_kind == "claude" else None
-        extra_args = ["--session-id", new_claude_sid] if new_claude_sid else None
+        new_explicit_sid = str(uuid.uuid4()) if target_kind in ("claude", "pi") else None
+        extra_args = ["--session-id", new_explicit_sid] if new_explicit_sid else None
         out = spawn(
             role, SUPER_AGENT_NAME, SUPER, "Super",
             pane=pane, model=target_model, effort=(target_effort or None),
@@ -897,8 +923,8 @@ def up(fresh=False, kind=None, model=None, effort=None, replace=False, json_out=
             out["pane_id"], wait_sec=SESSION_CAPTURE_WAIT, via="up",
             kind=target_kind, model=target_model, effort=target_effort,
         )
-        if not sid and new_claude_sid:
-            sid = new_claude_sid
+        if not sid and new_explicit_sid:
+            sid = new_explicit_sid
             write_super_session(
                 sid, out["pane_id"], "up",
                 kind=target_kind, model=target_model, effort=target_effort,
@@ -1604,7 +1630,20 @@ def _find_pane_agent_proc(pane_id, kind):
         name = os.path.basename(str(p.get("name") or ""))
         argv = p.get("argv") or []
         cmd0 = os.path.basename(str(argv[0])) if argv else ""
-        if name == kind or cmd0 == kind or (kind == "claude" and cmd0.startswith("claude")):
+        if (
+            name == kind
+            or cmd0 == kind
+            or (kind == "claude" and cmd0.startswith("claude"))
+            or (
+                kind == "pi"
+                and cmd0 in ("node", "nodejs")
+                and len(argv) > 1
+                and (
+                    os.path.basename(str(argv[1])) == "pi"
+                    or "pi-coding-agent" in str(argv[1])
+                )
+            )
+        ):
             return p
     return None
 
@@ -1756,6 +1795,14 @@ def _claude_session_from_pane(pane_id):
             except (OSError, ValueError):
                 pass
     return _session_id_from_argv(proc.get("argv"), ("--resume", "-r", "--session-id"))
+
+
+def _pi_session_from_pane(pane_id):
+    """从运行中 pi 进程读取 sessionId（优先 argv --session-id/--session）。"""
+    proc = _find_pane_agent_proc(pane_id, "pi")
+    if not proc:
+        return None
+    return _session_id_from_argv(proc.get("argv"), ("--session-id", "--session"))
 
 
 def _agy_known_ids():
@@ -2101,6 +2148,23 @@ def _local_session_missing(kind, session_id):
         except OSError:
             return False
         return True
+    if kind == "pi":
+        sess_root = os.path.join(PI_HOME, "sessions")
+        if not os.path.isdir(sess_root):
+            return False
+        suffix = f"_{session_id}.jsonl"
+        exact = f"{session_id}.jsonl"
+        try:
+            for entry in os.listdir(sess_root):
+                sub = os.path.join(sess_root, entry)
+                if not os.path.isdir(sub):
+                    continue
+                for fn in os.listdir(sub):
+                    if fn == exact or fn.endswith(suffix):
+                        return False
+        except OSError:
+            return False
+        return True
     return False
 
 
@@ -2134,6 +2198,10 @@ def _verify_resumed_session(kind, name, pane_id, expected_sid):
         active = _claude_session_from_pane(pane_id)
         if active and active.lower() != expected_sid.lower():
             raise ResumeFailedError(f"claude 加载了其他会话 {active[:8]}")
+    elif kind == "pi":
+        active = _pi_session_from_pane(pane_id)
+        if active and active.lower() != expected_sid.lower():
+            raise ResumeFailedError(f"pi 加载了其他会话 {active[:8]}")
 
 
 def close_pane_by_name(name):
@@ -3179,7 +3247,7 @@ def init_cmd(target_dir=None):
 
 
 def _add_super_up_args(p):
-    p.add_argument("--kind", choices=["agy", "claude"], default=None, help="Super 运行 CLI（agy / claude）")
+    p.add_argument("--kind", choices=["agy", "claude", "pi"], default=None, help="Super 运行 CLI（agy / claude / pi）")
     p.add_argument("--model", default=None, help="Super 模型名")
     p.add_argument("--effort", default=None, help="Super 推理强度（传空字符串 \"\" 表示清除）")
     p.add_argument("--fresh", action="store_true", help="不续接上次的 Super 会话，直接新开")

@@ -635,6 +635,14 @@ class TestSuperConfig(unittest.TestCase):
         with open(out_file, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "# Engine Super\n\n## Local Rule\n")
 
+    def test_save_super_runtime_config_supports_pi(self):
+        ws = os.path.join(self.tmp.name, "ws-pi")
+        os.makedirs(ws, exist_ok=True)
+        res = super_config.save_super_runtime_config("pi", "provider/fast-model", "low", super_home=ws)
+        self.assertEqual(res["super"]["kind"], "pi")
+        self.assertEqual(res["super"]["model"], "provider/fast-model")
+        self.assertEqual(res["super"]["effort"], "low")
+
 
 if __name__ == "__main__":
     unittest.main()

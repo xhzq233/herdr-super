@@ -2578,6 +2578,68 @@ class TestNonBlockingDeliveryAndBugFixes(SyncTestBase):
         fallback = s_wrap._panel_mod()
         self.assertIs(fallback, self.mod.load_panel())
 
+    def test_pi_super_transcript_parse_and_spool_sync(self):
+        tpath = os.path.join(self.tmp.name, "pi-session.jsonl")
+        lines = [
+            {"type": "session", "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "cwd": "/tmp"},
+            {
+                "type": "message",
+                "id": "u1",
+                "message": {"role": "user", "content": [{"type": "text", "text": "【看板回复】t042 查一下进度"}]},
+            },
+            {
+                "type": "message",
+                "id": "a1",
+                "message": {"role": "assistant", "content": [{"type": "toolCall", "name": "bash", "arguments": {}}]},
+            },
+            {
+                "type": "message",
+                "id": "tr1",
+                "message": {"role": "toolResult", "content": [{"type": "text", "text": "已切到工作 Thread t099"}]},
+            },
+            {
+                "type": "message",
+                "id": "a2",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "最终结论：已切到 t099 并完成。"}]},
+            },
+        ]
+        with open(tpath, "w", encoding="utf-8") as fh:
+            for item in lines:
+                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+        parsed = self.mod.parse_pi_super_turn(tpath)
+        self.assertEqual(parsed["tid"], "t099")
+        self.assertEqual(parsed["text"], "最终结论：已切到 t099 并完成。")
+
+        spool_dir = os.path.join(self.tmp.name, "super-events")
+        os.makedirs(spool_dir, exist_ok=True)
+        ev_path = os.path.join(spool_dir, "1700000000000-123-abcd.json")
+        with open(ev_path, "w", encoding="utf-8") as fh:
+            json.dump({
+                "version": 1,
+                "source": "pi",
+                "role": "super",
+                "event": "Stop",
+                "kind": "auto",
+                "session_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                "pane_id": "w1:p1",
+                "transcript_path": tpath,
+                "anchor": "sz:500:a2",
+                "text": "",
+                "ts": time.time(),
+            }, fh, ensure_ascii=False)
+
+        posted = []
+        s = self.syncer(super_events_dir=spool_dir)
+        s._post = lambda tid, body, src, why: (posted.append((tid, body, src, why)), self.mod.OK)[1]
+        count = s._tick_claude_super(time.time())
+        self.assertEqual(count, 1)
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0][0], "t099")
+        self.assertEqual(posted[0][1], "最终结论：已切到 t099 并完成。")
+        self.assertTrue(posted[0][2].startswith("pi:"))
+        self.assertFalse(os.path.exists(ev_path))
+
 
 if __name__ == "__main__":
     unittest.main()

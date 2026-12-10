@@ -311,6 +311,11 @@ def claude_home() -> str:
     return os.path.abspath(os.path.expanduser(raw))
 
 
+def pi_home() -> str:
+    raw = (os.environ.get("PI_CODING_AGENT_DIR") or "").strip() or "~/.pi/agent"
+    return os.path.abspath(os.path.expanduser(raw))
+
+
 def _is_unix_socket(path: str) -> bool:
     try:
         return stat.S_ISSOCK(os.stat(path).st_mode)
@@ -841,7 +846,7 @@ def save_super_runtime_config(
 ) -> dict[str, Any]:
     """Atomically update `$SUPER_HOME/super.json` `super.{kind,model,effort}` while preserving all other fields."""
     norm_kind = str(kind or "").strip().lower()
-    if norm_kind not in ("agy", "claude"):
+    if norm_kind not in ("agy", "claude", "pi"):
         raise ValueError(f"Unsupported super kind: {kind!r}")
     norm_model = str(model or "").strip()
     norm_effort = str(effort or "").strip()
