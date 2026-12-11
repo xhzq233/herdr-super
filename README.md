@@ -41,6 +41,27 @@ python3 ./scripts/super-trajectory-sync.py &
 
 > 依赖：`herdr`、`python3`（3.9+）、`agy`（`claude` / `go 1.23+` / `ttyd` 按需）。常驻运行直接启用 `install.sh` 渲染的 `systemd --user` 或 `launchd` 模板。
 
+## AGY 账号槽位与 Usage
+
+看板顶栏的额度胶囊弹出层内建了 AGY 账号槽位管理与实时额度采集，无需任何外部 `agy-switch` 脚本：
+
+- **槽位模型**：`<AGY_CLI_DIR>/accounts/<name>.token` 保存各槽位令牌，`<AGY_CLI_DIR>/antigravity-oauth-token` 是活动令牌，`accounts/.current` 标记当前槽位；切换时先把活动令牌回写当前槽位，再原子安装目标令牌（0600），并对 `accounts/.lock` 加锁。
+- **实时 Usage**：每个槽位用独立临时 `HOME` 复制令牌后执行 `agy -p /usage --output-format json`（不触碰活动令牌/会话），并发采集、失败自动重试一次，结果按既有 `state/quota-cache.json` 白名单格式落盘，看板 `/api/quota` 与弹出层即时展示；刷新失败的槽位保留上次指标。
+- **CLI**（`make build` 同时生成 `bin/agy-switch` 别名）：
+
+```bash
+herdr-super-web agy list                      # 列出槽位与当前标记
+herdr-super-web agy usage [name] [--json] [--write-cache]
+herdr-super-web agy switch <name> [--force]    # agy 运行中默认拦截，--force 可强切
+herdr-super-web agy toggle [--force]          # 两个槽位间切换
+herdr-super-web agy save <name>               # 保存当前登录为槽位
+herdr-super-web agy new <name> [--force]      # 回写当前槽位并清空活动令牌，供重新登录
+herdr-super-web agy rm <name>                 # 删除非活动槽位
+```
+
+- **Web API**（登录鉴权 + 同源校验）：`GET /api/agy/accounts`、`POST /api/agy/usage/refresh`（体 `{"slot":"..."}` 可选）、`POST /api/agy/switch`、`POST /api/agy/save`、`POST /api/agy/remove`；旧兼容前缀 `/_herdr/super/agy/*` 同样可用。
+- **通用配置**（不内置任何个人路径/槽位名）：`SUPER_AGY_CLI_DIR` / `--agy-cli-dir`（默认 `$HOME/.gemini/antigravity-cli`，也可在 `super.json` 的 `agy.cli_dir` 配置）、`SUPER_AGY_BIN` / `--agy-bin`（默认 `agy`）；实时额度刷新仅通过 Web 按钮 / API / CLI 手动触发，不启用后台定时轮询。
+
 ## 参考
 
 [`super.example.json`](super.example.json) · [`templates/`](templates/) · [飞书通道文档](docs/lark-gateway.md) · [`docs/channels.md`](docs/channels.md) · [`docs/migration.md`](docs/migration.md) · [`THIRD_PARTY.md`](THIRD_PARTY.md) · [MIT License](LICENSE)

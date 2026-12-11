@@ -9,11 +9,15 @@ import (
 	"os/signal"
 	"syscall"
 
+	"herdr-super/internal/agyaccount"
 	"herdr-super/internal/terminal"
 	"herdr-super/internal/web"
 )
 
 func main() {
+	if agyaccount.IsCLIInvocation(os.Args[0], os.Args[1:]) {
+		os.Exit(agyaccount.RunCLI(agyaccount.CLIArgs(os.Args[0], os.Args[1:]), os.Stdout, os.Stderr, os.Getenv))
+	}
 	if len(os.Args) == 3 && os.Args[1] == terminal.AttachClientCommand {
 		if err := terminal.RunAttach(os.Args[2], os.Stdin, os.Stdout); err != nil {
 			fmt.Fprintf(os.Stderr, "herdr-super-web: %v\n", err)

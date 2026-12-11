@@ -25,15 +25,7 @@ const {
   quotaBarView,
   quotaBarHTML,
   quotaPopoverHTML,
-  isCrossCli,
-  normalizeCatalogKind,
-  resolveCatalogModel,
-  resolveSuperSubmission,
-  pickDraftForCatalogModel,
-  computeSuperSwitchState,
-  normalizeSuperControlState,
-  pickDraftForSuperKind,
-  superSwitcherHTML,
+  agyAccountsView,
   buildStreamItems,
   threadPreviewText,
   threadPreviewParts,
@@ -4790,6 +4782,71 @@ test("statuslineView and quotaBarView format AGY slot, 3P, Claude Code, patrol c
   assert.match(degradedPop, /待下次定时巡检/);
 });
 
+test("agy accounts view merges cache metrics and renders switch/refresh management controls", () => {
+  const now = Date.parse("2026-12-11T02:00:00Z");
+  const cache = {
+    updated_at: "2026-12-11T02:00:01Z",
+    slots: [
+      { slot: "alpha", active: true, gemini_5h_pct: 99.9, gemini_week_pct: 1.3, gemini_week_reset: "12-13 08:30", tp_week_pct: 50 },
+      { slot: "beta", active: false, gemini_week_pct: 80, gemini_week_reset: "12-18 10:00" },
+    ],
+  };
+  const accounts = {
+    configured: true,
+    current: "alpha",
+    agy_running: false,
+    slots: [
+      { name: "beta", active: false },
+      { name: "alpha", active: true },
+    ],
+  };
+  const view = quotaBarView({ cache, agyAccounts: accounts }, now);
+  assert.ok(view.agyAccounts);
+  assert.equal(view.agyAccounts.current, "alpha");
+  assert.equal(view.agyAccounts.slots.length, 2);
+  const alpha = view.agyAccounts.slots.find((s) => s.name === "alpha");
+  assert.equal(alpha.active, true);
+  assert.equal(alpha.g5h.pct, 100); // 99.9 rounds to 100 for bar display
+  assert.equal(alpha.gWeek.pct, 1);
+  assert.equal(alpha.gWeek.reset, "12-13 08:30");
+
+  const html = quotaPopoverHTML(view);
+  assert.match(html, /AGY 账号槽位/);
+  assert.match(html, /data-agy-refresh/);
+  assert.match(html, /data-agy-switch="beta"/);
+  assert.match(html, /data-agy-refresh-slot="alpha"/);
+  assert.match(html, /data-agy-save/);
+  assert.match(html, /data-agy-save-name/);
+  assert.match(html, /12-13 08:30/);
+  // Current slot is not offered a switch button.
+  assert.doesNotMatch(html, /data-agy-switch="alpha"/);
+  // The legacy read-only section must not be duplicated.
+  assert.doesNotMatch(html, /其他 AGY 槽位/);
+
+  // Running-confirm state renders the force-switch affordance.
+  const forceView = quotaBarView({ cache, agyAccounts: { ...accounts, ui: { forceSlot: "beta" } } }, now);
+  const forceHtml = quotaPopoverHTML(forceView);
+  assert.match(forceHtml, /data-agy-switch-force="beta"/);
+  assert.match(forceHtml, /data-agy-switch-cancel/);
+
+  // Remove two-step confirm state.
+  const rmView = quotaBarView({ cache, agyAccounts: { ...accounts, ui: { confirmRemove: "beta" } } }, now);
+  const rmHtml = quotaPopoverHTML(rmView);
+  assert.match(rmHtml, /data-agy-rm-confirm="beta"/);
+  assert.match(rmHtml, /data-agy-rm-cancel/);
+
+  // Busy state disables the refresh button and labels it.
+  const busyView = quotaBarView({ cache, agyAccounts: { ...accounts, ui: { busy: "refresh-all" } } }, now);
+  const busyHtml = quotaPopoverHTML(busyView);
+  assert.match(busyHtml, /data-agy-refresh[^>]*disabled/);
+  assert.match(busyHtml, /刷新中…/);
+
+  // Without the accounts payload the legacy cache-only section is preserved.
+  const legacy = quotaBarView({ cache }, now);
+  assert.equal(agyAccountsView(null), null);
+  assert.match(quotaPopoverHTML(legacy), /其他 AGY 槽位/);
+});
+
 test("page: topbar capsule renders AGY + CC, opens/closes quota popover cleanly and scopes Esc to popover", async () => {
   let slPayload = null;
   let clPayload = null;
@@ -8104,7 +8161,7 @@ test("quotaBarView & quotaBarHTML render AGY Super, Claude Super, and fresh work
   assert.equal(freshAgy.super.shortModel, "gemini-2.5-pro");
   assert.equal(freshAgy.super.effort, "high");
   assert.match(freshAgy.tooltip, /Super: AGY · gemini-2\.5-pro · effort: high/);
-  assert.match(freshAgy.tooltip, /点击切换 Super 或查看额度/);
+  assert.match(freshAgy.tooltip, /点击查看额度与 AGY 账号/);
   const freshAgyHtml = quotaBarHTML(freshAgy);
   assert.match(freshAgyHtml, /AGY/);
   assert.match(freshAgyHtml, /gemini-2\.5-pro/);
@@ -8128,10 +8185,7 @@ test("quotaBarView & quotaBarHTML render AGY Super, Claude Super, and fresh work
 
   // 3. Claude Super with live Claude quota + stale old AGY quota: leads with Claude badge, not marked stale
   const claudeLive = quotaBarView({
-    superConfig: {
-      configured: { kind: "claude", model: "opus", effort: "max" },
-      runtime: { alive: true, status: "idle", kind: "claude", model: "opus", effort: "max" },
-    },
+    superProfile: { kind: "claude", model: "opus", effort: "max" },
     claude: {
       five_hour_pct: 84,
       five_hour_reset_ms: now + 90 * 60 * 1000,
@@ -8171,1112 +8225,6 @@ test("quotaBarView & quotaBarHTML render AGY Super, Claude Super, and fresh work
   }, now);
   const agyHtml = quotaBarHTML(agyLive);
   assert.match(agyHtml, /AGY.*\(slot-a\).*ctx.*38%.*G.*89%.*59%.*CC.*--.*77%/);
-});
-
-test("computeSuperSwitchState, isCrossCli, normalizeSuperControlState & pickDraftForSuperKind enforce hard-switch rules", () => {
-  assert.equal(isCrossCli("agy", "claude"), true);
-  assert.equal(isCrossCli("claude", "agy"), true);
-  assert.equal(isCrossCli("agy", "agy"), false);
-  assert.equal(isCrossCli("claude", "claude"), false);
-  assert.equal(isCrossCli("", "agy"), false);
-
-  const activeAgy = { kind: "agy", model: "gemini-2.5-pro", effort: "" };
-  const activeClaude = { kind: "claude", model: "opus", effort: "max" };
-
-  // Same-CLI unchanged
-  const unchanged = computeSuperSwitchState({ kind: "agy", model: "gemini-2.5-pro", effort: "", fresh: false }, activeAgy);
-  assert.equal(unchanged.crossCli, false);
-  assert.equal(unchanged.freshLocked, false);
-  assert.equal(unchanged.effectiveFresh, false);
-  assert.equal(unchanged.dirty, false);
-  assert.equal(unchanged.valid, true);
-  assert.equal(unchanged.canSubmit, false);
-
-  // Same-CLI model change
-  const sameCliModel = computeSuperSwitchState({ kind: "agy", model: "gemini-2.5-flash", effort: "", fresh: false }, activeAgy);
-  assert.equal(sameCliModel.crossCli, false);
-  assert.equal(sameCliModel.freshLocked, false);
-  assert.equal(sameCliModel.effectiveFresh, false);
-  assert.equal(sameCliModel.dirty, true);
-  assert.equal(sameCliModel.canSubmit, true);
-  assert.equal(sameCliModel.notice, "");
-  assert.equal(sameCliModel.submitLabel, "应用并重启 Super");
-
-  // Same-CLI explicit fresh restart
-  const sameCliFresh = computeSuperSwitchState({ kind: "agy", model: "gemini-2.5-pro", effort: "", fresh: true }, activeAgy);
-  assert.equal(sameCliFresh.crossCli, false);
-  assert.equal(sameCliFresh.freshLocked, false);
-  assert.equal(sameCliFresh.effectiveFresh, true);
-  assert.equal(sameCliFresh.dirty, true);
-  assert.equal(sameCliFresh.canSubmit, true);
-
-  // Cross-CLI agy -> claude forces fresh & locks checkbox
-  const agyToClaude = computeSuperSwitchState({ kind: "claude", model: "opus", effort: "max", fresh: false }, activeAgy);
-  assert.equal(agyToClaude.crossCli, true);
-  assert.equal(agyToClaude.freshLocked, true);
-  assert.equal(agyToClaude.effectiveFresh, true);
-  assert.equal(agyToClaude.dirty, true);
-  assert.equal(agyToClaude.valid, true);
-  assert.equal(agyToClaude.canSubmit, true);
-  assert.equal(agyToClaude.notice, "切换 CLI 将以全新会话（fresh）启动 Super，原会话上下文不会跨 CLI 续接");
-  assert.equal(agyToClaude.submitLabel, "切换 CLI 并新开 Super");
-
-  // Cross-CLI claude -> agy forces fresh & locks checkbox
-  const claudeToAgy = computeSuperSwitchState({ kind: "agy", model: "gemini-2.5-pro", effort: "", fresh: false }, activeClaude);
-  assert.equal(claudeToAgy.crossCli, true);
-  assert.equal(claudeToAgy.freshLocked, true);
-  assert.equal(claudeToAgy.effectiveFresh, true);
-  assert.equal(claudeToAgy.canSubmit, true);
-  assert.match(claudeToAgy.notice, /全新会话（fresh）/);
-
-  // Empty model blocks submit
-  const emptyModel = computeSuperSwitchState({ kind: "claude", model: "   ", effort: "max", fresh: false }, activeAgy);
-  assert.equal(emptyModel.valid, false);
-  assert.equal(emptyModel.canSubmit, false);
-
-  // Submitting or canSwitch=false blocks submit
-  assert.equal(computeSuperSwitchState({ kind: "claude", model: "opus", effort: "max", fresh: false }, activeAgy, { submitting: true }).canSubmit, false);
-  assert.equal(computeSuperSwitchState({ kind: "claude", model: "opus", effort: "max", fresh: false }, activeAgy, { canSwitch: false }).canSubmit, false);
-
-  // normalizeSuperControlState + pickDraftForSuperKind
-  const cfg = {
-    agent_name: "super",
-    configured: { kind: "agy", model: "gemini-2.5-pro", effort: "high" },
-    runtime: { alive: true, status: "working", kind: "agy", model: "gemini-2.5-pro", effort: "high", pane_id: "p1", session_id: "sid-1" },
-    options: {
-      kinds: ["agy", "claude"],
-      models_by_kind: { agy: ["gemini-2.5-pro", "gemini-2.5-flash"], claude: ["opus", "sonnet", "haiku"] },
-      efforts_by_kind: { agy: ["", "low", "medium", "high", "xhigh", "max"], claude: ["", "low", "medium", "high", "xhigh", "max"] },
-    },
-    capabilities: { can_switch: true, switching: false },
-  };
-  const norm = normalizeSuperControlState(cfg);
-  assert.equal(norm.loaded, true);
-  assert.equal(norm.active.kind, "agy");
-  assert.equal(norm.active.status, "working");
-  assert.equal(norm.active.pane_id, "p1");
-  assert.deepEqual(norm.draft, { kind: "agy", model: "gemini-2.5-pro", effort: "high", fresh: false });
-  assert.equal(norm.switchState.canSubmit, false);
-
-  const pickedClaude = pickDraftForSuperKind(norm, "claude");
-  assert.deepEqual(pickedClaude, { kind: "claude", model: "opus", effort: "max", fresh: false });
-  const pickedBack = pickDraftForSuperKind({ ...norm, draft: pickedClaude }, "agy");
-  assert.deepEqual(pickedBack, { kind: "agy", model: "gemini-2.5-pro", effort: "high", fresh: false });
-});
-
-test("superSwitcherHTML renders CLI switch, model input, presets, efforts, same-CLI checkbox, and cross-CLI alert", () => {
-  const cfg = {
-    agent_name: "super",
-    configured: { kind: "agy", model: "gemini-2.5-pro", effort: "" },
-    runtime: { alive: true, status: "idle", kind: "agy", model: "gemini-2.5-pro", effort: "" },
-    options: {
-      kinds: ["agy", "claude"],
-      models_by_kind: { agy: ["gemini-2.5-pro", "gemini-2.5-flash"], claude: ["opus", "sonnet", "haiku"] },
-      efforts_by_kind: { agy: ["", "low", "medium", "high", "xhigh", "max"], claude: ["", "low", "medium", "high", "xhigh", "max"] },
-    },
-    capabilities: { can_switch: true, switching: false },
-  };
-
-  // Same-CLI render
-  const sameState = normalizeSuperControlState(cfg, { kind: "agy", model: "gemini-2.5-flash", effort: "medium", fresh: false });
-  const sameHtml = superSwitcherHTML(sameState);
-  assert.match(sameHtml, /data-section="super-switch"/);
-  assert.match(sameHtml, /Super 运行配置/);
-  assert.match(sameHtml, /在线/);
-  assert.match(sameHtml, /data-sw-kind="agy"/);
-  assert.match(sameHtml, /data-sw-kind="claude"/);
-  assert.match(sameHtml, /data-sw-model/);
-  assert.match(sameHtml, /data-sw-preset="gemini-2\.5-flash"/);
-  assert.match(sameHtml, /data-sw-effort=""[^>]*>默认</);
-  assert.match(sameHtml, /data-sw-effort="medium"/);
-  assert.doesNotMatch(sameHtml, /sv-sw-warn/, "no cross-CLI warning when staying on same CLI");
-  assert.match(sameHtml, /<input type="checkbox" data-sw-fresh>/, "same-CLI fresh checkbox is unlocked and unchecked");
-  assert.match(sameHtml, /应用并重启 Super/);
-
-  // Cross-CLI render
-  const crossState = normalizeSuperControlState(cfg, { kind: "claude", model: "opus", effort: "max", fresh: false });
-  const crossHtml = superSwitcherHTML(crossState);
-  assert.match(crossHtml, /sv-sw-warn" role="alert"/);
-  assert.match(crossHtml, /切换 CLI 将以全新会话（fresh）启动 Super/);
-  assert.match(crossHtml, /原会话上下文不会跨 CLI 续接/);
-  assert.match(crossHtml, /<input type="checkbox" data-sw-fresh checked disabled>/, "cross-CLI fresh checkbox is checked and disabled");
-  assert.match(crossHtml, /切换 CLI 并新开 Super/);
-  assert.match(crossHtml, /data-sw-preset="opus"/);
-
-  // Escapes unsafe model input
-  const xssState = normalizeSuperControlState(cfg, { kind: "agy", model: '"><script>x()</script>', effort: "", fresh: false });
-  const xssHtml = superSwitcherHTML(xssState);
-  assert.doesNotMatch(xssHtml, /<script>/);
-  assert.match(xssHtml, /&lt;script&gt;x\(\)&lt;\/script&gt;/);
-});
-
-test("popover DOM interaction: CLI switch, preset & typing keep focus, 3.5s quota poll preserves user draft, and submit handles success/error", async () => {
-  const { core, document } = loadCoreWithParsingDOM();
-  const anchor = document.createElement("button");
-  document.body.appendChild(anchor);
-
-  let currentCfg = {
-    agent_name: "super",
-    configured: { kind: "agy", model: "gemini-2.5-pro", effort: "" },
-    runtime: { alive: true, status: "idle", kind: "agy", model: "gemini-2.5-pro", effort: "", pane_id: "p1", session_id: "s1" },
-    options: {
-      kinds: ["agy", "claude"],
-      models_by_kind: { agy: ["gemini-2.5-pro", "gemini-2.5-flash"], claude: ["opus", "sonnet", "haiku"] },
-      efforts_by_kind: { agy: ["", "low", "medium", "high", "xhigh", "max"], claude: ["", "low", "medium", "high", "xhigh", "max"] },
-    },
-    capabilities: { can_switch: true, switching: false },
-  };
-  const now = Date.parse("2026-12-04T12:00:00Z");
-  let quotaBundle = {
-    superConfig: currentCfg,
-    statusline: { slot: "slot-a", model: "gemini-2.5-pro", ctx_pct: 32, quota_5h_pct: 90, quota_week_pct: 70, updated_at: "2026-12-04T11:59:00Z" },
-    claude: { five_hour_pct: 80, seven_day_pct: 60, updated_at: "2026-12-04T11:59:00Z" },
-  };
-
-  const switchCalls = [];
-  let switchHandler = async () => ({ ok: true });
-  let refreshCalls = 0;
-
-  core.renderStatusline(anchor, quotaBundle, now);
-  core.bindQuotaPopover(anchor, () => quotaBundle, {
-    superControl: {
-      getConfig: () => currentCfg,
-      loadConfig: async () => currentCfg,
-      onSwitch: async (payload) => {
-        switchCalls.push(payload);
-        return switchHandler(payload);
-      },
-      onRefresh: () => { refreshCalls += 1; },
-    },
-  });
-
-  // Open popover
-  anchor.click();
-  await flush();
-  const pop = document.body.querySelector(".sv-quota-popover");
-  assert.ok(pop && !pop.hidden);
-  const controlHost = pop.querySelector(".sv-qp-control");
-  const quotasHost = pop.querySelector(".sv-qp-quotas");
-  assert.ok(controlHost && !controlHost.hidden, "renders .sv-qp-control container");
-  assert.ok(quotasHost && /90%/.test(quotasHost.innerHTML), "renders .sv-qp-quotas container");
-  assert.equal(controlHost.querySelector("[data-sw-submit]").disabled, true, "submit disabled when unchanged");
-
-  // Click Claude Code tab: popover stays open, warning appears, fresh checkbox locked+checked
-  controlHost.querySelector('[data-sw-kind="claude"]').click();
-  assert.equal(pop.hidden, false, "clicking inside popover does not trigger outside-click close");
-  assert.ok(controlHost.querySelector(".sv-sw-warn"), "cross-CLI alert renders immediately");
-  const freshCb = controlHost.querySelector("[data-sw-fresh]");
-  assert.equal(freshCb.checked, true);
-  assert.equal(freshCb.disabled, true);
-  const modelInput = controlHost.querySelector("[data-sw-model]");
-  assert.equal(modelInput.value, "opus");
-  assert.equal(controlHost.querySelector("[data-sw-submit]").disabled, false);
-
-  // Clicking preset chip updates input WITHOUT replacing DOM node
-  controlHost.querySelector('[data-sw-preset="sonnet"]').click();
-  assertSameNode(controlHost.querySelector("[data-sw-model]"), modelInput, "preset click keeps input node intact");
-  assert.equal(modelInput.value, "sonnet");
-  assert.equal(controlHost.querySelector('[data-sw-preset="sonnet"]').classList.contains("is-active"), true);
-
-  // Typing custom model updates live WITHOUT replacing DOM node or losing focus
-  modelInput.focus();
-  modelInput.value = "claude-sonnet-4-5";
-  modelInput.fire("input");
-  assertSameNode(controlHost.querySelector("[data-sw-model]"), modelInput, "input event never replaces DOM node");
-  assertSameNode(document.activeElement, modelInput, "input keeps focus while typing");
-  assert.equal(controlHost.querySelector('[data-sw-preset="sonnet"]').classList.contains("is-active"), false);
-  assert.equal(controlHost.querySelector("[data-sw-submit]").disabled, false);
-
-  // Background 3.5s quota polling updates .sv-qp-quotas WITHOUT touching .sv-qp-control draft!
-  quotaBundle = {
-    ...quotaBundle,
-    statusline: { ...quotaBundle.statusline, ctx_pct: 49, quota_5h_pct: 77 },
-  };
-  core.renderStatusline(anchor, quotaBundle, now);
-  assert.match(quotasHost.innerHTML, /49%/, "quotas container refreshes live on poll");
-  assert.match(quotasHost.innerHTML, /77%/);
-  assertSameNode(controlHost.querySelector("[data-sw-model]"), modelInput, "poll does NOT clobber .sv-qp-control");
-  assert.equal(modelInput.value, "claude-sonnet-4-5", "user draft survives background polling");
-
-  // Error submit preserves user draft and displays red error feedback
-  switchHandler = async () => ({ ok: false, error: "正在切换 Super，请稍候" });
-  controlHost.querySelector("[data-sw-submit]").click();
-  await flush();
-  assert.deepEqual({ ...switchCalls.at(-1) }, { kind: "claude", model: "claude-sonnet-4-5", effort: "max", fresh: true });
-  assert.equal(controlHost.querySelector("[data-sw-model]").value, "claude-sonnet-4-5", "draft preserved on error");
-  assert.equal(controlHost.querySelector("[data-sw-feedback]").dataset.tone, "error");
-  assert.match(controlHost.querySelector("[data-sw-feedback]").textContent, /正在切换 Super/);
-  assert.equal(controlHost.querySelector("[data-sw-submit]").disabled, false, "submit re-enabled on error");
-
-  // Click effort pill updates effort in place
-  controlHost.querySelector('[data-sw-effort="high"]').click();
-  assert.equal(controlHost.querySelector('[data-sw-effort="high"]').classList.contains("is-active"), true);
-  assert.equal(controlHost.querySelector('[data-sw-effort="high"]').getAttribute("aria-checked"), "true");
-
-  // Successful submit shows spinner while pending, then updates active state + green feedback + refreshes
-  let resolveSwitch;
-  switchHandler = () => new Promise((r) => { resolveSwitch = r; });
-  controlHost.querySelector("[data-sw-submit]").click();
-  assert.deepEqual({ ...switchCalls.at(-1) }, { kind: "claude", model: "claude-sonnet-4-5", effort: "high", fresh: true });
-  assert.equal(controlHost.querySelector("[data-sw-submit]").disabled, true, "disabled while submitting");
-  assert.ok(controlHost.querySelector(".sv-sw-spinner"), "shows spinner while submitting");
-
-  const nextCfg = {
-    ...currentCfg,
-    configured: { kind: "claude", model: "claude-sonnet-4-5", effort: "high" },
-    runtime: { alive: true, status: "idle", kind: "claude", model: "claude-sonnet-4-5", effort: "high", pane_id: "p2", session_id: "s2" },
-  };
-  currentCfg = nextCfg;
-  resolveSwitch({
-    ok: true,
-    forced_fresh: true,
-    fresh: true,
-    resumed: false,
-    current: nextCfg.runtime,
-    message: "已切换到 Claude Code (claude-sonnet-4-5)",
-    config: nextCfg,
-  });
-  await flush();
-  assert.equal(refreshCalls, 1, "triggers onRefresh after switch");
-  assert.equal(controlHost.querySelector("[data-sw-feedback]").dataset.tone, "ok");
-  assert.match(controlHost.querySelector("[data-sw-feedback]").textContent, /已切换到 Claude Code/);
-  assert.equal(controlHost.querySelector(".sv-sw-warn"), null, "cross-CLI alert clears once switched to active CLI");
-  assert.equal(controlHost.querySelector("[data-sw-submit]").disabled, true, "submit disabled once draft matches new active state");
-
-  // Same-CLI fresh checkbox change enables submit without clobbering input
-  const sameFreshCb = controlHost.querySelector("[data-sw-fresh]");
-  assert.equal(sameFreshCb.disabled, false, "same-CLI fresh checkbox is unlocked");
-  assert.equal(sameFreshCb.checked, false);
-  sameFreshCb.checked = true;
-  sameFreshCb.fire("change");
-  assert.equal(controlHost.querySelector("[data-sw-submit]").disabled, false, "checking fresh enables submit");
-
-  // Delayed loadConfig refresh does NOT clobber user's unsaved edits when reopening popover
-  let resolveDelayedCfg;
-  core.closeQuotaPopover(false);
-  core.bindQuotaPopover(anchor, () => quotaBundle, {
-    superControl: {
-      getConfig: () => currentCfg,
-      loadConfig: () => new Promise((r) => { resolveDelayedCfg = r; }),
-      onSwitch: async (payload) => { switchCalls.push(payload); return { ok: true, config: currentCfg }; },
-      onRefresh: () => {},
-    },
-  });
-  anchor.click();
-  const editInput = pop.querySelector("[data-sw-model]");
-  editInput.focus();
-  editInput.value = "haiku";
-  editInput.fire("input");
-  resolveDelayedCfg({
-    ...currentCfg,
-    runtime: { ...currentCfg.runtime, status: "working" },
-  });
-  await flush();
-  assert.equal(pop.querySelector("[data-sw-model]").value, "haiku", "delayed loadConfig preserves unsaved user draft");
-  assertSameNode(pop.querySelector("[data-sw-model]"), editInput, "delayed loadConfig keeps focused input node intact");
-  assert.match(pop.querySelector(".sv-sw-status").textContent, /忙碌/, "delayed loadConfig still updates live status pill");
-});
-
-test("page: super.js integrates GET /api/super/config, POST /api/super/switch, super_profile capsule, 409 & 401 handling", async () => {
-  const html = fs.readFileSync(path.join(__dirname, "super.html"), "utf8");
-  assert.match(html, /id="super-statusline"[^>]*aria-label="Super 运行配置与额度详情"/);
-  const streamCss = fs.readFileSync(path.join(__dirname, "super-stream.css"), "utf8");
-  assert.match(streamCss, /\.sv-sw-warn/);
-  assert.match(streamCss, /html\[data-theme="light"\] \.sv-sw-warn/);
-  assert.match(streamCss, /@media \(max-width: 560px\)/);
-
-  let serverCfg = {
-    agent_name: "super",
-    configured: { kind: "agy", model: "gemini-2.5-pro", effort: "" },
-    runtime: { alive: true, status: "idle", kind: "agy", model: "gemini-2.5-pro", effort: "", pane_id: "pane-1", session_id: "sid-1" },
-    options: {
-      kinds: ["agy", "claude"],
-      models_by_kind: { agy: ["gemini-2.5-pro", "gemini-2.5-flash"], claude: ["opus", "sonnet", "haiku"] },
-      efforts_by_kind: { agy: ["", "low", "medium", "high", "xhigh", "max"], claude: ["", "low", "medium", "high", "xhigh", "max"] },
-    },
-    capabilities: { can_switch: true, switching: false },
-  };
-  let serverProfile = { kind: "agy", model: "gemini-2.5-pro", effort: "" };
-  const switchReqs = [];
-  let switchMode = "ok";
-
-  const board = fakeBoard();
-  const origFetch = board.fetch;
-  board.fetch = async (url, init = {}) => {
-    const u = String(url);
-    if (u === "/api/super/config" && (!init.method || init.method === "GET")) {
-      assert.equal(init.credentials, "same-origin");
-      assert.equal(init.cache, "no-store");
-      return jsonResponse(200, serverCfg);
-    }
-    if (u === "/api/super/switch" && init.method === "POST") {
-      assert.equal(init.credentials, "same-origin");
-      assert.equal(init.headers["Content-Type"], "application/json");
-      const body = JSON.parse(init.body);
-      switchReqs.push(body);
-      if (switchMode === "409") {
-        return jsonResponse(409, { ok: false, error: "切换进行中，请稍后重试" });
-      }
-      if (switchMode === "401") {
-        return textResponse(401, "unauthorized");
-      }
-      const prev = { ...serverCfg.runtime };
-      const cross = body.kind !== prev.kind;
-      serverCfg = {
-        ...serverCfg,
-        configured: { kind: body.kind, model: body.model, effort: body.effort },
-        runtime: { alive: true, status: "idle", kind: body.kind, model: body.model, effort: body.effort, pane_id: "pane-2", session_id: "sid-2" },
-      };
-      serverProfile = { kind: body.kind, model: body.model, effort: body.effort };
-      return jsonResponse(200, {
-        ok: true,
-        forced_fresh: cross,
-        fresh: cross || body.fresh,
-        resumed: !(cross || body.fresh),
-        previous: prev,
-        current: serverCfg.runtime,
-        message: `已切换至 ${body.kind} · ${body.model}`,
-        config: serverCfg,
-      });
-    }
-    const resp = await origFetch(url, init);
-    if (new URL(u, ORIGIN).pathname === "/api/threads" && (!init.method || init.method === "GET")) {
-      const data = await resp.json();
-      data.super_profile = serverProfile;
-      return jsonResponse(200, data);
-    }
-    return resp;
-  };
-
-  const app = deskApp(board);
-  await flush();
-  await flush();
-
-  // Capsule is visible even with ZERO quota snapshots thanks to super_profile / super/config
-  const bar = app.$("super-statusline");
-  assert.equal(bar.hidden, false, "topbar capsule is visible via super_profile even with no quota snapshots");
-  assert.equal(bar.dataset.superKind, "agy");
-  assert.match(bar.innerHTML, /AGY.*gemini-2\.5-pro/);
-
-  // Open popover, switch to Claude opus + max
-  bar.click();
-  await flush();
-  const pop = app.document.body.querySelector(".sv-quota-popover");
-  assert.ok(pop && !pop.hidden);
-  pop.querySelector('[data-sw-kind="claude"]').click();
-  pop.querySelector("[data-sw-submit]").click();
-  await flush();
-  await flush();
-
-  assert.deepEqual(switchReqs[0], { kind: "claude", model: "opus", effort: "max", fresh: true });
-  assert.equal(bar.dataset.superKind, "claude");
-  assert.match(bar.innerHTML, /Claude.*opus.*max/);
-  assert.equal(pop.querySelector("[data-sw-feedback]").dataset.tone, "ok");
-
-  // Same-CLI model switch (opus -> sonnet, fresh=false)
-  pop.querySelector('[data-sw-preset="sonnet"]').click();
-  pop.querySelector("[data-sw-submit]").click();
-  await flush();
-  await flush();
-  assert.deepEqual(switchReqs[1], { kind: "claude", model: "sonnet", effort: "max", fresh: false });
-  assert.match(bar.innerHTML, /Claude.*sonnet.*max/);
-
-  // 409 conflict preserves draft and shows error
-  switchMode = "409";
-  pop.querySelector('[data-sw-preset="haiku"]').click();
-  pop.querySelector("[data-sw-submit]").click();
-  await flush();
-  assert.equal(pop.querySelector("[data-sw-model]").value, "haiku");
-  assert.equal(pop.querySelector("[data-sw-feedback]").dataset.tone, "error");
-  assert.match(pop.querySelector("[data-sw-feedback]").textContent, /切换进行中/);
-
-  // 401 redirects to /login
-  switchMode = "401";
-  pop.querySelector("[data-sw-submit]").click();
-  await flush();
-  assert.deepEqual(app.window.location.assigned, ["/login"]);
-});
-
-function makeSyntheticCatalogConfig() {
-  return {
-    agent_name: "super",
-    configured: { kind: "agy", model: "alpha-pro-xhigh", effort: "" },
-    runtime: {
-      alive: true,
-      status: "idle",
-      kind: "agy",
-      model: "alpha-pro-xhigh",
-      effort: "",
-      pane_id: "pane-cat-1",
-      session_id: "sid-cat-1",
-    },
-    options: {
-      kinds: ["agy", "claude"],
-      models_by_kind: {
-        agy: [
-          "alpha-pro-low",
-          "alpha-pro-medium",
-          "alpha-pro-high",
-          "alpha-pro-xhigh",
-          "beta-core-low",
-          "beta-core-medium",
-          "beta-core-high",
-          "router-alpha",
-        ],
-        claude: ["claude-tier-a", "claude-tier-b", "claude-legacy-a"],
-      },
-      efforts_by_kind: {
-        agy: ["", "low", "medium", "high", "xhigh", "max"],
-        claude: ["", "low", "medium", "high", "xhigh", "max"],
-      },
-      catalog_by_kind: {
-        agy: {
-          source: "cli",
-          discovered_at: "2026-12-04T12:00:00Z",
-          models: [
-            {
-              id: "alpha-pro",
-              name: "Alpha Pro",
-              section: "main",
-              source: "cli",
-              effort_mode: "model_suffix",
-              efforts: ["low", "medium", "high", "xhigh"],
-              default_effort: "high",
-              variants: {
-                low: "alpha-pro-low",
-                medium: "alpha-pro-medium",
-                high: "alpha-pro-high",
-                xhigh: "alpha-pro-xhigh",
-              },
-            },
-            {
-              id: "beta-core",
-              name: "Beta Core",
-              section: "main",
-              source: "cli",
-              effort_mode: "model_suffix",
-              efforts: ["low", "medium", "high"],
-              default_effort: "medium",
-              variants: {
-                low: "beta-core-low",
-                medium: "beta-core-medium",
-                high: "beta-core-high",
-              },
-            },
-            {
-              id: "router-alpha",
-              name: "Router Alpha",
-              section: "main",
-              source: "cli",
-              effort_mode: "none",
-              efforts: [],
-              default_effort: "",
-            },
-          ],
-        },
-        claude: {
-          source: "cli",
-          catalog_version: 6806,
-          discovered_at: "2026-12-04T12:00:00Z",
-          models: [
-            {
-              id: "claude-tier-a",
-              name: "Tier A",
-              short_name: "tier-a",
-              family: "tier-a",
-              aliases: ["opus"],
-              section: "main",
-              source: "cli",
-              effort_mode: "flag",
-              efforts: ["low", "medium", "high", "xhigh", "max"],
-              default_effort: "medium",
-            },
-            {
-              id: "claude-tier-b",
-              name: "Tier B",
-              short_name: "tier-b",
-              family: "tier-b",
-              aliases: ["sonnet"],
-              section: "main",
-              source: "cli",
-              effort_mode: "flag",
-              efforts: ["low", "medium", "high", "max"],
-              default_effort: "medium",
-            },
-            {
-              id: "claude-legacy-a",
-              name: "Legacy A",
-              short_name: "legacy-a",
-              family: "legacy",
-              aliases: ["haiku"],
-              section: "overflow",
-              source: "cli",
-              effort_mode: "none",
-              efforts: [],
-              default_effort: "",
-            },
-          ],
-        },
-      },
-    },
-    capabilities: { can_switch: true, switching: false },
-  };
-}
-
-test("normalizeCatalogKind, resolveCatalogModel & resolveSuperSubmission cover model_suffix, flag, none, fallback & custom modes", () => {
-  const cfg = makeSyntheticCatalogConfig();
-  const agyCat = normalizeCatalogKind(
-    cfg.options.catalog_by_kind.agy,
-    cfg.options.models_by_kind.agy,
-    cfg.options.efforts_by_kind.agy,
-    "agy"
-  );
-  const claudeCat = normalizeCatalogKind(
-    cfg.options.catalog_by_kind.claude,
-    cfg.options.models_by_kind.claude,
-    cfg.options.efforts_by_kind.claude,
-    "claude"
-  );
-
-  assert.equal(agyCat.source, "cli");
-  assert.equal(agyCat.catalogVersion, null);
-  assert.equal(agyCat.discoveredAt, "2026-12-04T12:00:00Z");
-  assert.equal(agyCat.models.length, 3);
-  assert.equal(claudeCat.catalogVersion, 6806);
-  assert.equal(claudeCat.models[2].section, "overflow");
-
-  // Backward-compatible fallback synthesis when catalog_by_kind is absent
-  const fbCat = normalizeCatalogKind(null, ["model-a", "model-b"], ["", "low", "high"], "agy");
-  assert.equal(fbCat.source, "fallback");
-  assert.equal(fbCat.models.length, 2);
-  assert.equal(fbCat.models[0].effort_mode, "flag");
-  assert.deepEqual(fbCat.models[0].efforts, ["low", "high"]);
-
-  // Defensive degradation: model_suffix without variants degrades to none
-  const brokenCat = normalizeCatalogKind(
-    { source: "cli", models: [{ id: "broken-m", name: "Broken", effort_mode: "model_suffix", efforts: ["high"] }] },
-    [],
-    ["", "high"],
-    "agy"
-  );
-  assert.equal(brokenCat.models[0].effort_mode, "none");
-  assert.deepEqual(brokenCat.models[0].efforts, []);
-
-  // resolveCatalogModel: exact variant, base id, alias (case-insensitive), none, unknown
-  const hitVariant = resolveCatalogModel(agyCat, "alpha-pro-xhigh");
-  assert.equal(hitVariant.model.id, "alpha-pro");
-  assert.equal(hitVariant.matchedEffort, "xhigh");
-  assert.equal(hitVariant.isVariant, true);
-
-  const hitBase = resolveCatalogModel(agyCat, "beta-core");
-  assert.equal(hitBase.model.id, "beta-core");
-  assert.equal(hitBase.matchedEffort, "medium");
-  assert.equal(hitBase.isVariant, false);
-
-  const hitAlias = resolveCatalogModel(claudeCat, "OPUS", "xhigh");
-  assert.equal(hitAlias.model.id, "claude-tier-a");
-  assert.equal(hitAlias.matchedEffort, "xhigh");
-  assert.equal(hitAlias.isVariant, false);
-
-  assert.equal(resolveCatalogModel(claudeCat, "custom-model[1m]"), null);
-
-  // resolveSuperSubmission: model_suffix 4-tier vs 3-tier
-  const subAgy4 = resolveSuperSubmission("agy", "alpha-pro-xhigh", "", agyCat);
-  assert.equal(subAgy4.effortMode, "model_suffix");
-  assert.deepEqual(subAgy4.validEfforts, ["low", "medium", "high", "xhigh"]);
-  assert.equal(subAgy4.activeEffort, "xhigh");
-  assert.equal(subAgy4.model, "alpha-pro-xhigh");
-  assert.equal(subAgy4.effort, "");
-
-  // Base family id with unsupported effort falls back to default_effort
-  const subAgy3Clamp = resolveSuperSubmission("agy", "beta-core", "xhigh", agyCat);
-  assert.equal(subAgy3Clamp.effortMode, "model_suffix");
-  assert.deepEqual(subAgy3Clamp.validEfforts, ["low", "medium", "high"]);
-  assert.equal(subAgy3Clamp.activeEffort, "medium");
-  assert.equal(subAgy3Clamp.model, "beta-core-medium");
-  assert.equal(subAgy3Clamp.effort, "");
-
-  // Explicit supported effort override on model_suffix maps to concrete variant with effort=""
-  const subAgyOverride = resolveSuperSubmission("agy", "beta-core", "high", agyCat);
-  assert.equal(subAgyOverride.activeEffort, "high");
-  assert.equal(subAgyOverride.model, "beta-core-high");
-  assert.equal(subAgyOverride.effort, "");
-
-  // Standalone none model strips effort and exposes no effort pills
-  const subNone = resolveSuperSubmission("agy", "router-alpha", "high", agyCat);
-  assert.equal(subNone.effortMode, "none");
-  assert.deepEqual(subNone.validEfforts, []);
-  assert.equal(subNone.activeEffort, "");
-  assert.equal(subNone.model, "router-alpha");
-  assert.equal(subNone.effort, "");
-
-  // Claude flag: 5-tier supports xhigh, 4-tier clamps xhigh -> ""
-  const subCl5 = resolveSuperSubmission("claude", "claude-tier-a", "xhigh", claudeCat);
-  assert.equal(subCl5.effortMode, "flag");
-  assert.deepEqual(subCl5.validEfforts, ["", "low", "medium", "high", "xhigh", "max"]);
-  assert.equal(subCl5.activeEffort, "xhigh");
-  assert.equal(subCl5.model, "claude-tier-a");
-  assert.equal(subCl5.effort, "xhigh");
-
-  const subClAlias = resolveSuperSubmission("claude", "opus", "", claudeCat);
-  assert.equal(subClAlias.model, "opus");
-  assert.equal(subClAlias.effort, "");
-  assert.equal(subClAlias.defaultEffort, "medium");
-
-  const subCl4Clamp = resolveSuperSubmission("claude", "claude-tier-b", "xhigh", claudeCat);
-  assert.equal(subCl4Clamp.effortMode, "flag");
-  assert.deepEqual(subCl4Clamp.validEfforts, ["", "low", "medium", "high", "max"]);
-  assert.equal(subCl4Clamp.activeEffort, "");
-  assert.equal(subCl4Clamp.model, "claude-tier-b");
-  assert.equal(subCl4Clamp.effort, "");
-
-  // Claude none model
-  const subClNone = resolveSuperSubmission("claude", "claude-legacy-a", "max", claudeCat);
-  assert.equal(subClNone.effortMode, "none");
-  assert.deepEqual(subClNone.validEfforts, []);
-  assert.equal(subClNone.effort, "");
-
-  // Custom manual model with [1m] bracket suffix falls back to efforts_by_kind
-  const subCustom = resolveSuperSubmission("claude", "  custom-model[1m]  ", "high", claudeCat);
-  assert.equal(subCustom.effortMode, "custom");
-  assert.equal(subCustom.isCustom, true);
-  assert.equal(subCustom.model, "custom-model[1m]");
-  assert.equal(subCustom.effort, "high");
-  assert.deepEqual(subCustom.validEfforts, ["", "low", "medium", "high", "xhigh", "max"]);
-
-  // pickDraftForCatalogModel effort preservation & clamping
-  const agyDraft4High = { kind: "agy", model: "alpha-pro-high", effort: "", fresh: false };
-  assert.deepEqual(
-    pickDraftForCatalogModel(agyDraft4High, agyCat.models[1], agyCat),
-    { kind: "agy", model: "beta-core-high", effort: "", fresh: false },
-    "preserves matching effort tier when switching model_suffix families"
-  );
-  const agyDraft4Xhigh = { kind: "agy", model: "alpha-pro-xhigh", effort: "", fresh: false };
-  assert.deepEqual(
-    pickDraftForCatalogModel(agyDraft4Xhigh, agyCat.models[1], agyCat),
-    { kind: "agy", model: "beta-core-medium", effort: "", fresh: false },
-    "drops unsupported xhigh and falls back to default_effort when switching to 3-tier family"
-  );
-  assert.deepEqual(
-    pickDraftForCatalogModel(agyDraft4Xhigh, agyCat.models[2], agyCat),
-    { kind: "agy", model: "router-alpha", effort: "", fresh: false },
-    "clears effort when switching to standalone none model"
-  );
-});
-
-test("superSwitcherHTML renders grouped family chips, linked effort pills, none hint, overflow toggle, and refresh button", () => {
-  const cfg = makeSyntheticCatalogConfig();
-
-  // 1. AGY model_suffix (4-tier): ONE chip for Alpha Pro, no 默认 pill, shows 随模型变体切换 hint + refresh button
-  const agyState = normalizeSuperControlState(cfg);
-  const agyHtml = superSwitcherHTML({ ...agyState, refreshing: true });
-  assert.match(agyHtml, /class="sv-sw-refresh is-loading"[^>]*data-sw-refresh[^>]*disabled/);
-  assert.match(agyHtml, /data-sw-preset="alpha-pro"[^>]*aria-pressed="true"[^>]*>Alpha Pro</);
-  assert.match(agyHtml, /data-sw-preset="beta-core"[^>]*aria-pressed="false"[^>]*>Beta Core</);
-  assert.match(agyHtml, /data-sw-preset="router-alpha"[^>]*>Router Alpha</);
-  assert.doesNotMatch(agyHtml, /data-sw-preset="alpha-pro-xhigh"/, "variants collapse into single family chip");
-  assert.match(agyHtml, /随模型变体切换/);
-  assert.doesNotMatch(agyHtml, /data-sw-effort=""/, "model_suffix renders no 默认 pill");
-  assert.match(agyHtml, /aria-checked="true"[^>]*data-sw-effort="xhigh"/);
-
-  // 2. AGY standalone none model: hides effort pills and shows inline none hint
-  const noneState = normalizeSuperControlState(cfg, { kind: "agy", model: "router-alpha", effort: "", fresh: false });
-  const noneHtml = superSwitcherHTML(noneState);
-  assert.match(noneHtml, /class="sv-sw-effort-none">该模型无独立 Effort 档位</);
-  assert.doesNotMatch(noneHtml, /data-sw-effort=/, "none mode renders zero effort pills");
-
-  // 3. Claude flag (4-tier, no xhigh) + collapsed overflow toggle
-  const claudeCollapsed = normalizeSuperControlState(cfg, { kind: "claude", model: "claude-tier-b", effort: "xhigh", fresh: false });
-  const claudeHtml = superSwitcherHTML(claudeCollapsed);
-  assert.match(claudeHtml, /data-sw-effort=""[^>]*>默认 \(medium\)</);
-  assert.doesNotMatch(claudeHtml, /data-sw-effort="xhigh"/, "4-tier Claude model omits xhigh pill");
-  assert.match(claudeHtml, /data-sw-toggle-more[^>]*aria-expanded="false"[^>]*>更多模型 \(1\) ▾</);
-  assert.doesNotMatch(claudeHtml, /data-sw-preset="claude-legacy-a"/, "overflow model hidden while collapsed");
-
-  // 4. Expanded overflow reveals legacy model chip
-  const claudeExpandedHtml = superSwitcherHTML({ ...claudeCollapsed, overflowExpanded: true });
-  assert.match(claudeExpandedHtml, /data-sw-toggle-more[^>]*aria-expanded="true"[^>]*>收起更多模型 ▴</);
-  assert.match(claudeExpandedHtml, /data-sw-preset="claude-legacy-a"[^>]*>Legacy A</);
-});
-
-test("popover DOM dynamic catalog linkage: AGY/Claude effort clamping, overflow toggle, focus-preserving typing, and refresh", async () => {
-  const { core, document } = loadCoreWithParsingDOM();
-  const anchor = document.createElement("button");
-  document.body.appendChild(anchor);
-
-  let currentCfg = makeSyntheticCatalogConfig();
-  const quotaBundle = {
-    superConfig: currentCfg,
-    statusline: { slot: "slot-a", model: "alpha-pro-xhigh", ctx_pct: 25, quota_5h_pct: 92, quota_week_pct: 80, updated_at: "2026-12-04T11:59:00Z" },
-  };
-
-  const loadCalls = [];
-  const switchCalls = [];
-  let pendingRefreshResolve = null;
-  let pendingRefreshReject = null;
-
-  core.renderStatusline(anchor, quotaBundle, Date.parse("2026-12-04T12:00:00Z"));
-  core.bindQuotaPopover(anchor, () => quotaBundle, {
-    superControl: {
-      getConfig: () => currentCfg,
-      loadConfig: (opts = {}) => {
-        loadCalls.push(opts);
-        if (opts && opts.refresh) {
-          return new Promise((resolve, reject) => {
-            pendingRefreshResolve = resolve;
-            pendingRefreshReject = reject;
-          });
-        }
-        return Promise.resolve(currentCfg);
-      },
-      onSwitch: async (payload) => {
-        switchCalls.push(payload);
-        return { ok: true, config: currentCfg };
-      },
-      onRefresh: () => {},
-    },
-  });
-
-  anchor.click();
-  await flush();
-  const pop = document.body.querySelector(".sv-quota-popover");
-  const controlHost = pop.querySelector(".sv-qp-control");
-  const modelInput = controlHost.querySelector("[data-sw-model]");
-  assert.equal(modelInput.value, "alpha-pro-xhigh");
-  assert.deepEqual(
-    controlHost.querySelectorAll("[data-sw-effort]").map((el) => el.dataset.swEffort),
-    ["low", "medium", "high", "xhigh"]
-  );
-  assert.equal(controlHost.querySelector('[data-sw-effort="xhigh"]').classList.contains("is-active"), true);
-
-  // 1. AGY: switching from 4-tier alpha-pro-xhigh to 3-tier beta-core drops xhigh -> beta-core-medium, effort=""
-  controlHost.querySelector('[data-sw-preset="beta-core"]').click();
-  assertSameNode(controlHost.querySelector("[data-sw-model]"), modelInput, "chip click preserves model input DOM node");
-  assert.equal(modelInput.value, "beta-core-medium");
-  assert.equal(controlHost.querySelector('[data-sw-preset="beta-core"]').classList.contains("is-active"), true);
-  assert.deepEqual(
-    controlHost.querySelectorAll("[data-sw-effort]").map((el) => el.dataset.swEffort),
-    ["low", "medium", "high"],
-    "3-tier family renders only low/medium/high pills"
-  );
-  assert.equal(controlHost.querySelector('[data-sw-effort="medium"]').classList.contains("is-active"), true);
-
-  // Clicking high effort pill updates model input live to beta-core-high and submits concrete variant with effort=""
-  controlHost.querySelector('[data-sw-effort="high"]').click();
-  assert.equal(modelInput.value, "beta-core-high");
-  assert.equal(controlHost.querySelector('[data-sw-effort="high"]').classList.contains("is-active"), true);
-
-  // Switching to standalone router-alpha hides effort pills and shows inline note
-  controlHost.querySelector('[data-sw-preset="router-alpha"]').click();
-  assert.equal(modelInput.value, "router-alpha");
-  assert.equal(controlHost.querySelectorAll("[data-sw-effort]").length, 0);
-  assert.match(controlHost.querySelector(".sv-sw-effort-none").textContent, /该模型无独立 Effort 档位/);
-
-  // Submit standalone model sends effort: ""
-  controlHost.querySelector("[data-sw-submit]").click();
-  await flush();
-  assert.deepEqual({ ...switchCalls.at(-1) }, { kind: "agy", model: "router-alpha", effort: "", fresh: false });
-
-  // 2. Typing into [data-sw-model] keeps focus intact across model_suffix -> none -> custom [1m]
-  const typedInput = controlHost.querySelector("[data-sw-model]");
-  typedInput.focus();
-  typedInput.value = "beta-core-low";
-  typedInput.fire("input");
-  assertSameNode(controlHost.querySelector("[data-sw-model]"), typedInput, "typing never rebuilds input");
-  assertSameNode(document.activeElement, typedInput, "typing keeps focus");
-  assert.equal(controlHost.querySelector('[data-sw-preset="beta-core"]').classList.contains("is-active"), true);
-  assert.deepEqual(
-    controlHost.querySelectorAll("[data-sw-effort]").map((el) => el.dataset.swEffort),
-    ["low", "medium", "high"]
-  );
-  assert.equal(controlHost.querySelector('[data-sw-effort="low"]').classList.contains("is-active"), true);
-
-  typedInput.value = "router-alpha";
-  typedInput.fire("input");
-  assertSameNode(document.activeElement, typedInput, "focus stays when effort host switches to none");
-  assert.equal(controlHost.querySelectorAll("[data-sw-effort]").length, 0);
-
-  typedInput.value = "custom-model[1m]";
-  typedInput.fire("input");
-  assertSameNode(document.activeElement, typedInput, "focus stays when switching to custom model");
-  assert.equal(controlHost.querySelectorAll(".sv-sw-chip.is-active").length, 0);
-  assert.deepEqual(
-    controlHost.querySelectorAll("[data-sw-effort]").map((el) => el.dataset.swEffort),
-    ["", "low", "medium", "high", "xhigh", "max"]
-  );
-
-  // 3. Refresh button triggers loadConfig({ refresh: true }), spins while pending, updates catalog & preserves focused draft
-  const refreshBtn = controlHost.querySelector("[data-sw-refresh]");
-  refreshBtn.click();
-  assert.deepEqual({ ...loadCalls.at(-1) }, { refresh: true });
-  assert.equal(refreshBtn.classList.contains("is-loading"), true, "refresh button spins while loading");
-  assert.equal(refreshBtn.disabled, true);
-
-  const refreshedCfg = {
-    ...currentCfg,
-    options: {
-      ...currentCfg.options,
-      catalog_by_kind: {
-        ...currentCfg.options.catalog_by_kind,
-        agy: {
-          ...currentCfg.options.catalog_by_kind.agy,
-          models: [
-            ...currentCfg.options.catalog_by_kind.agy.models,
-            {
-              id: "gamma-ultra",
-              name: "Gamma Ultra",
-              section: "main",
-              source: "cli",
-              effort_mode: "none",
-              efforts: [],
-              default_effort: "",
-            },
-          ],
-        },
-      },
-    },
-  };
-  currentCfg = refreshedCfg;
-  pendingRefreshResolve(refreshedCfg);
-  await flush();
-  assert.equal(controlHost.querySelector("[data-sw-refresh]").classList.contains("is-loading"), false);
-  assert.equal(controlHost.querySelector("[data-sw-refresh]").disabled, false);
-  assert.ok(controlHost.querySelector('[data-sw-preset="gamma-ultra"]'), "newly discovered model chip appears after refresh");
-  assertSameNode(controlHost.querySelector("[data-sw-model]"), typedInput, "refresh while focused keeps input node intact");
-  assert.equal(typedInput.value, "custom-model[1m]", "refresh preserves user's in-progress custom input");
-
-  // Failed refresh clears loading spinner, shows error feedback, and keeps focused input & draft intact
-  controlHost.querySelector("[data-sw-refresh]").click();
-  assert.equal(controlHost.querySelector("[data-sw-refresh]").classList.contains("is-loading"), true);
-  pendingRefreshReject(new Error("boom"));
-  await flush();
-  assert.equal(controlHost.querySelector("[data-sw-refresh]").classList.contains("is-loading"), false);
-  assert.equal(controlHost.querySelector("[data-sw-refresh]").disabled, false);
-  assert.equal(controlHost.querySelector("[data-sw-feedback]").dataset.tone, "error");
-  assert.match(controlHost.querySelector("[data-sw-feedback]").textContent, /刷新模型列表失败/);
-  assertSameNode(controlHost.querySelector("[data-sw-model]"), typedInput, "failed refresh preserves focused input node");
-  assert.equal(typedInput.value, "custom-model[1m]");
-
-  // 4. Claude switching: 5-tier (xhigh) -> 4-tier (clamps to "") -> overflow expand/collapse -> none model
-  controlHost.querySelector('[data-sw-kind="claude"]').click();
-  const clInput = controlHost.querySelector("[data-sw-model]");
-  assert.equal(clInput.value, "claude-tier-a");
-  assert.deepEqual(
-    controlHost.querySelectorAll("[data-sw-effort]").map((el) => el.dataset.swEffort),
-    ["", "low", "medium", "high", "xhigh", "max"]
-  );
-  controlHost.querySelector('[data-sw-effort="xhigh"]').click();
-  assert.equal(controlHost.querySelector('[data-sw-effort="xhigh"]').classList.contains("is-active"), true);
-
-  // Switch to 4-tier claude-tier-b (no xhigh): clamps effort to "" and drops xhigh pill
-  controlHost.querySelector('[data-sw-preset="claude-tier-b"]').click();
-  assert.equal(clInput.value, "claude-tier-b");
-  assert.deepEqual(
-    controlHost.querySelectorAll("[data-sw-effort]").map((el) => el.dataset.swEffort),
-    ["", "low", "medium", "high", "max"]
-  );
-  assert.equal(controlHost.querySelector('[data-sw-effort=""]').classList.contains("is-active"), true);
-
-  // Bracketed context suffix on known 4-tier model inherits its exact efforts and preserves [1m] in submission
-  const clBracketResolved = core.resolveSuperSubmission(
-    "claude",
-    "claude-tier-b[1m]",
-    "xhigh",
-    core.normalizeCatalogKind(currentCfg.options.catalog_by_kind.claude, null, null, "claude")
-  );
-  assert.equal(clBracketResolved.model, "claude-tier-b[1m]");
-  assert.equal(clBracketResolved.effortMode, "flag");
-  assert.deepEqual([...clBracketResolved.validEfforts], ["", "low", "medium", "high", "max"]);
-  assert.equal(clBracketResolved.effort, "", "unsupported xhigh clamps even with [1m] suffix");
-
-  // Overflow toggle expands & collapses legacy models cleanly without replacing input
-  assert.equal(controlHost.querySelector('[data-sw-preset="claude-legacy-a"]'), null);
-  controlHost.querySelector("[data-sw-toggle-more]").click();
-  assertSameNode(controlHost.querySelector("[data-sw-model]"), clInput, "overflow toggle preserves input node");
-  assert.equal(controlHost.querySelector("[data-sw-toggle-more]").getAttribute("aria-expanded"), "true");
-  assert.ok(controlHost.querySelector('[data-sw-preset="claude-legacy-a"]'));
-
-  // Select overflow none model: hides effort pills & submits effort=""
-  controlHost.querySelector('[data-sw-preset="claude-legacy-a"]').click();
-  assert.equal(clInput.value, "claude-legacy-a");
-  assert.equal(controlHost.querySelectorAll("[data-sw-effort]").length, 0);
-  assert.match(controlHost.querySelector(".sv-sw-effort-none").textContent, /该模型无独立 Effort 档位/);
-
-  // Collapse overflow back
-  controlHost.querySelector("[data-sw-toggle-more]").click();
-  assert.equal(controlHost.querySelector("[data-sw-toggle-more]").getAttribute("aria-expanded"), "false");
-  assert.equal(controlHost.querySelector('[data-sw-preset="claude-legacy-a"]'), null);
-
-  controlHost.querySelector("[data-sw-submit]").click();
-  await flush();
-  assert.deepEqual({ ...switchCalls.at(-1) }, { kind: "claude", model: "claude-legacy-a", effort: "", fresh: true });
-});
-
-test("page: super.js sends GET /api/super/config?refresh=1 on refresh button and submits resolved model_suffix payload", async () => {
-  const streamCss = fs.readFileSync(path.join(__dirname, "super-stream.css"), "utf8");
-  assert.match(streamCss, /\.sv \.sv-sw-refresh/);
-  assert.match(streamCss, /\.sv \.sv-sw-refresh\.is-loading/);
-  assert.match(streamCss, /\.sv \.sv-sw-more/);
-  assert.match(streamCss, /\.sv-sw-hint/);
-  assert.match(streamCss, /\.sv-sw-effort-none/);
-  assert.match(streamCss, /html\[data-theme="light"\] \.sv \.sv-sw-refresh/);
-  assert.match(streamCss, /html\[data-theme="light"\] \.sv \.sv-sw-more/);
-  assert.match(streamCss, /html\[data-theme="light"\] \.sv-sw-effort-none/);
-
-  let serverCfg = makeSyntheticCatalogConfig();
-  const configUrls = [];
-  const switchReqs = [];
-
-  const board = fakeBoard();
-  const origFetch = board.fetch;
-  board.fetch = async (url, init = {}) => {
-    const u = String(url);
-    if ((u === "/api/super/config" || u === "/api/super/config?refresh=1") && (!init.method || init.method === "GET")) {
-      assert.equal(init.credentials, "same-origin");
-      assert.equal(init.cache, "no-store");
-      configUrls.push(u);
-      if (u.endsWith("?refresh=1")) {
-        serverCfg = {
-          ...serverCfg,
-          options: {
-            ...serverCfg.options,
-            catalog_by_kind: {
-              ...serverCfg.options.catalog_by_kind,
-              agy: {
-                ...serverCfg.options.catalog_by_kind.agy,
-                models: [
-                  ...serverCfg.options.catalog_by_kind.agy.models,
-                  {
-                    id: "gamma-ultra",
-                    name: "Gamma Ultra",
-                    section: "main",
-                    source: "cli",
-                    effort_mode: "none",
-                    efforts: [],
-                    default_effort: "",
-                  },
-                ],
-              },
-            },
-          },
-        };
-      }
-      return jsonResponse(200, serverCfg);
-    }
-    if (u === "/api/super/switch" && init.method === "POST") {
-      const body = JSON.parse(init.body);
-      switchReqs.push(body);
-      serverCfg = {
-        ...serverCfg,
-        configured: { kind: body.kind, model: body.model, effort: body.effort },
-        runtime: { ...serverCfg.runtime, kind: body.kind, model: body.model, effort: body.effort },
-      };
-      return jsonResponse(200, { ok: true, current: serverCfg.runtime, config: serverCfg });
-    }
-    return origFetch(url, init);
-  };
-
-  const app = deskApp(board);
-  await flush();
-  await flush();
-
-  const bar = app.$("super-statusline");
-  bar.click();
-  await flush();
-  const pop = app.document.body.querySelector(".sv-quota-popover");
-  assert.ok(pop && !pop.hidden);
-  assert.ok(configUrls.includes("/api/super/config"));
-
-  // Click refresh button -> requests GET /api/super/config?refresh=1
-  pop.querySelector("[data-sw-refresh]").click();
-  await flush();
-  await flush();
-  assert.equal(configUrls.at(-1), "/api/super/config?refresh=1");
-  assert.ok(pop.querySelector('[data-sw-preset="gamma-ultra"]'), "refreshed catalog renders new chip");
-
-  // Select beta-core -> change effort to high -> submit sends beta-core-high with effort: ""
-  pop.querySelector('[data-sw-preset="beta-core"]').click();
-  pop.querySelector('[data-sw-effort="high"]').click();
-  pop.querySelector("[data-sw-submit]").click();
-  await flush();
-  await flush();
-  assert.deepEqual(switchReqs[0], { kind: "agy", model: "beta-core-high", effort: "", fresh: false });
-});
-
-test("pruned flagship-only catalog hides 更多模型 toggle while custom typed models still submit", () => {
-  const prunedCfg = {
-    agent_name: "super",
-    configured: { kind: "claude", model: "claude-tier-a", effort: "" },
-    runtime: { alive: true, status: "idle", kind: "claude", model: "claude-tier-a", effort: "", pane_id: "p1", session_id: "s1" },
-    options: {
-      kinds: ["agy", "claude"],
-      models_by_kind: { agy: ["alpha-pro-high"], claude: ["claude-tier-a", "claude-tier-b"] },
-      efforts_by_kind: {
-        agy: ["", "low", "medium", "high", "xhigh", "max"],
-        claude: ["", "low", "medium", "high", "xhigh", "max"],
-      },
-      catalog_by_kind: {
-        agy: {
-          source: "cli",
-          models: [
-            {
-              id: "alpha-pro",
-              name: "Alpha Pro",
-              section: "main",
-              source: "cli",
-              effort_mode: "model_suffix",
-              efforts: ["low", "medium", "high", "xhigh"],
-              default_effort: "high",
-              variants: { low: "alpha-pro-low", medium: "alpha-pro-medium", high: "alpha-pro-high", xhigh: "alpha-pro-xhigh" },
-            },
-          ],
-        },
-        claude: {
-          source: "cli",
-          catalog_version: 8100,
-          models: [
-            {
-              id: "claude-tier-a",
-              name: "Tier A",
-              section: "main",
-              source: "cli",
-              effort_mode: "flag",
-              efforts: ["low", "medium", "high", "xhigh", "max"],
-              default_effort: "medium",
-              aliases: ["tier-a"],
-            },
-            {
-              id: "claude-tier-b",
-              name: "Tier B",
-              section: "main",
-              source: "cli",
-              effort_mode: "flag",
-              efforts: ["low", "medium", "high", "xhigh", "max"],
-              default_effort: "medium",
-              aliases: ["tier-b"],
-            },
-          ],
-        },
-      },
-    },
-    capabilities: { can_switch: true, switching: false },
-  };
-
-  const state = normalizeSuperControlState(prunedCfg);
-  const html = superSwitcherHTML(state);
-  assert.doesNotMatch(html, /data-sw-toggle-more/, "no overflow items -> no 更多模型 toggle");
-  assert.match(html, /data-sw-preset="claude-tier-a"/);
-  assert.match(html, /data-sw-preset="claude-tier-b"/);
-
-  // Hand-typing a filtered/unlisted model still resolves as custom and remains submittable.
-  const customSw = computeSuperSwitchState(
-    { kind: "claude", model: "claude-legacy-manual", effort: "", fresh: false },
-    state.active,
-    { catalog: state.options.catalog_by_kind.claude, fallbackEfforts: state.options.efforts_by_kind.claude }
-  );
-  assert.equal(customSw.canSubmit, true);
-  assert.equal(customSw.submitModel, "claude-legacy-manual");
-  assert.equal(customSw.resolved.isCustom, true);
 });
 
 test("4-role filter defense: isVisibleRole, buildStreamItems, threadPreviewParts, and stream DOM never leak internal roles", () => {
@@ -10184,25 +9132,23 @@ test("P0-4: /api/quota independent polling, GET /api/threads?quota=0, disk-to-di
 
   assert.ok(seenThreadUrls.length >= 1);
   assert.equal(quotaReqs.length, 1, "fetches /api/quota once on boot");
-  assert.equal(configCalls, 1, "fetches /api/super/config once on boot");
+  assert.equal(configCalls, 0, "never calls removed /api/super/config endpoint");
   const bar = app.$("super-statusline");
   assert.equal(bar.hidden, false);
   assert.match(bar.innerHTML, /88%/);
 
-  // Repeated 3.5s thread polls with unchanged disk super_profile must NOT re-trigger /api/super/config
-  // and must NOT wipe latestQuota when /api/threads?quota=0 omits quota fields.
+  // Repeated 3.5s thread polls must NOT wipe latestQuota when /api/threads?quota=0 omits quota fields.
   await app.poll();
   await app.poll();
-  assert.equal(configCalls, 1, "no drift loop despite runtime/disk format difference");
+  assert.equal(configCalls, 0, "never calls removed /api/super/config endpoint");
   assert.equal(bar.hidden, false, "threads?quota=0 never wipes /api/quota state");
   assert.match(bar.innerHTML, /88%/);
 
-  // Changing disk super_profile on server triggers /api/super/config ONCE (not on subsequent polls).
+  // Changing disk super_profile on server updates statusline directly from /api/threads.
   diskProfile = { kind: "claude", model: "opus", effort: "max" };
   await app.poll();
-  assert.equal(configCalls, 2, "real disk super_profile change triggers one config refresh");
-  await app.poll();
-  assert.equal(configCalls, 2, "subsequent poll with same new disk profile does not loop");
+  assert.equal(configCalls, 0, "never calls removed /api/super/config endpoint");
+  assert.match(bar.innerHTML, /Claude/);
 
   // 15s quota timer sends If-None-Match and handles 304, then picks up updated ETag.
   await app.runTimers(15000);

@@ -2096,16 +2096,53 @@
     return { updatedAt, updatedRel, updatedClock, updatedFull, slots, otherSlots };
   }
 
-  const SUPER_KIND_LABELS = Object.freeze({ agy: "AGY", claude: "Claude Code" });
-  const DEFAULT_SUPER_KINDS = Object.freeze(["agy", "claude"]);
-  const DEFAULT_SUPER_MODELS = Object.freeze({
-    agy: Object.freeze(["gemini-2.5-pro"]),
-    claude: Object.freeze(["opus", "sonnet"]),
-  });
-  const DEFAULT_SUPER_EFFORTS = Object.freeze(["", "low", "medium", "high", "xhigh", "max"]);
-  const CROSS_CLI_FRESH_NOTICE = "切换 CLI 将以全新会话（fresh）启动 Super，原会话上下文不会跨 CLI 续接";
-  const SUPER_EFFORT_NONE_LABEL = "该模型无独立 Effort 档位";
-  const SUPER_REFRESH_ICON = '<svg class="sv-ico sv-sw-refresh-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/></svg>';
+  // agyAccountsView merges the live slot directory (GET /api/agy/accounts) with
+  // the normalized quota-cache metrics so the management section can render
+  // every slot with its latest quotas and action state.
+  function agyAccountsView(raw, cacheView, now = Date.now()) {
+    if (!raw || typeof raw !== "object") return null;
+    const rawSlots = Array.isArray(raw.slots) ? raw.slots : [];
+    if (!rawSlots.length && !raw.current) return null;
+    const metricsByName = new Map();
+    if (cacheView && Array.isArray(cacheView.slots)) {
+      for (const s of cacheView.slots) {
+        if (s && s.slot) metricsByName.set(s.slot, s);
+      }
+    }
+    const current = typeof raw.current === "string" ? raw.current.trim() : "";
+    const slots = [];
+    const seen = new Set();
+    for (const rawSlot of rawSlots) {
+      if (!rawSlot || typeof rawSlot !== "object") continue;
+      const name = String(rawSlot.name ?? "").trim();
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      const m = metricsByName.get(name) || null;
+      slots.push({
+        name,
+        active: Boolean(rawSlot.active) || name === current,
+        g5h: m?.g5h || null,
+        gWeek: m?.gWeek || null,
+        tp5h: m?.tp5h || null,
+        tpWeek: m?.tpWeek || null,
+      });
+    }
+    const ui = raw.ui && typeof raw.ui === "object" ? raw.ui : null;
+    const refresh = raw.refresh && typeof raw.refresh === "object" ? raw.refresh : null;
+    const refreshedAt = refresh && refresh.finished_at ? parseTime(refresh.finished_at) : null;
+    const refreshedValid = refreshedAt && Number.isFinite(refreshedAt.getTime()) && refreshedAt.getFullYear() > 2000;
+    const refreshedRel = refreshedValid ? formatRelativeTime(refresh.finished_at, now) : "";
+    return {
+      current,
+      configured: raw.configured !== false,
+      running: Boolean(raw.agy_running),
+      pids: Array.isArray(raw.agy_pids) ? raw.agy_pids : [],
+      slots,
+      ui,
+      refresh,
+      refreshedRel,
+    };
+  }
 
   function normalizeSuperKind(val) {
     const k = String(val ?? "").trim().toLowerCase();
@@ -2114,15 +2151,6 @@
 
   function normalizeSuperEffort(val) {
     return String(val ?? "").trim().toLowerCase();
-  }
-
-  function isValidSuperConfig(cfg) {
-    if (!cfg || typeof cfg !== "object") return false;
-    return Boolean(
-      (cfg.configured && typeof cfg.configured === "object") ||
-      (cfg.runtime && typeof cfg.runtime === "object") ||
-      (cfg.options && typeof cfg.options === "object")
-    );
   }
 
   function shortSuperModel(model, kind = "") {
@@ -2135,897 +2163,36 @@
     return raw;
   }
 
-  function resolveSuperSummary(superConfig, superProfile, agy) {
-    const cfg = isValidSuperConfig(superConfig) ? superConfig : null;
+  function resolveSuperSummary(superProfile, agy) {
     const prof = superProfile && typeof superProfile === "object" ? superProfile : null;
-    const rt = cfg?.runtime && typeof cfg.runtime === "object" ? cfg.runtime : null;
-    const conf = cfg?.configured && typeof cfg.configured === "object" ? cfg.configured : null;
-
-    const rtKind = normalizeSuperKind(rt?.kind);
-    const confKind = normalizeSuperKind(conf?.kind);
     const profKind = normalizeSuperKind(prof?.kind);
-    const kind = rtKind || confKind || profKind || (agy ? "agy" : "");
+    const kind = profKind || (agy ? "agy" : "");
     if (!kind) return null;
 
     let model = "";
     let effort = "";
-    let hasEffort = false;
-
-    if (rtKind) {
-      model = String(rt?.model ?? "").trim();
-      if (typeof rt?.effort === "string") {
-        effort = normalizeSuperEffort(rt.effort);
-        hasEffort = true;
-      }
-    }
-    if (!model && conf && (!confKind || confKind === kind)) {
-      model = String(conf.model ?? "").trim();
-    }
-    if (!hasEffort && conf && (!confKind || confKind === kind) && typeof conf.effort === "string") {
-      effort = normalizeSuperEffort(conf.effort);
-      hasEffort = true;
-    }
-    if (!model && prof && (!profKind || profKind === kind)) {
+    if (prof && (!profKind || profKind === kind)) {
       model = String(prof.model ?? "").trim();
-    }
-    if (!hasEffort && prof && (!profKind || profKind === kind) && typeof prof.effort === "string") {
-      effort = normalizeSuperEffort(prof.effort);
-      hasEffort = true;
+      if (typeof prof.effort === "string") {
+        effort = normalizeSuperEffort(prof.effort);
+      }
     }
     if (!model && kind === "agy" && agy?.model) {
       model = agy.model;
     }
 
-    const alive = rt ? Boolean(rt.alive) : null;
-    const status = rt && typeof rt.status === "string" ? rt.status.trim().toLowerCase() : "";
     return {
       kind,
       model,
       shortModel: shortSuperModel(model, kind),
       effort,
-      alive,
-      status,
-      hasExplicitSuper: Boolean(rtKind || confKind || profKind),
+      hasExplicitSuper: Boolean(profKind),
     };
-  }
-
-  function isCrossCli(selectedKind, activeKind) {
-    const sel = normalizeSuperKind(selectedKind);
-    const act = normalizeSuperKind(activeKind);
-    return Boolean(act && sel && sel !== act);
-  }
-
-  function normalizeSuperStringList(raw, fallback, allowEmpty = false) {
-    const src = Array.isArray(raw) ? raw : [];
-    const out = [];
-    const seen = new Set();
-    for (const item of src) {
-      if (typeof item !== "string") continue;
-      const val = allowEmpty ? item.trim().toLowerCase() : item.trim();
-      if (!allowEmpty && !val) continue;
-      if (seen.has(val)) continue;
-      seen.add(val);
-      out.push(val);
-    }
-    return out.length ? out : fallback.slice();
-  }
-
-  function normalizeCatalogVariants(rawVariants) {
-    if (!rawVariants || typeof rawVariants !== "object" || Array.isArray(rawVariants)) return null;
-    const out = {};
-    let count = 0;
-    for (const [k, v] of Object.entries(rawVariants)) {
-      const eff = normalizeSuperEffort(k);
-      const val = typeof v === "string" ? v.trim() : "";
-      if (!eff || !val) continue;
-      out[eff] = val;
-      count += 1;
-    }
-    return count > 0 ? out : null;
-  }
-
-  function normalizeCatalogKind(rawCatalog, fallbackModels, fallbackEfforts, kind) {
-    const normKind = normalizeSuperKind(kind);
-    const fbModels = normalizeSuperStringList(fallbackModels, DEFAULT_SUPER_MODELS[normKind] || [], false);
-    const fbEfforts = normalizeSuperStringList(fallbackEfforts, DEFAULT_SUPER_EFFORTS, true);
-    const nonEmptyFbEfforts = fbEfforts.filter(Boolean);
-
-    if (rawCatalog && typeof rawCatalog === "object" && Array.isArray(rawCatalog.models)) {
-      const source = typeof rawCatalog.source === "string" && rawCatalog.source.trim()
-        ? rawCatalog.source.trim()
-        : "fallback";
-      const rawVer = rawCatalog.catalog_version ?? rawCatalog.catalogVersion;
-      const numVer = rawVer !== undefined && rawVer !== null && rawVer !== "" ? Number(rawVer) : NaN;
-      const catalogVersion = Number.isFinite(numVer) && numVer > 0 ? numVer : null;
-      const rawDiscovered = rawCatalog.discovered_at ?? rawCatalog.discoveredAt;
-      const discoveredAt = typeof rawDiscovered === "string" ? rawDiscovered.trim() : "";
-
-      const models = [];
-      const seenIds = new Set();
-      for (const raw of rawCatalog.models) {
-        if (!raw || typeof raw !== "object") continue;
-        const id = typeof raw.id === "string" ? raw.id.trim() : "";
-        if (!id || seenIds.has(id)) continue;
-        seenIds.add(id);
-
-        const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : id;
-        const short_name = typeof (raw.short_name ?? raw.shortName) === "string"
-          ? String(raw.short_name ?? raw.shortName).trim()
-          : "";
-        const family = typeof raw.family === "string" ? raw.family.trim() : "";
-        const aliases = [];
-        const seenAliases = new Set();
-        if (Array.isArray(raw.aliases)) {
-          for (const a of raw.aliases) {
-            if (typeof a !== "string") continue;
-            const trimmed = a.trim();
-            const key = trimmed.toLowerCase();
-            if (!trimmed || seenAliases.has(key)) continue;
-            seenAliases.add(key);
-            aliases.push(trimmed);
-          }
-        }
-        const section = String(raw.section ?? "").trim().toLowerCase() === "overflow" ? "overflow" : "main";
-        const entrySource = typeof raw.source === "string" && raw.source.trim() ? raw.source.trim() : source;
-        const rawMode = String(raw.effort_mode ?? raw.effortMode ?? "").trim().toLowerCase();
-        const rawEfforts = [];
-        const seenEffs = new Set();
-        const hasEffortsArray = Array.isArray(raw.efforts);
-        if (hasEffortsArray) {
-          for (const e of raw.efforts) {
-            if (typeof e !== "string") continue;
-            const norm = normalizeSuperEffort(e);
-            if (!norm || seenEffs.has(norm)) continue;
-            seenEffs.add(norm);
-            rawEfforts.push(norm);
-          }
-        }
-        const rawVariants = normalizeCatalogVariants(raw.variants);
-        const rawDef = normalizeSuperEffort(raw.default_effort ?? raw.defaultEffort);
-
-        let effort_mode = "none";
-        let efforts = [];
-        let default_effort = "";
-        let variants = null;
-
-        const modeChoice = (rawMode === "model_suffix" || rawMode === "flag" || rawMode === "none")
-          ? rawMode
-          : (rawVariants ? "model_suffix" : (rawEfforts.length ? "flag" : "none"));
-
-        if (modeChoice === "model_suffix" && rawVariants) {
-          const ordered = [];
-          const used = new Set();
-          for (const e of rawEfforts) {
-            if (rawVariants[e] && !used.has(e)) {
-              used.add(e);
-              ordered.push(e);
-            }
-          }
-          for (const e of Object.keys(rawVariants)) {
-            if (!used.has(e)) {
-              used.add(e);
-              ordered.push(e);
-            }
-          }
-          if (ordered.length > 0) {
-            effort_mode = "model_suffix";
-            efforts = ordered;
-            default_effort = rawDef && ordered.includes(rawDef) ? rawDef : "";
-            variants = {};
-            for (const e of ordered) variants[e] = rawVariants[e];
-          }
-        } else if (modeChoice === "flag") {
-          const list = hasEffortsArray ? rawEfforts : nonEmptyFbEfforts.slice();
-          if (list.length > 0) {
-            effort_mode = "flag";
-            efforts = list;
-            default_effort = rawDef && list.includes(rawDef) ? rawDef : "";
-          }
-        }
-
-        models.push({
-          id,
-          name,
-          short_name,
-          family,
-          aliases,
-          section,
-          source: entrySource,
-          effort_mode,
-          efforts,
-          default_effort,
-          variants,
-        });
-      }
-
-      if (models.length > 0) {
-        return {
-          source,
-          catalogVersion,
-          discoveredAt,
-          models,
-          fallbackEfforts: fbEfforts,
-        };
-      }
-    }
-
-    return {
-      source: "fallback",
-      catalogVersion: null,
-      discoveredAt: "",
-      models: fbModels.map((m) => ({
-        id: m,
-        name: m,
-        short_name: "",
-        family: "",
-        aliases: [],
-        section: "main",
-        source: "fallback",
-        effort_mode: nonEmptyFbEfforts.length ? "flag" : "none",
-        efforts: nonEmptyFbEfforts.slice(),
-        default_effort: "",
-        variants: null,
-      })),
-      fallbackEfforts: fbEfforts,
-    };
-  }
-
-  function resolveCatalogModel(catalog, modelId, effort = "") {
-    const raw = String(modelId ?? "").trim();
-    const models = Array.isArray(catalog?.models) ? catalog.models : [];
-    if (!raw || !models.length) return null;
-    const lower = raw.toLowerCase();
-    const normEffort = normalizeSuperEffort(effort);
-
-    const buildDirectHit = (m, matchedAlias = "") => {
-      const mode = String(m.effort_mode ?? m.effortMode ?? "none").trim().toLowerCase();
-      const efforts = Array.isArray(m.efforts) ? m.efforts.map(normalizeSuperEffort).filter(Boolean) : [];
-      const rawDef = normalizeSuperEffort(m.default_effort ?? m.defaultEffort);
-      const defEff = rawDef && efforts.includes(rawDef) ? rawDef : "";
-      if (mode === "model_suffix") {
-        const variants = normalizeCatalogVariants(m.variants);
-        if (variants) {
-          for (const [k, v] of Object.entries(variants)) {
-            if (v === raw || v.toLowerCase() === lower) {
-              return matchedAlias
-                ? { model: m, matchedEffort: k, isVariant: true, matchedAlias }
-                : { model: m, matchedEffort: k, isVariant: true };
-            }
-          }
-        }
-        const matchedEffort = normEffort && efforts.includes(normEffort)
-          ? normEffort
-          : (defEff || efforts[0] || "");
-        return matchedAlias
-          ? { model: m, matchedEffort, isVariant: false, matchedAlias }
-          : { model: m, matchedEffort, isVariant: false };
-      }
-      if (mode === "flag") {
-        const matchedEffort = normEffort && efforts.includes(normEffort) ? normEffort : "";
-        return matchedAlias
-          ? { model: m, matchedEffort, isVariant: false, matchedAlias }
-          : { model: m, matchedEffort, isVariant: false };
-      }
-      return matchedAlias
-        ? { model: m, matchedEffort: "", isVariant: false, matchedAlias }
-        : { model: m, matchedEffort: "", isVariant: false };
-    };
-
-    // 1. Exact id match
-    for (const m of models) {
-      if (m && typeof m.id === "string" && m.id.trim() === raw) {
-        return buildDirectHit(m);
-      }
-    }
-    // 2. Exact variant match
-    for (const m of models) {
-      const variants = normalizeCatalogVariants(m?.variants);
-      if (!variants) continue;
-      for (const [e, v] of Object.entries(variants)) {
-        if (v === raw) {
-          return { model: m, matchedEffort: e, isVariant: true };
-        }
-      }
-    }
-    // 3. Case-insensitive alias match
-    for (const m of models) {
-      if (!Array.isArray(m?.aliases)) continue;
-      for (const a of m.aliases) {
-        if (typeof a === "string" && a.trim().toLowerCase() === lower) {
-          return buildDirectHit(m, a.trim());
-        }
-      }
-    }
-    // 4. Case-insensitive id match
-    for (const m of models) {
-      if (m && typeof m.id === "string" && m.id.trim().toLowerCase() === lower) {
-        return buildDirectHit(m);
-      }
-    }
-    // 5. Case-insensitive variant match
-    for (const m of models) {
-      const variants = normalizeCatalogVariants(m?.variants);
-      if (!variants) continue;
-      for (const [e, v] of Object.entries(variants)) {
-        if (v.toLowerCase() === lower) {
-          return { model: m, matchedEffort: e, isVariant: true };
-        }
-      }
-    }
-    // 6. Optional bracketed context suffix fallback (e.g. "model-id[1m]" -> "model-id")
-    const bracketMatch = raw.match(/^(.+)\[[A-Za-z0-9._-]{1,12}\]$/);
-    if (bracketMatch && bracketMatch[1]) {
-      return resolveCatalogModel(catalog, bracketMatch[1], effort);
-    }
-    return null;
-  }
-
-  function resolveSuperSubmission(kind, draftModel, draftEffort, catalog, fallbackEfforts = null) {
-    const normKind = normalizeSuperKind(kind);
-    const trimmedModel = String(draftModel ?? "").trim();
-    const normEffort = normalizeSuperEffort(draftEffort);
-    const fbEfforts = Array.isArray(fallbackEfforts) && fallbackEfforts.length
-      ? normalizeSuperStringList(fallbackEfforts, DEFAULT_SUPER_EFFORTS, true)
-      : (Array.isArray(catalog?.fallbackEfforts) && catalog.fallbackEfforts.length
-          ? catalog.fallbackEfforts.slice()
-          : DEFAULT_SUPER_EFFORTS.slice());
-
-    const hit = resolveCatalogModel(catalog, trimmedModel, normEffort);
-    if (!hit) {
-      return {
-        kind: normKind,
-        model: trimmedModel,
-        effort: normEffort,
-        effortMode: "custom",
-        validEfforts: fbEfforts,
-        activeEffort: normEffort,
-        defaultEffort: "",
-        matched: null,
-        isCustom: true,
-        isVariant: false,
-      };
-    }
-
-    const m = hit.model;
-    const mode = String(m.effort_mode ?? m.effortMode ?? "none").trim().toLowerCase();
-    const efforts = Array.isArray(m.efforts) ? m.efforts.map(normalizeSuperEffort).filter(Boolean) : [];
-    const rawDef = normalizeSuperEffort(m.default_effort ?? m.defaultEffort);
-    const defaultEffort = rawDef && efforts.includes(rawDef) ? rawDef : "";
-
-    if (mode === "model_suffix") {
-      const variants = normalizeCatalogVariants(m.variants) || {};
-      const validEfforts = efforts.length ? efforts.slice() : Object.keys(variants);
-      let activeEffort = "";
-      if (normEffort && validEfforts.includes(normEffort)) {
-        activeEffort = normEffort;
-      } else if (hit.isVariant && hit.matchedEffort && validEfforts.includes(hit.matchedEffort)) {
-        activeEffort = hit.matchedEffort;
-      } else if (defaultEffort && validEfforts.includes(defaultEffort)) {
-        activeEffort = defaultEffort;
-      } else {
-        activeEffort = validEfforts[0] || "";
-      }
-      const concreteModel = (activeEffort && variants[activeEffort]) || trimmedModel || String(m.id ?? "").trim();
-      return {
-        kind: normKind,
-        model: concreteModel,
-        effort: "",
-        effortMode: "model_suffix",
-        validEfforts,
-        activeEffort,
-        defaultEffort,
-        matched: m,
-        isCustom: false,
-        isVariant: Boolean(hit.isVariant),
-      };
-    }
-
-    if (mode === "flag") {
-      const activeEffort = normEffort && efforts.includes(normEffort) ? normEffort : "";
-      return {
-        kind: normKind,
-        model: trimmedModel || String(m.id ?? "").trim(),
-        effort: activeEffort,
-        effortMode: "flag",
-        validEfforts: ["", ...efforts],
-        activeEffort,
-        defaultEffort,
-        matched: m,
-        isCustom: false,
-        isVariant: false,
-      };
-    }
-
-    return {
-      kind: normKind,
-      model: trimmedModel || String(m.id ?? "").trim(),
-      effort: "",
-      effortMode: "none",
-      validEfforts: [],
-      activeEffort: "",
-      defaultEffort: "",
-      matched: m,
-      isCustom: false,
-      isVariant: false,
-    };
-  }
-
-  function pickDraftForCatalogModel(draft, modelEntry, catalog, fallbackEfforts = null) {
-    const baseDraft = draft && typeof draft === "object"
-      ? draft
-      : { kind: "agy", model: "", effort: "", fresh: false };
-    if (!modelEntry || typeof modelEntry !== "object") return { ...baseDraft };
-
-    const prevResolved = resolveSuperSubmission(baseDraft.kind, baseDraft.model, baseDraft.effort, catalog, fallbackEfforts);
-    const prevTier = prevResolved.activeEffort;
-    const mode = String(modelEntry.effort_mode ?? modelEntry.effortMode ?? "none").trim().toLowerCase();
-    const efforts = Array.isArray(modelEntry.efforts) ? modelEntry.efforts.map(normalizeSuperEffort).filter(Boolean) : [];
-    const rawDef = normalizeSuperEffort(modelEntry.default_effort ?? modelEntry.defaultEffort);
-    const defEff = rawDef && efforts.includes(rawDef) ? rawDef : "";
-    const id = String(modelEntry.id ?? "").trim();
-
-    if (mode === "model_suffix") {
-      const variants = normalizeCatalogVariants(modelEntry.variants) || {};
-      const validEfforts = efforts.length ? efforts : Object.keys(variants);
-      const chosenEffort = (prevTier && validEfforts.includes(prevTier))
-        ? prevTier
-        : (defEff || validEfforts[0] || "");
-      const concreteModel = (chosenEffort && variants[chosenEffort]) || id;
-      return { ...baseDraft, model: concreteModel, effort: "" };
-    }
-
-    if (mode === "flag") {
-      const curEffort = normalizeSuperEffort(baseDraft.effort);
-      const nextEffort = curEffort && efforts.includes(curEffort) ? curEffort : "";
-      return { ...baseDraft, model: id, effort: nextEffort };
-    }
-
-    return { ...baseDraft, model: id, effort: "" };
-  }
-
-  function computeSuperSwitchState(draft, active, opts = {}) {
-    const dKind = normalizeSuperKind(draft?.kind);
-    const aKind = normalizeSuperKind(active?.kind);
-    const rawModel = String(draft?.model ?? "").trim();
-    const aModel = String(active?.model ?? "").trim();
-    const rawEffort = normalizeSuperEffort(draft?.effort);
-    const aEffort = normalizeSuperEffort(active?.effort);
-
-    let dModel = rawModel;
-    let dEffort = rawEffort;
-    let resolved = null;
-    if (opts?.catalog) {
-      resolved = resolveSuperSubmission(dKind, rawModel, rawEffort, opts.catalog, opts.fallbackEfforts);
-      dModel = resolved.model;
-      dEffort = resolved.effort;
-    }
-
-    const crossCli = isCrossCli(dKind, aKind);
-    const effectiveFresh = crossCli ? true : Boolean(draft?.fresh);
-    const freshLocked = crossCli;
-    const dirty = Boolean(dKind !== aKind || dModel !== aModel || dEffort !== aEffort || effectiveFresh);
-    const valid = Boolean((dKind === "agy" || dKind === "claude") && dModel);
-    const submitting = Boolean(opts?.submitting);
-    const canSwitch = opts?.canSwitch === undefined ? true : Boolean(opts.canSwitch);
-    const canSubmit = Boolean(valid && dirty && !submitting && canSwitch);
-    const notice = crossCli ? CROSS_CLI_FRESH_NOTICE : "";
-    const submitLabel = crossCli ? "切换 CLI 并新开 Super" : "应用并重启 Super";
-    return {
-      crossCli,
-      effectiveFresh,
-      freshLocked,
-      dirty,
-      valid,
-      submitting,
-      canSwitch,
-      canSubmit,
-      notice,
-      submitLabel,
-      submitModel: dModel,
-      submitEffort: dEffort,
-      ...(resolved ? { resolved } : {}),
-    };
-  }
-
-  function normalizeSuperControlState(cfg, prevDraft = null) {
-    const loaded = isValidSuperConfig(cfg);
-    const rt = loaded && cfg.runtime && typeof cfg.runtime === "object" ? cfg.runtime : {};
-    const conf = loaded && cfg.configured && typeof cfg.configured === "object" ? cfg.configured : {};
-    const opts = loaded && cfg.options && typeof cfg.options === "object" ? cfg.options : {};
-    const caps = loaded && cfg.capabilities && typeof cfg.capabilities === "object" ? cfg.capabilities : {};
-
-    const rtKind = normalizeSuperKind(rt.kind);
-    const confKind = normalizeSuperKind(conf.kind);
-    const activeKind = rtKind || confKind || "agy";
-    const confModel = String(conf.model ?? "").trim();
-    const confEffort = normalizeSuperEffort(conf.effort);
-    const rtModel = String(rt.model ?? "").trim();
-    const rtEffort = normalizeSuperEffort(rt.effort);
-
-    const activeModel = (rtKind && rtModel) || confModel || "";
-    const activeEffort = rtKind && typeof rt.effort === "string" ? rtEffort : confEffort;
-    const alive = Boolean(rt.alive);
-    const rawStatus = typeof rt.status === "string" ? rt.status.trim().toLowerCase() : "";
-    const status = rawStatus || (alive ? "idle" : "offline");
-    const pane_id = typeof rt.pane_id === "string" ? rt.pane_id.trim() : "";
-    const session_id = typeof rt.session_id === "string" ? rt.session_id.trim() : "";
-
-    const rawKinds = Array.isArray(opts.kinds) ? opts.kinds.map(normalizeSuperKind).filter(Boolean) : [];
-    const kinds = [];
-    for (const k of rawKinds) {
-      if (!kinds.includes(k)) kinds.push(k);
-    }
-    if (!kinds.length) kinds.push(...DEFAULT_SUPER_KINDS);
-
-    const models_by_kind = {};
-    const efforts_by_kind = {};
-    const allKinds = [...new Set([...DEFAULT_SUPER_KINDS, ...kinds])];
-    for (const k of allKinds) {
-      models_by_kind[k] = normalizeSuperStringList(opts.models_by_kind?.[k], DEFAULT_SUPER_MODELS[k] || [], false);
-      efforts_by_kind[k] = normalizeSuperStringList(opts.efforts_by_kind?.[k], DEFAULT_SUPER_EFFORTS, true);
-    }
-    if (activeEffort && !efforts_by_kind[activeKind].includes(activeEffort)) {
-      efforts_by_kind[activeKind].push(activeEffort);
-    }
-
-    const capabilities = {
-      can_switch: caps.can_switch === undefined ? true : Boolean(caps.can_switch),
-      switching: Boolean(caps.switching),
-    };
-
-    const active = {
-      kind: activeKind,
-      model: activeModel,
-      effort: activeEffort,
-      alive,
-      status,
-      pane_id,
-      session_id,
-    };
-
-    const hasPrev = Boolean(prevDraft && typeof prevDraft === "object");
-    const draft = hasPrev
-      ? {
-          kind: normalizeSuperKind(prevDraft.kind) || activeKind,
-          model: typeof prevDraft.model === "string" ? prevDraft.model : activeModel,
-          effort: typeof prevDraft.effort === "string" ? normalizeSuperEffort(prevDraft.effort) : activeEffort,
-          fresh: Boolean(prevDraft.fresh),
-        }
-      : {
-          kind: activeKind,
-          model: activeModel,
-          effort: activeEffort,
-          fresh: false,
-        };
-    if (draft.effort && efforts_by_kind[draft.kind] && !efforts_by_kind[draft.kind].includes(draft.effort)) {
-      efforts_by_kind[draft.kind].push(draft.effort);
-    }
-
-    const catalog_by_kind = {};
-    for (const k of allKinds) {
-      catalog_by_kind[k] = normalizeCatalogKind(opts.catalog_by_kind?.[k], models_by_kind[k], efforts_by_kind[k], k);
-    }
-
-    const draftCatalog = catalog_by_kind[draft.kind] || null;
-    const switchState = computeSuperSwitchState(draft, active, {
-      submitting: capabilities.switching,
-      canSwitch: capabilities.can_switch,
-      catalog: draftCatalog,
-      fallbackEfforts: efforts_by_kind[draft.kind],
-    });
-
-    return {
-      loaded,
-      agent_name: typeof cfg?.agent_name === "string" && cfg.agent_name.trim() ? cfg.agent_name.trim() : "super",
-      kind: activeKind,
-      model: activeModel,
-      effort: activeEffort,
-      alive,
-      status,
-      pane_id,
-      session_id,
-      active,
-      configured: { kind: confKind || activeKind, model: confModel, effort: confEffort },
-      runtime: { alive, status, kind: rtKind, model: rtModel, effort: rtEffort, pane_id, session_id },
-      options: { kinds, models_by_kind, efforts_by_kind, catalog_by_kind },
-      capabilities,
-      draft,
-      switchState,
-    };
-  }
-
-  function pickDraftForSuperKind(state, nextKind) {
-    const targetKind = normalizeSuperKind(nextKind);
-    const prevDraft = state?.draft && typeof state.draft === "object"
-      ? state.draft
-      : { kind: "agy", model: "", effort: "", fresh: false };
-    if (!targetKind) return { ...prevDraft };
-    const active = state?.active || {};
-    const options = state?.options || {};
-    if (targetKind === normalizeSuperKind(active.kind)) {
-      return {
-        kind: targetKind,
-        model: String(active.model ?? "").trim(),
-        effort: normalizeSuperEffort(active.effort),
-        fresh: Boolean(prevDraft.fresh),
-      };
-    }
-
-    const catalog = options.catalog_by_kind?.[targetKind];
-    if (catalog && catalog.source !== "fallback" && Array.isArray(catalog.models) && catalog.models.length) {
-      const firstModel = catalog.models.find((m) => m.section !== "overflow") || catalog.models[0];
-      const mode = String(firstModel.effort_mode ?? firstModel.effortMode ?? "none").trim().toLowerCase();
-      if (mode === "model_suffix") {
-        const efforts = Array.isArray(firstModel.efforts) ? firstModel.efforts : [];
-        const defEff = normalizeSuperEffort(firstModel.default_effort ?? firstModel.defaultEffort);
-        const eff = (defEff && efforts.includes(defEff)) ? defEff : (efforts[0] || "");
-        const model = (eff && firstModel.variants?.[eff]) || firstModel.id;
-        return {
-          kind: targetKind,
-          model,
-          effort: "",
-          fresh: Boolean(prevDraft.fresh),
-        };
-      }
-      if (mode === "none") {
-        return {
-          kind: targetKind,
-          model: firstModel.id,
-          effort: "",
-          fresh: Boolean(prevDraft.fresh),
-        };
-      }
-      return {
-        kind: targetKind,
-        model: firstModel.id,
-        effort: "",
-        fresh: Boolean(prevDraft.fresh),
-      };
-    }
-
-    const presets = Array.isArray(options.models_by_kind?.[targetKind]) ? options.models_by_kind[targetKind] : [];
-    const efforts = Array.isArray(options.efforts_by_kind?.[targetKind]) ? options.efforts_by_kind[targetKind] : DEFAULT_SUPER_EFFORTS;
-    const model = presets[0] || DEFAULT_SUPER_MODELS[targetKind]?.[0] || "";
-    let effort = "";
-    if (targetKind === "claude") {
-      effort = efforts.includes("max") ? "max" : (efforts.includes("") ? "" : (efforts[0] || ""));
-    } else {
-      effort = efforts.includes("") ? "" : (efforts[0] || "");
-    }
-    return {
-      kind: targetKind,
-      model,
-      effort,
-      fresh: Boolean(prevDraft.fresh),
-    };
-  }
-
-  function superStatusMeta(active) {
-    if (!active?.alive || active.status === "offline") {
-      return { state: "offline", label: "离线" };
-    }
-    if (active.status === "working") {
-      return { state: "working", label: "忙碌" };
-    }
-    return { state: "online", label: "在线" };
-  }
-
-  function resolveStateCatalog(options, kind) {
-    const normKind = normalizeSuperKind(kind) || "agy";
-    const rawCat = options?.catalog_by_kind?.[normKind];
-    if (rawCat && Array.isArray(rawCat.models) && Array.isArray(rawCat.fallbackEfforts)) {
-      return rawCat;
-    }
-    return normalizeCatalogKind(rawCat, options?.models_by_kind?.[normKind], options?.efforts_by_kind?.[normKind], normKind);
-  }
-
-  function superPresetChipTitle(m) {
-    const id = String(m?.id ?? "").trim();
-    const aliases = Array.isArray(m?.aliases) && m.aliases.length ? ` (${m.aliases.join(", ")})` : "";
-    const mode = String(m?.effort_mode ?? m?.effortMode ?? "none").trim().toLowerCase();
-    if (mode === "model_suffix") {
-      const efforts = Array.isArray(m.efforts) ? m.efforts : [];
-      const variants = efforts.map((e) => m.variants?.[e]).filter(Boolean);
-      const effSummary = efforts.length ? ` · ${efforts.join(" / ")}` : "";
-      const varSummary = variants.length ? ` [${variants.join(", ")}]` : "";
-      return `${id}${effSummary}${varSummary}`;
-    }
-    if (mode === "none") {
-      return `${id}${aliases} · ${SUPER_EFFORT_NONE_LABEL}`;
-    }
-    if (m?.source !== "fallback" && Array.isArray(m?.efforts) && m.efforts.length) {
-      return `${id}${aliases} · effort: ${m.efforts.join(" / ")}`;
-    }
-    return `${id}${aliases}`;
-  }
-
-  function superPresetChipHTML(m, activeMatchedId, controlsDisabled) {
-    const id = String(m?.id ?? "").trim();
-    const label = String(m?.name ?? "").trim() || id;
-    const isSel = Boolean(activeMatchedId && id === activeMatchedId);
-    const title = superPresetChipTitle(m);
-    return `<button type="button" class="sv-sw-chip${isSel ? " is-active" : ""}" data-sw-preset="${escapeHTML(id)}" aria-pressed="${isSel ? "true" : "false"}" title="${escapeHTML(title)}"${controlsDisabled ? " disabled" : ""}>${escapeHTML(label)}</button>`;
-  }
-
-  function superPresetsHostInnerHTML(catalog, resolved, controlsDisabled, overflowExpanded) {
-    const allModels = Array.isArray(catalog?.models) ? catalog.models : [];
-    if (!allModels.length) return "";
-    let mainModels = allModels.filter((m) => m.section !== "overflow");
-    let overflowModels = allModels.filter((m) => m.section === "overflow");
-    if (!mainModels.length && overflowModels.length) {
-      mainModels = overflowModels;
-      overflowModels = [];
-    }
-    const activeMatchedId = resolved?.matched?.id || "";
-    const mainChips = mainModels.map((m) => superPresetChipHTML(m, activeMatchedId, controlsDisabled)).join("");
-    let html = mainChips ? `<div class="sv-sw-presets" data-sw-presets-main>${mainChips}</div>` : "";
-    if (overflowModels.length > 0) {
-      const expanded = Boolean(overflowExpanded);
-      if (expanded) {
-        const moreChips = overflowModels.map((m) => superPresetChipHTML(m, activeMatchedId, controlsDisabled)).join("");
-        html += `<div class="sv-sw-presets sv-sw-presets-overflow" data-sw-presets-overflow>${moreChips}</div>`;
-      }
-      const moreLabel = expanded ? "收起更多模型 ▴" : `更多模型 (${overflowModels.length}) ▾`;
-      html += `<button type="button" class="sv-sw-more" data-sw-toggle-more aria-expanded="${expanded ? "true" : "false"}"${controlsDisabled ? " disabled" : ""}>${escapeHTML(moreLabel)}</button>`;
-    }
-    return html;
-  }
-
-  function superEffortSignature(resolved, controlsDisabled) {
-    const mode = resolved?.effortMode || "custom";
-    const list = Array.isArray(resolved?.validEfforts) ? resolved.validEfforts.join(",") : "";
-    const def = resolved?.defaultEffort || "";
-    return `${mode}|${list}|${def}|${controlsDisabled ? 1 : 0}`;
-  }
-
-  function superEffortFieldInnerHTML(resolved, controlsDisabled) {
-    const mode = resolved?.effortMode || "custom";
-    if (mode === "none") {
-      return '<span class="sv-sw-label">Effort</span>' +
-        `<div class="sv-sw-effort-none">${SUPER_EFFORT_NONE_LABEL}</div>`;
-    }
-
-    const efforts = Array.isArray(resolved?.validEfforts) ? resolved.validEfforts : DEFAULT_SUPER_EFFORTS;
-    const activeEffort = normalizeSuperEffort(resolved?.activeEffort);
-    const defaultEffort = normalizeSuperEffort(resolved?.defaultEffort);
-    const labelHTML = mode === "model_suffix"
-      ? '<span class="sv-sw-label">Effort <span class="sv-sw-hint">随模型变体切换</span></span>'
-      : '<span class="sv-sw-label">Effort</span>';
-
-    const pills = efforts.map((e) => {
-      const isSel = e === activeEffort;
-      let text = e;
-      let titleAttr = "";
-      if (e === "") {
-        text = mode === "flag" && defaultEffort ? `默认 (${defaultEffort})` : "默认";
-        if (mode === "flag" && defaultEffort) {
-          titleAttr = ` title="${escapeHTML(`使用模型默认档位 (${defaultEffort})`)}"`;
-        }
-      }
-      return `<button type="button" class="sv-sw-pill${isSel ? " is-active" : ""}" role="radio" aria-checked="${isSel ? "true" : "false"}" data-sw-effort="${escapeHTML(e)}"${titleAttr}${controlsDisabled ? " disabled" : ""}>${escapeHTML(text)}</button>`;
-    }).join("");
-
-    return `${labelHTML}<div class="sv-sw-efforts" role="radiogroup" aria-label="Effort">${pills}</div>`;
-  }
-
-  function superSwitcherHTML(state) {
-    if (!state || typeof state !== "object") return "";
-    const refreshing = Boolean(state.refreshing);
-    const refreshBtnHTML = (disabled) =>
-      `<button type="button" class="sv-sw-refresh${refreshing ? " is-loading" : ""}" data-sw-refresh title="刷新本机可用模型与档位" aria-label="刷新模型列表"${disabled ? " disabled" : ""}>${SUPER_REFRESH_ICON}</button>`;
-
-    if (!state.loaded && state.loading) {
-      return '<section class="sv-qp-sec sv-sw-sec" data-section="super-switch">' +
-        '<div class="sv-qp-head"><span class="sv-qp-title">Super 运行配置</span></div>' +
-        '<div class="sv-qp-empty">正在读取运行配置…</div>' +
-      "</section>";
-    }
-    if (!state.loaded && state.feedback?.text) {
-      return '<section class="sv-qp-sec sv-sw-sec" data-section="super-switch">' +
-        `<div class="sv-qp-head"><span class="sv-qp-title">Super 运行配置</span>${refreshBtnHTML(refreshing)}</div>` +
-        `<div class="sv-sw-feedback" data-sw-feedback role="status" aria-live="polite" data-tone="${escapeHTML(state.feedback.tone || "error")}">${escapeHTML(state.feedback.text)}</div>` +
-      "</section>";
-    }
-
-    const active = state.active || {
-      kind: normalizeSuperKind(state.kind) || "agy",
-      model: String(state.model ?? "").trim(),
-      effort: normalizeSuperEffort(state.effort),
-      alive: Boolean(state.alive),
-      status: String(state.status ?? ""),
-    };
-    const draft = state.draft || {
-      kind: active.kind,
-      model: active.model,
-      effort: active.effort,
-      fresh: false,
-    };
-    const options = state.options || {
-      kinds: DEFAULT_SUPER_KINDS,
-      models_by_kind: DEFAULT_SUPER_MODELS,
-      efforts_by_kind: { agy: DEFAULT_SUPER_EFFORTS, claude: DEFAULT_SUPER_EFFORTS },
-    };
-    const capabilities = state.capabilities || { can_switch: true, switching: false };
-    const submitting = Boolean(state.submitting || capabilities.switching);
-    const canSwitch = capabilities.can_switch !== false;
-    const catalog = resolveStateCatalog(options, draft.kind);
-    const fallbackEfforts = Array.isArray(options.efforts_by_kind?.[draft.kind])
-      ? options.efforts_by_kind[draft.kind]
-      : DEFAULT_SUPER_EFFORTS;
-    const resolved = resolveSuperSubmission(draft.kind, draft.model, draft.effort, catalog, fallbackEfforts);
-    const sw = computeSuperSwitchState(draft, active, { submitting, canSwitch, catalog, fallbackEfforts });
-    const controlsDisabled = submitting || !canSwitch;
-    const refreshDisabled = submitting || refreshing;
-
-    const stMeta = superStatusMeta(active);
-    const curKindLabel = active.kind === "claude" ? "Claude" : "AGY";
-    const curShortModel = shortSuperModel(active.model, active.kind);
-    const curParts = [curKindLabel];
-    if (curShortModel) curParts.push(curShortModel);
-    if (active.effort) curParts.push(active.effort);
-    const curBadgeText = curParts.join(" · ");
-    const curFullParts = [SUPER_KIND_LABELS[active.kind] || curKindLabel];
-    if (active.model) curFullParts.push(active.model);
-    if (active.effort) curFullParts.push(`effort: ${active.effort}`);
-    const curFullTitle = curFullParts.join(" · ");
-
-    const kinds = Array.isArray(options.kinds) && options.kinds.length ? options.kinds : DEFAULT_SUPER_KINDS;
-    const kindButtons = kinds.map((k) => {
-      const isSelected = k === draft.kind;
-      const label = SUPER_KIND_LABELS[k] || k;
-      return `<button type="button" class="sv-sw-seg-btn${isSelected ? " is-active" : ""}" role="radio" aria-checked="${isSelected ? "true" : "false"}" data-sw-kind="${escapeHTML(k)}"${controlsDisabled ? " disabled" : ""}>${escapeHTML(label)}</button>`;
-    }).join("");
-
-    const presetsInner = superPresetsHostInnerHTML(catalog, resolved, controlsDisabled, Boolean(state.overflowExpanded));
-    const effortSig = superEffortSignature(resolved, controlsDisabled);
-    const effortInner = superEffortFieldInnerHTML(resolved, controlsDisabled);
-
-    const sessionHTML = sw.crossCli
-      ? '<div class="sv-sw-warn" role="alert">' +
-          '<strong class="sv-sw-warn-title">切换 CLI 将以全新会话（fresh）启动 Super</strong>' +
-          '<span class="sv-sw-warn-sub">原会话上下文不会跨 CLI 续接</span>' +
-        "</div>" +
-        '<label class="sv-sw-check is-locked">' +
-          '<input type="checkbox" data-sw-fresh checked disabled>' +
-          '<span class="sv-sw-check-body"><span class="sv-sw-check-main">全新会话 (fresh)</span><small class="sv-sw-check-sub">跨 CLI 切换强制新开会话</small></span>' +
-        "</label>"
-      : '<label class="sv-sw-check">' +
-          `<input type="checkbox" data-sw-fresh${sw.effectiveFresh ? " checked" : ""}${controlsDisabled ? " disabled" : ""}>` +
-          '<span class="sv-sw-check-body"><span class="sv-sw-check-main">全新会话 (fresh)</span><small class="sv-sw-check-sub">默认沿用当前会话 (--resume)</small></span>' +
-        "</label>";
-
-    const btnBody = submitting
-      ? '<span class="sv-spinner sv-sw-spinner" aria-hidden="true"></span><span>切换中…</span>'
-      : `<span>${escapeHTML(sw.submitLabel)}</span>`;
-    const applyBtn = `<button type="button" class="sv-sw-apply${sw.crossCli ? " is-cross" : ""}${submitting ? " is-busy" : ""}" data-sw-submit${!sw.canSubmit ? " disabled" : ""}>${btnBody}</button>`;
-
-    const fb = state.feedback && state.feedback.text
-      ? state.feedback
-      : (!canSwitch && !submitting ? { tone: "info", text: "当前环境不支持在线切换 Super" } : null);
-    const fbHTML = `<div class="sv-sw-feedback" data-sw-feedback role="status" aria-live="polite"${fb?.tone ? ` data-tone="${escapeHTML(fb.tone)}"` : ""}>${fb?.text ? escapeHTML(fb.text) : ""}</div>`;
-
-    return '<section class="sv-qp-sec sv-sw-sec" data-section="super-switch">' +
-      '<div class="sv-qp-head">' +
-        '<span class="sv-qp-title">Super 运行配置</span>' +
-        `<span class="sv-sw-status" data-state="${stMeta.state}"><i class="sv-sw-dot" aria-hidden="true"></i><span>${stMeta.label}</span></span>` +
-        refreshBtnHTML(refreshDisabled) +
-        `<span class="sv-qp-badge sv-sw-cur" data-kind="${escapeHTML(active.kind)}" title="${escapeHTML(curFullTitle)}">${escapeHTML(curBadgeText)}</span>` +
-      "</div>" +
-      `<div class="sv-sw-seg" role="radiogroup" aria-label="Super CLI">${kindButtons}</div>` +
-      '<div class="sv-sw-field">' +
-        '<label class="sv-sw-label" for="sv-sw-model-input">模型</label>' +
-        `<input id="sv-sw-model-input" type="text" class="sv-sw-input" data-sw-model value="${escapeHTML(draft.model)}" placeholder="输入或选择模型名…" autocomplete="off" spellcheck="false"${controlsDisabled ? " disabled" : ""}>` +
-        `<div class="sv-sw-presets-host" data-sw-presets-host>${presetsInner}</div>` +
-      "</div>" +
-      `<div class="sv-sw-field sv-sw-effort-host" data-sw-effort-host data-effort-sig="${escapeHTML(effortSig)}">${effortInner}</div>` +
-      sessionHTML +
-      `<div class="sv-sw-actions">${applyBtn}${fbHTML}</div>` +
-    "</section>";
   }
 
   function normalizeQuotaBundle(input) {
     if (!input || typeof input !== "object") {
-      return { statusline: null, claude: null, cache: null, superProfile: null, superConfig: null };
+      return { statusline: null, claude: null, cache: null, superProfile: null, agyAccounts: null };
     }
     const hasBundleKey =
       "statusline" in input ||
@@ -3035,22 +2202,20 @@
       "quota_cache" in input ||
       "superProfile" in input ||
       "super_profile" in input ||
-      "superConfig" in input ||
-      "super_config" in input;
+      "agyAccounts" in input;
     if (hasBundleKey) {
       const rawCl = input.claude || input.claude_statusline;
       const rawQc = input.cache || input.quota_cache;
       const rawProf = input.superProfile || input.super_profile;
-      const rawCfg = input.superConfig || input.super_config;
       return {
         statusline: input.statusline && typeof input.statusline === "object" ? input.statusline : null,
         claude: rawCl && typeof rawCl === "object" ? rawCl : null,
         cache: rawQc && typeof rawQc === "object" ? rawQc : null,
         superProfile: rawProf && typeof rawProf === "object" ? rawProf : null,
-        superConfig: rawCfg && typeof rawCfg === "object" ? rawCfg : null,
+        agyAccounts: input.agyAccounts && typeof input.agyAccounts === "object" ? input.agyAccounts : null,
       };
     }
-    return { statusline: input, claude: null, cache: null, superProfile: null, superConfig: null };
+    return { statusline: input, claude: null, cache: null, superProfile: null, agyAccounts: null };
   }
 
   function quotaBarView(input, now = Date.now()) {
@@ -3058,8 +2223,9 @@
     const agy = statuslineView(bundle.statusline, now);
     const claude = claudeQuotaView(bundle.claude, now);
     const cache = quotaCacheView(bundle.cache, agy?.slot || "", Boolean(agy), now);
-    const superInfo = resolveSuperSummary(bundle.superConfig, bundle.superProfile, agy);
-    if (!agy && !claude && !cache && !superInfo?.hasExplicitSuper) return null;
+    const agyAccounts = agyAccountsView(bundle.agyAccounts, cache, now);
+    const superInfo = resolveSuperSummary(bundle.superProfile, agy);
+    if (!agy && !claude && !cache && !agyAccounts?.slots?.length && !superInfo?.hasExplicitSuper) return null;
 
     const tone = worstTone([agy?.tone, claude?.tone]);
     const liveSources = [agy, claude].filter(Boolean);
@@ -3080,9 +2246,9 @@
       const p7 = claude.q7d ? `7d ${claude.q7d.pct}%${claude.q7d.reset ? ` (${claude.q7d.reset})` : ""}` : "7d --";
       tip.push(`Claude Code: ${p5} · ${p7}`);
     }
-    tip.push("点击切换 Super 或查看额度");
+    tip.push("点击查看额度与 AGY 账号");
 
-    return { agy, claude, cache, super: superInfo, tone, stale, tooltip: tip.join("\n") };
+    return { agy, claude, cache, agyAccounts, super: superInfo, tone, stale, tooltip: tip.join("\n") };
   }
 
   function pairHTML(prefix, a, b, cls) {
@@ -3167,6 +2333,67 @@
     return `<span class="sv-qp-metric" data-level="${bucket.level}"><span class="sv-qp-k">${escapeHTML(label)}</span><strong>${bucket.pct}%</strong>${reset}</span>`;
   }
 
+  function agySlotMetricText(m) {
+    if (!m) return '<span class="sv-qp-dim">--</span>';
+    return `<strong class="sv-qp-val" data-level="${m.level}">${m.pct}%</strong>${m.reset ? `<span class="sv-qp-reset">${escapeHTML(m.reset)}</span>` : ""}`;
+  }
+
+  function agyAccountsSectionHTML(ac) {
+    if (!ac) return "";
+    const ui = ac.ui || {};
+    const busy = String(ui.busy || "");
+    const feedback = ui.feedback && ui.feedback.text
+      ? `<div class="sv-qp-agy-feedback" data-tone="${escapeHTML(ui.feedback.tone || "info")}">${escapeHTML(ui.feedback.text)}</div>`
+      : "";
+    const headTime = ac.refreshedRel
+      ? `<span class="sv-qp-time" title="上次实时刷新">刷新 · ${escapeHTML(ac.refreshedRel)}</span>`
+      : '<span class="sv-qp-time">账号槽位</span>';
+    const refreshAllBusy = busy === "refresh-all";
+    const refreshBtn = `<button type="button" class="sv-qp-agy-btn sv-qp-agy-refresh-btn" data-agy-refresh${refreshAllBusy ? " disabled" : ""} title="实时查询所有槽位的 AGY 额度">${refreshAllBusy ? "刷新中…" : "刷新额度"}</button>`;
+
+    const rows = (ac.slots || []).map((s) => {
+      const slotBusy = busy === `refresh:${s.name}` || busy === `switch:${s.name}` || busy === `remove:${s.name}`;
+      const isActive = Boolean(s.active);
+      const activeTag = isActive ? '<span class="sv-qp-badge is-soft">当前</span>' : "";
+      const gText = `<span class="sv-qp-slot-group"><span class="sv-qp-k">G</span>${agySlotMetricText(s.g5h)}<span class="sv-qp-slash">/</span>${agySlotMetricText(s.gWeek)}</span>`;
+      const tpText = (s.tp5h || s.tpWeek)
+        ? `<span class="sv-qp-slot-group"><span class="sv-qp-k">3P</span>${agySlotMetricText(s.tp5h)}<span class="sv-qp-slash">/</span>${agySlotMetricText(s.tpWeek)}</span>`
+        : "";
+
+      let actions = "";
+      if (isActive) {
+        actions += `<span class="sv-qp-agy-current-tag">活动</span>`;
+      } else if (ui.forceSlot === s.name) {
+        actions += `<button type="button" class="sv-qp-agy-btn is-danger" data-agy-switch-force="${escapeHTML(s.name)}"${slotBusy ? " disabled" : ""}>强制切换</button>`;
+        actions += `<button type="button" class="sv-qp-agy-btn" data-agy-switch-cancel${slotBusy ? " disabled" : ""}>取消</button>`;
+      } else if (ui.confirmRemove === s.name) {
+        actions += `<button type="button" class="sv-qp-agy-btn is-danger" data-agy-rm-confirm="${escapeHTML(s.name)}"${slotBusy ? " disabled" : ""}>确认移除</button>`;
+        actions += `<button type="button" class="sv-qp-agy-btn" data-agy-rm-cancel${slotBusy ? " disabled" : ""}>取消</button>`;
+      } else {
+        actions += `<button type="button" class="sv-qp-agy-btn" data-agy-switch="${escapeHTML(s.name)}"${slotBusy && busy === `switch:${s.name}` ? " disabled" : ""}>${busy === `switch:${s.name}` ? "切换中…" : "切换"}</button>`;
+        actions += `<button type="button" class="sv-qp-agy-icon-btn" data-agy-rm="${escapeHTML(s.name)}"${slotBusy ? " disabled" : ""} title="移除槽位" aria-label="移除槽位 ${escapeHTML(s.name)}">×</button>`;
+      }
+      const refreshOne = `<button type="button" class="sv-qp-agy-icon-btn" data-agy-refresh-slot="${escapeHTML(s.name)}"${busy === `refresh:${s.name}` ? " disabled" : ""} title="刷新该槽位额度" aria-label="刷新 ${escapeHTML(s.name)} 额度">⟳</button>`;
+      return `<div class="sv-qp-slot sv-qp-agy-row" data-agy-row="${escapeHTML(s.name)}">` +
+        `<div class="sv-qp-slot-name"><span class="sv-qp-agy-name">${escapeHTML(s.name)}</span>${activeTag}${refreshOne}<span class="sv-qp-agy-actions">${actions}</span></div>` +
+        `<div class="sv-qp-slot-vals">${gText}${tpText}</div>` +
+      `</div>`;
+    }).join("");
+
+    const saveBusy = busy === "save";
+    const saveRow = `<div class="sv-qp-agy-save">` +
+      `<input type="text" class="sv-qp-agy-input" data-agy-save-name maxlength="64" spellcheck="false" autocomplete="off" placeholder="新槽位名，保存当前登录" value="${escapeHTML(ui.saveDraft || "")}">` +
+      `<button type="button" class="sv-qp-agy-btn" data-agy-save${saveBusy ? " disabled" : ""}>${saveBusy ? "保存中…" : "保存当前"}</button>` +
+    `</div>`;
+    const runningNote = ac.running ? '<div class="sv-qp-agy-running" data-tone="warn">检测到 agy 正在运行；切换默认被拦截，可在确认后强制切换。</div>' : "";
+
+    return `<section class="sv-qp-sec" data-section="agy-accounts">` +
+      `<div class="sv-qp-head"><span class="sv-qp-title">AGY 账号槽位</span>${headTime}${refreshBtn}</div>` +
+      (rows ? `<div class="sv-qp-slots">${rows}</div>` : '<div class="sv-qp-empty">未发现已保存的账号槽位</div>') +
+      saveRow + runningNote + feedback +
+    `</section>`;
+  }
+
   function quotaPopoverHTML(view) {
     if (!view) return "";
     const sections = [];
@@ -3244,12 +2471,19 @@
         qcBody = `<div class="sv-qp-slots">${rows}</div>`;
       }
     }
-    sections.push(
-      `<section class="sv-qp-sec" data-section="other-agy">` +
-        `<div class="sv-qp-head"><span class="sv-qp-title">其他 AGY 槽位</span>${qcTime}</div>` +
-        qcBody +
-      "</section>"
-    );
+    // 3. AGY account slots: interactive management when the native
+    // /api/agy/accounts snapshot is available; otherwise the read-only
+    // patrol-cache fallback (older servers / unit fixtures).
+    if (view.agyAccounts) {
+      sections.push(agyAccountsSectionHTML(view.agyAccounts));
+    } else {
+      sections.push(
+        `<section class="sv-qp-sec" data-section="other-agy">` +
+          `<div class="sv-qp-head"><span class="sv-qp-title">其他 AGY 槽位</span>${qcTime}</div>` +
+          qcBody +
+        "</section>"
+      );
+    }
 
     return sections.join("");
   }
@@ -3442,20 +2676,12 @@
     statuslineView,
     claudeQuotaView,
     quotaCacheView,
+    agyAccountsView,
     normalizeQuotaBundle,
     quotaBarView,
     quotaBarHTML,
     quotaPopoverHTML,
     statuslineHTML,
-    isCrossCli,
-    normalizeCatalogKind,
-    resolveCatalogModel,
-    resolveSuperSubmission,
-    pickDraftForCatalogModel,
-    computeSuperSwitchState,
-    normalizeSuperControlState,
-    pickDraftForSuperKind,
-    superSwitcherHTML,
     escapeHTML,
     matchFenceStart,
     replaceMarkdownLinks,
@@ -5343,488 +4569,42 @@
     closeQuotaPopover(false);
   }
 
-  function buildPopoverControlState(cfg, prevDraft = null, extra = {}) {
-    const base = normalizeSuperControlState(cfg, prevDraft);
-    const submitting = Boolean(extra.submitting || base.capabilities.switching);
-    const catalog = resolveStateCatalog(base.options, base.draft.kind);
-    const fallbackEfforts = base.options?.efforts_by_kind?.[base.draft.kind];
-    const switchState = computeSuperSwitchState(base.draft, base.active, {
-      submitting,
-      canSwitch: base.capabilities.can_switch,
-      catalog,
-      fallbackEfforts,
-    });
-    return {
-      ...base,
-      loading: Boolean(extra.loading),
-      refreshing: Boolean(extra.refreshing),
-      submitting,
-      dirtyByUser: Boolean(extra.dirtyByUser),
-      overflowExpanded: Boolean(extra.overflowExpanded),
-      feedback: extra.feedback || null,
-      switchState,
-      rawConfig: isValidSuperConfig(cfg) ? cfg : null,
-    };
-  }
-
-  function isModelInputFocused(controlHost) {
-    const input = controlHost?.querySelector?.("[data-sw-model]");
-    return Boolean(input && document.activeElement === input);
-  }
-
-  function renderSuperControl(st) {
-    if (!st?.controlHost) return;
-    const cs = st.controlState;
-    if (!st.superControl || !cs || (!cs.loaded && !cs.loading && !cs.feedback?.text)) {
-      st.controlHost.hidden = true;
-      if (st.controlHost.innerHTML) st.controlHost.innerHTML = "";
-      delete st.controlHost.dataset._html;
-      return;
-    }
-    const html = superSwitcherHTML(cs);
-    st.controlHost.hidden = false;
-    if (st.controlHost.dataset._html !== html) {
-      st.controlHost.dataset._html = html;
-      st.controlHost.innerHTML = html;
-    }
-  }
-
-  function syncSuperControlPresetsDOM(st) {
-    const cs = st?.controlState;
-    const host = st?.controlHost;
-    if (!cs || !host || host.hidden) return;
-    if (host.dataset) delete host.dataset._html;
-    const presetsHost = host.querySelector("[data-sw-presets-host]");
-    if (!presetsHost) return;
-    const submitting = Boolean(cs.submitting || cs.capabilities?.switching);
-    const canSwitch = cs.capabilities?.can_switch !== false;
-    const controlsDisabled = submitting || !canSwitch;
-    const catalog = resolveStateCatalog(cs.options, cs.draft.kind);
-    const fallbackEfforts = cs.options?.efforts_by_kind?.[cs.draft.kind];
-    const resolved = resolveSuperSubmission(cs.draft.kind, cs.draft.model, cs.draft.effort, catalog, fallbackEfforts);
-    presetsHost.innerHTML = superPresetsHostInnerHTML(catalog, resolved, controlsDisabled, Boolean(cs.overflowExpanded));
-  }
-
-  function syncSuperControlRefreshBtn(st) {
-    const cs = st?.controlState;
-    const host = st?.controlHost;
-    if (!cs || !host || host.hidden) return;
-    const btn = host.querySelector("[data-sw-refresh]");
-    if (!btn) return;
-    const busy = Boolean(cs.refreshing);
-    const disabled = Boolean(cs.submitting || cs.capabilities?.switching || busy);
-    btn.classList?.toggle?.("is-loading", busy);
-    btn.disabled = disabled;
-    if (disabled) btn.setAttribute?.("disabled", "");
-    else btn.removeAttribute?.("disabled");
-  }
-
-  function syncSuperControlInteractiveDOM(st) {
-    const cs = st?.controlState;
-    const host = st?.controlHost;
-    if (!cs || !host || host.hidden) return;
-    if (host.dataset) delete host.dataset._html;
-    const submitting = Boolean(cs.submitting || cs.capabilities?.switching);
-    const canSwitch = cs.capabilities?.can_switch !== false;
-    const controlsDisabled = submitting || !canSwitch;
-    const catalog = resolveStateCatalog(cs.options, cs.draft.kind);
-    const fallbackEfforts = cs.options?.efforts_by_kind?.[cs.draft.kind];
-    const resolved = resolveSuperSubmission(cs.draft.kind, cs.draft.model, cs.draft.effort, catalog, fallbackEfforts);
-    const sw = computeSuperSwitchState(cs.draft, cs.active, {
-      submitting,
-      canSwitch,
-      catalog,
-      fallbackEfforts,
-    });
-    cs.switchState = sw;
-
-    const activeMatchedId = resolved.matched?.id || "";
-    for (const chip of host.querySelectorAll("[data-sw-preset]")) {
-      const on = Boolean(activeMatchedId && String(chip.dataset?.swPreset ?? "") === activeMatchedId);
-      chip.classList?.toggle?.("is-active", on);
-      chip.setAttribute?.("aria-pressed", on ? "true" : "false");
-    }
-
-    const effortHost = host.querySelector("[data-sw-effort-host]");
-    const nextEffortSig = superEffortSignature(resolved, controlsDisabled);
-    if (effortHost) {
-      if (effortHost.dataset?.effortSig !== nextEffortSig) {
-        effortHost.setAttribute?.("data-effort-sig", nextEffortSig);
-        effortHost.innerHTML = superEffortFieldInnerHTML(resolved, controlsDisabled);
-      } else {
-        const curEffort = normalizeSuperEffort(resolved.activeEffort);
-        for (const pill of effortHost.querySelectorAll("[data-sw-effort]")) {
-          const on = normalizeSuperEffort(pill.dataset?.swEffort ?? "") === curEffort;
-          pill.classList?.toggle?.("is-active", on);
-          pill.setAttribute?.("aria-checked", on ? "true" : "false");
-        }
-      }
-    }
-
-    const submitBtn = host.querySelector("[data-sw-submit]");
-    if (submitBtn) {
-      submitBtn.disabled = !sw.canSubmit;
-      if (submitBtn.disabled) submitBtn.setAttribute?.("disabled", "");
-      else submitBtn.removeAttribute?.("disabled");
-    }
-
-    const fbEl = host.querySelector("[data-sw-feedback]");
-    if (fbEl) {
-      const fb = cs.feedback && cs.feedback.text
-        ? cs.feedback
-        : (!canSwitch && !submitting ? { tone: "info", text: "当前环境不支持在线切换 Super" } : null);
-      fbEl.textContent = fb?.text || "";
-      if (fb?.tone) fbEl.setAttribute?.("data-tone", fb.tone);
-      else fbEl.removeAttribute?.("data-tone");
-    }
-  }
-
-  function patchSuperControlHeaderAndSubmit(st) {
-    const cs = st?.controlState;
-    const host = st?.controlHost;
-    if (!cs || !host || host.hidden) return;
-    const stMeta = superStatusMeta(cs.active);
-    const statusEl = host.querySelector(".sv-sw-status");
-    if (statusEl) {
-      statusEl.setAttribute?.("data-state", stMeta.state);
-      const labelSpan = statusEl.querySelector?.("span");
-      if (labelSpan) labelSpan.textContent = stMeta.label;
-    }
-    const curEl = host.querySelector(".sv-sw-cur");
-    if (curEl) {
-      const curKindLabel = cs.active.kind === "claude" ? "Claude" : "AGY";
-      const curShortModel = shortSuperModel(cs.active.model, cs.active.kind);
-      const curParts = [curKindLabel];
-      if (curShortModel) curParts.push(curShortModel);
-      if (cs.active.effort) curParts.push(cs.active.effort);
-      curEl.setAttribute?.("data-kind", cs.active.kind);
-      curEl.textContent = curParts.join(" · ");
-    }
-    syncSuperControlRefreshBtn(st);
-    syncSuperControlPresetsDOM(st);
-    syncSuperControlInteractiveDOM(st);
-  }
-
-  function refreshSuperControlConfig(st) {
-    const cs = st?.controlState;
-    const ctrl = st?.superControl;
-    if (!st || !cs || !ctrl || typeof ctrl.loadConfig !== "function") return;
-    if (cs.submitting || cs.refreshing) return;
-
-    cs.refreshing = true;
-    if (st.controlHost?.dataset) delete st.controlHost.dataset._html;
-    syncSuperControlRefreshBtn(st);
-
-    const token = ++st.loadToken;
-    let loadPromise;
-    try {
-      loadPromise = Promise.resolve(ctrl.loadConfig({ refresh: true }));
-    } catch (err) {
-      loadPromise = Promise.reject(err);
-    }
-
-    loadPromise
-      .then((freshCfg) => {
-        if (st.loadToken !== token || quotaPopoverState !== st) return;
-        if (st.controlState?.submitting) return;
-        if (!isValidSuperConfig(freshCfg)) {
-          if (st.controlState) {
-            st.controlState.refreshing = false;
-            if (!st.controlState.loaded) {
-              st.controlState.loading = false;
-              renderSuperControl(st);
-            } else {
-              syncSuperControlRefreshBtn(st);
-            }
-            positionQuotaPopover();
-          }
-          return;
-        }
-        const keepDraft = st.controlState?.dirtyByUser ? st.controlState.draft : null;
-        const keepFeedback = st.controlState?.feedback?.tone === "error" ? null : (st.controlState?.feedback || null);
-        const keepOverflow = Boolean(st.controlState?.overflowExpanded);
-        st.controlState = buildPopoverControlState(freshCfg, keepDraft, {
-          loading: false,
-          refreshing: false,
-          submitting: false,
-          dirtyByUser: Boolean(st.controlState?.dirtyByUser),
-          overflowExpanded: keepOverflow,
-          feedback: keepFeedback,
-        });
-        if (!st.pop.hidden && st.superControl === ctrl) {
-          if (isModelInputFocused(st.controlHost)) {
-            patchSuperControlHeaderAndSubmit(st);
-          } else {
-            renderSuperControl(st);
-          }
-          positionQuotaPopover();
-        }
-      })
-      .catch(() => {
-        if (st.loadToken !== token || quotaPopoverState !== st || !st.controlState) return;
-        st.controlState.refreshing = false;
-        st.controlState.loading = false;
-        st.controlState.feedback = { tone: "error", text: "刷新模型列表失败" };
-        if (!st.pop.hidden && st.superControl === ctrl) {
-          if (isModelInputFocused(st.controlHost)) {
-            patchSuperControlHeaderAndSubmit(st);
-          } else {
-            renderSuperControl(st);
-          }
-          positionQuotaPopover();
-        }
-      });
-  }
-
-  async function submitSuperSwitch(st) {
-    const cs = st?.controlState;
-    const ctrl = st?.superControl;
-    if (!cs || !ctrl || typeof ctrl.onSwitch !== "function") return;
-    if (cs.submitting) return;
-    const catalog = resolveStateCatalog(cs.options, cs.draft.kind);
-    const fallbackEfforts = cs.options?.efforts_by_kind?.[cs.draft.kind];
-    const resolved = resolveSuperSubmission(cs.draft.kind, cs.draft.model, cs.draft.effort, catalog, fallbackEfforts);
-    const sw = computeSuperSwitchState(cs.draft, cs.active, {
-      submitting: Boolean(cs.capabilities?.switching),
-      canSwitch: cs.capabilities?.can_switch !== false,
-      catalog,
-      fallbackEfforts,
-    });
-    if (!sw.canSubmit) return;
-
-    const payload = {
-      kind: cs.draft.kind,
-      model: resolved.model,
-      effort: resolved.effort,
-      fresh: sw.effectiveFresh,
-    };
-
-    cs.submitting = true;
-    cs.feedback = null;
-    cs.switchState = computeSuperSwitchState(cs.draft, cs.active, {
-      submitting: true,
-      canSwitch: cs.capabilities?.can_switch !== false,
-      catalog,
-      fallbackEfforts,
-    });
-    renderSuperControl(st);
-    positionQuotaPopover();
-
-    try {
-      const res = await ctrl.onSwitch(payload);
-      if (!res || res.ok === false) {
-        throw new Error(String(res?.error || "切换 Super 失败"));
-      }
-      let nextCfg = isValidSuperConfig(res.config) ? res.config : null;
-      if (!nextCfg) {
-        const cur = res.current && typeof res.current === "object" ? res.current : payload;
-        const baseCfg = cs.rawConfig || {};
-        nextCfg = {
-          ...baseCfg,
-          configured: {
-            kind: normalizeSuperKind(cur.kind) || payload.kind,
-            model: String(cur.model || payload.model).trim(),
-            effort: normalizeSuperEffort(cur.effort ?? payload.effort),
-          },
-          runtime: {
-            ...(baseCfg.runtime || {}),
-            alive: true,
-            status: baseCfg.runtime?.status && baseCfg.runtime.status !== "offline" ? baseCfg.runtime.status : "idle",
-            kind: normalizeSuperKind(cur.kind) || payload.kind,
-            model: String(cur.model || payload.model).trim(),
-            effort: normalizeSuperEffort(cur.effort ?? payload.effort),
-            pane_id: String(cur.pane_id ?? baseCfg.runtime?.pane_id ?? ""),
-            session_id: String(cur.session_id ?? baseCfg.runtime?.session_id ?? ""),
-          },
-          options: baseCfg.options || cs.options,
-          capabilities: { ...(baseCfg.capabilities || cs.capabilities), switching: false },
-        };
-      }
-      const msg = typeof res.message === "string" && res.message.trim()
-        ? res.message.trim()
-        : `已切换至 ${payload.kind === "claude" ? "Claude Code" : "AGY"} · ${payload.model}${payload.effort ? ` · ${payload.effort}` : ""}`;
-      st.controlState = buildPopoverControlState(nextCfg, null, {
-        loading: false,
-        refreshing: false,
-        submitting: false,
-        dirtyByUser: false,
-        overflowExpanded: false,
-        feedback: { tone: "ok", text: msg },
-      });
-      renderSuperControl(st);
-      positionQuotaPopover();
-      ctrl.onRefresh?.();
-    } catch (err) {
-      const errMsg = String(err?.message || "切换 Super 失败");
-      cs.submitting = false;
-      cs.dirtyByUser = true;
-      cs.feedback = { tone: "error", text: errMsg };
-      cs.switchState = computeSuperSwitchState(cs.draft, cs.active, {
-        submitting: false,
-        canSwitch: cs.capabilities?.can_switch !== false,
-        catalog,
-        fallbackEfforts,
-      });
-      renderSuperControl(st);
-      positionQuotaPopover();
-    }
-  }
-
-  function bindSuperControlEvents(controlHost) {
-    controlHost.addEventListener("click", (event) => {
+  function bindAGYAccountsEvents(host) {
+    if (!host || host.dataset.agyBound === "1") return;
+    host.dataset.agyBound = "1";
+    host.addEventListener("click", (event) => {
       const st = quotaPopoverState;
-      const cs = st?.controlState;
-      const target = event.target;
-      if (!st || !cs || !target) return;
-
-      const refreshBtn = target.closest?.("[data-sw-refresh]");
-      if (refreshBtn) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (cs.submitting || cs.refreshing || refreshBtn.disabled) return;
-        refreshSuperControlConfig(st);
-        return;
-      }
-
-      const kindBtn = target.closest?.("[data-sw-kind]");
-      if (kindBtn) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (cs.submitting || kindBtn.disabled) return;
-        const nextKind = normalizeSuperKind(kindBtn.dataset?.swKind);
-        if (!nextKind || nextKind === cs.draft.kind) return;
-        cs.dirtyByUser = true;
-        cs.overflowExpanded = false;
-        cs.draft = pickDraftForSuperKind(cs, nextKind);
-        cs.feedback = null;
-        const nextCatalog = resolveStateCatalog(cs.options, cs.draft.kind);
-        cs.switchState = computeSuperSwitchState(cs.draft, cs.active, {
-          submitting: Boolean(cs.capabilities?.switching),
-          canSwitch: cs.capabilities?.can_switch !== false,
-          catalog: nextCatalog,
-          fallbackEfforts: cs.options?.efforts_by_kind?.[cs.draft.kind],
-        });
-        renderSuperControl(st);
-        positionQuotaPopover();
-        return;
-      }
-
-      const moreBtn = target.closest?.("[data-sw-toggle-more]");
-      if (moreBtn) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (cs.submitting || moreBtn.disabled) return;
-        cs.overflowExpanded = !cs.overflowExpanded;
-        syncSuperControlPresetsDOM(st);
-        positionQuotaPopover();
-        return;
-      }
-
-      const presetBtn = target.closest?.("[data-sw-preset]");
-      if (presetBtn) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (cs.submitting || presetBtn.disabled) return;
-        const presetId = String(presetBtn.dataset?.swPreset ?? "").trim();
-        const catalog = resolveStateCatalog(cs.options, cs.draft.kind);
-        const fallbackEfforts = cs.options?.efforts_by_kind?.[cs.draft.kind];
-        const modelEntry = catalog.models.find((m) => m.id === presetId) || null;
-        cs.dirtyByUser = true;
-        cs.draft = modelEntry
-          ? pickDraftForCatalogModel(cs.draft, modelEntry, catalog, fallbackEfforts)
-          : { ...cs.draft, model: presetId };
-        cs.feedback = null;
-        const input = controlHost.querySelector("[data-sw-model]");
-        if (input) {
-          input.value = cs.draft.model;
-          input.setAttribute?.("value", cs.draft.model);
-        }
-        syncSuperControlInteractiveDOM(st);
-        positionQuotaPopover();
-        return;
-      }
-
-      const effortBtn = target.closest?.("[data-sw-effort]");
-      if (effortBtn) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (cs.submitting || effortBtn.disabled) return;
-        const nextEffort = normalizeSuperEffort(effortBtn.dataset?.swEffort ?? "");
-        const catalog = resolveStateCatalog(cs.options, cs.draft.kind);
-        const fallbackEfforts = cs.options?.efforts_by_kind?.[cs.draft.kind];
-        const resolved = resolveSuperSubmission(cs.draft.kind, cs.draft.model, cs.draft.effort, catalog, fallbackEfforts);
-        if (resolved.effortMode === "none") return;
-        if (resolved.effortMode === "model_suffix" && resolved.matched) {
-          const variantId = resolved.matched.variants?.[nextEffort];
-          if (!variantId) return;
-          cs.dirtyByUser = true;
-          cs.draft = { ...cs.draft, model: variantId, effort: "" };
-          cs.feedback = null;
-          const input = controlHost.querySelector("[data-sw-model]");
-          if (input) {
-            input.value = variantId;
-            input.setAttribute?.("value", variantId);
-          }
-          syncSuperControlInteractiveDOM(st);
-          return;
-        }
-        if (resolved.effortMode === "flag" && resolved.matched) {
-          if (nextEffort && !resolved.matched.efforts.includes(nextEffort)) return;
-        }
-        cs.dirtyByUser = true;
-        cs.draft = { ...cs.draft, effort: nextEffort };
-        cs.feedback = null;
-        syncSuperControlInteractiveDOM(st);
-        return;
-      }
-
-      const submitBtn = target.closest?.("[data-sw-submit]");
-      if (submitBtn) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (cs.submitting || submitBtn.disabled) return;
-        void submitSuperSwitch(st);
+      if (!st || !st.anchor) return;
+      const ac = quotaPopoverOpts.get(st.anchor)?.agyAccounts;
+      if (!ac) return;
+      const btn = event.target.closest?.("button[data-agy-refresh],button[data-agy-refresh-slot],button[data-agy-switch],button[data-agy-switch-force],button[data-agy-switch-cancel],button[data-agy-rm],button[data-agy-rm-confirm],button[data-agy-rm-cancel],button[data-agy-save]");
+      if (!btn) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (btn.disabled) return;
+      const ds = btn.dataset || {};
+      if ("agyRefresh" in ds) return void ac.onRefreshAll?.();
+      if ("agyRefreshSlot" in ds) return void ac.onRefreshSlot?.(ds.agyRefreshSlot);
+      if ("agySwitchForce" in ds) return void ac.onSwitch?.(ds.agySwitchForce, true);
+      if ("agySwitch" in ds) return void ac.onSwitch?.(ds.agySwitch, false);
+      if ("agySwitchCancel" in ds) return void ac.onSwitchCancel?.();
+      if ("agyRmConfirm" in ds) return void ac.onRemove?.(ds.agyRmConfirm);
+      if ("agyRm" in ds) return void ac.onRequestRemove?.(ds.agyRm);
+      if ("agyRmCancel" in ds) return void ac.onRemoveCancel?.();
+      if ("agySave" in ds) {
+        const input = host.querySelector("[data-agy-save-name]");
+        return void ac.onSave?.(input ? input.value : "");
       }
     });
-
-    controlHost.addEventListener("input", (event) => {
+    host.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+      const input = event.target?.closest?.("[data-agy-save-name]");
+      if (!input) return;
+      event.preventDefault();
       const st = quotaPopoverState;
-      const cs = st?.controlState;
-      const input = event.target?.closest?.("[data-sw-model]");
-      if (!st || !cs || !input || cs.submitting) return;
-      const nextVal = String(input.value ?? "");
-      const catalog = resolveStateCatalog(cs.options, cs.draft.kind);
-      const hit = resolveCatalogModel(catalog, nextVal);
-      cs.dirtyByUser = true;
-      if (hit?.model?.effort_mode === "model_suffix" && hit.isVariant) {
-        cs.draft = { ...cs.draft, model: nextVal, effort: "" };
-      } else {
-        cs.draft = { ...cs.draft, model: nextVal };
-      }
-      if (cs.feedback?.tone === "error") cs.feedback = null;
-      syncSuperControlInteractiveDOM(st);
-    });
-
-    controlHost.addEventListener("change", (event) => {
-      const st = quotaPopoverState;
-      const cs = st?.controlState;
-      const cb = event.target?.closest?.("[data-sw-fresh]");
-      if (!st || !cs || !cb || cs.submitting || cs.switchState?.freshLocked) return;
-      cs.dirtyByUser = true;
-      cs.draft = { ...cs.draft, fresh: Boolean(cb.checked) };
-      cs.feedback = null;
-      syncSuperControlInteractiveDOM(st);
-    });
-
-    controlHost.addEventListener("keydown", (event) => {
-      const st = quotaPopoverState;
-      const cs = st?.controlState;
-      const input = event.target?.closest?.("[data-sw-model]");
-      if (!st || !cs || !input || event.isComposing || event.keyCode === 229) return;
-      if (event.key === "Enter") {
-        event.preventDefault();
-        if (cs.switchState?.canSubmit) void submitSuperSwitch(st);
-      }
+      if (!st?.anchor) return;
+      const ac = quotaPopoverOpts.get(st.anchor)?.agyAccounts;
+      ac?.onSave?.(input.value);
     });
   }
 
@@ -5834,26 +4614,19 @@
     pop.hidden = true;
     pop.setAttribute("role", "dialog");
     pop.setAttribute("aria-modal", "false");
-    pop.setAttribute("aria-label", "Super 运行配置与额度详情");
-    const controlHost = el("div", "sv-qp-control");
-    controlHost.hidden = true;
+    pop.setAttribute("aria-label", "额度与 AGY 账号详情");
     const quotasHost = el("div", "sv-qp-quotas");
-    pop.appendChild(controlHost);
     pop.appendChild(quotasHost);
     pop.addEventListener("click", (event) => {
       event.stopPropagation();
     });
-    bindSuperControlEvents(controlHost);
+    bindAGYAccountsEvents(quotasHost);
     document.body.appendChild(pop);
     quotaPopoverState = {
       pop,
-      controlHost,
       quotasHost,
       anchor: null,
       view: null,
-      superControl: null,
-      controlState: null,
-      loadToken: 0,
     };
     return quotaPopoverState;
   }
@@ -5877,88 +4650,17 @@
   function openQuotaPopover(anchor, data, now = Date.now(), opts = null) {
     if (!anchor || !document.body) return false;
     const boundOpts = opts || quotaPopoverOpts.get(anchor) || null;
-    const controlOpts = boundOpts?.superControl || null;
     const view = data && typeof data === "object" && "agy" in data && "tone" in data ? data : quotaBarView(data, now);
-    if (!view && !controlOpts) return false;
+    if (!view) return false;
     const st = ensureQuotaPopover();
     if (st.anchor && st.anchor !== anchor) st.anchor.setAttribute?.("aria-expanded", "false");
     st.anchor = anchor;
     st.view = view;
-    st.superControl = controlOpts;
 
-    const html = view ? quotaPopoverHTML(view) : "";
+    const html = quotaPopoverHTML(view);
     if (st.quotasHost.dataset._html !== html) {
       st.quotasHost.dataset._html = html;
       st.quotasHost.innerHTML = html;
-    }
-
-    if (controlOpts) {
-      if (!st.controlState?.submitting) {
-        const cachedCfg = typeof controlOpts.getConfig === "function" ? controlOpts.getConfig() : null;
-        const hasCached = isValidSuperConfig(cachedCfg);
-        st.controlState = buildPopoverControlState(cachedCfg, null, {
-          loading: !hasCached && typeof controlOpts.loadConfig === "function",
-          submitting: false,
-          dirtyByUser: false,
-          feedback: null,
-        });
-        renderSuperControl(st);
-        if (typeof controlOpts.loadConfig === "function") {
-          const token = ++st.loadToken;
-          let loadPromise;
-          try {
-            loadPromise = Promise.resolve(controlOpts.loadConfig());
-          } catch (err) {
-            loadPromise = Promise.reject(err);
-          }
-          loadPromise
-            .then((freshCfg) => {
-              if (st.loadToken !== token || quotaPopoverState !== st) return;
-              if (st.controlState?.submitting) return;
-              if (!isValidSuperConfig(freshCfg)) {
-                if (st.controlState && !st.controlState.loaded) {
-                  st.controlState.loading = false;
-                  renderSuperControl(st);
-                  positionQuotaPopover();
-                }
-                return;
-              }
-              const keepDraft = st.controlState?.dirtyByUser ? st.controlState.draft : null;
-              const keepFeedback = st.controlState?.feedback || null;
-              const keepOverflow = Boolean(st.controlState?.overflowExpanded);
-              st.controlState = buildPopoverControlState(freshCfg, keepDraft, {
-                loading: false,
-                refreshing: false,
-                submitting: false,
-                dirtyByUser: Boolean(st.controlState?.dirtyByUser),
-                overflowExpanded: keepOverflow,
-                feedback: keepFeedback,
-              });
-              if (!st.pop.hidden && st.superControl === controlOpts) {
-                if (isModelInputFocused(st.controlHost)) {
-                  patchSuperControlHeaderAndSubmit(st);
-                } else {
-                  renderSuperControl(st);
-                }
-                positionQuotaPopover();
-              }
-            })
-            .catch(() => {
-              if (st.loadToken !== token || quotaPopoverState !== st || !st.controlState) return;
-              st.controlState.loading = false;
-              if (!st.controlState.loaded && !st.pop.hidden) {
-                st.controlState.feedback = { tone: "error", text: "无法读取 Super 运行配置" };
-                renderSuperControl(st);
-                positionQuotaPopover();
-              }
-            });
-        }
-      } else {
-        renderSuperControl(st);
-      }
-    } else {
-      st.controlState = null;
-      renderSuperControl(st);
     }
 
     st.pop.hidden = false;

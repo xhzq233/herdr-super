@@ -27,16 +27,20 @@ const (
 // Server is the unified HTTP handler for the Herdr Super web board and
 // optional embedded web terminal.
 type Server struct {
-	cfg            Config
-	basePrefix     string
-	auth           *authenticator
-	discovery      *modelDiscoveryCache
-	events         *superEventHub
-	htmlAsset      cachedAsset
-	manifestAsset  cachedAsset
-	term           atomic.Pointer[terminal.Handler]
-	superSwitchMu  sync.Mutex
-	superSwitching atomic.Bool
+	cfg           Config
+	basePrefix    string
+	auth          *authenticator
+	events        *superEventHub
+	htmlAsset     cachedAsset
+	manifestAsset cachedAsset
+	term          atomic.Pointer[terminal.Handler]
+
+	// agyUsageMu serializes live AGY usage refreshes (single-flight) and
+	// agyRefreshStateMu guards the last-refresh status exposed to the UI.
+	agyUsageMu        sync.Mutex
+	agyUsageRunning   atomic.Bool
+	agyRefreshStateMu sync.RWMutex
+	agyLastRefresh    *agyRefreshStatus
 }
 
 // NewServer builds a standalone Super board server from cfg.
@@ -60,9 +64,6 @@ func NewServer(cfg Config) (*Server, error) {
 	if strings.TrimSpace(cfg.Timezone) == "" {
 		cfg.Timezone = "Asia/Shanghai"
 	}
-	if strings.TrimSpace(cfg.SuperAgentName) == "" {
-		cfg.SuperAgentName = "super"
-	}
 	if cfg.LogWriter == nil {
 		cfg.LogWriter = os.Stderr
 	}
@@ -83,7 +84,6 @@ func NewServer(cfg Config) (*Server, error) {
 		cfg:           cfg,
 		basePrefix:    prefix,
 		auth:          auth,
-		discovery:     newModelDiscoveryCache(),
 		events:        newSuperEventHub(cfg),
 		htmlAsset:     buildSuperHTMLAsset(cfg),
 		manifestAsset: buildManifestAsset(cfg),
@@ -387,17 +387,20 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request, rel string) {
 	switch {
 	case rel == "/config":
 		serveSuperConfig(w, r, s.cfg)
-	case rel == "/super/config":
-		s.serveSuperRuntimeConfig(w, r)
-	case rel == "/super/switch":
-		s.serveSuperSwitch(w, r)
-		if r.Method == http.MethodPost {
-			s.events.Notify()
-		}
 	case rel == "/counts":
 		serveSuperCounts(w, r, s.cfg)
 	case rel == "/quota":
 		serveSuperQuota(w, r, s.cfg)
+	case rel == "/agy/accounts":
+		s.serveAGYAccounts(w, r)
+	case rel == "/agy/usage/refresh":
+		s.serveAGYUsageRefresh(w, r)
+	case rel == "/agy/switch":
+		s.serveAGYSwitch(w, r)
+	case rel == "/agy/save":
+		s.serveAGYSave(w, r)
+	case rel == "/agy/remove":
+		s.serveAGYRemove(w, r)
 	case rel == "/events":
 		s.serveSuperEvents(w, r)
 	case rel == "/threads":

@@ -1,7 +1,6 @@
 package web
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -36,10 +35,6 @@ const (
 	superDeliverBinEnv          = "SUPER_DELIVER_BIN"
 	superNoDeliverEnv           = "SUPER_NO_DELIVER"
 	superAllowTmpDeliverEnv     = "SUPER_ALLOW_TMP_DELIVER"
-	superTeamBinEnv             = "SUPER_TEAM_BIN"
-	herdrNoHostDiscoveryEnv     = "HERDR_NO_HOST_DISCOVERY"
-	superTestModeEnv            = "SUPER_TEST_MODE"
-	superAllowTmpHostHerdrEnv   = "SUPER_ALLOW_TMP_HOST_HERDR"
 	superReportRootsEnv         = "SUPER_REPORT_ROOTS"
 	superImageRootsEnv          = "SUPER_IMAGE_ROOTS"
 	superUploadDirEnv           = "SUPER_UPLOAD_DIR"
@@ -56,8 +51,7 @@ const (
 	herdrEnvVar                 = "HERDR_ENV"
 	superFileBrowserRootEnvVar  = "SUPER_FILE_BROWSER_ROOT"
 	superAgyBinEnvVar           = "SUPER_AGY_BIN"
-	superClaudeBinEnvVar        = "SUPER_CLAUDE_BIN"
-	claudeHomeEnvVar            = "CLAUDE_HOME"
+	superAgyCLIDirEnvVar        = "SUPER_AGY_CLI_DIR"
 )
 
 // Config holds all runtime settings for the standalone super-web server.
@@ -77,11 +71,8 @@ type Config struct {
 	TerminalURL       string
 	DeliverBin        string
 	NoDeliver         bool
-	TeamBin           string
 	AgyBin            string
-	ClaudeBin         string
-	ClaudeHome        string
-	SuperAgentName    string
+	AGYCLIDir         string
 	CompatHerdrRoutes bool
 
 	TerminalEnabled bool
@@ -111,14 +102,8 @@ type Config struct {
 	AllowedImageRoots    []string
 	FileBrowserRoot      string
 
-	Deliver              func(threadID, msgID string)
-	SuperSwitchExec      func(ctx context.Context, args []string) ([]byte, error)
-	SuperHerdrExec       func(ctx context.Context, args []string) ([]byte, error)
-	AgyModelsExec        func(ctx context.Context) ([]byte, error)
-	ClaudeHelpExec       func(ctx context.Context) ([]byte, error)
-	ClaudeBinaryPath     string
-	ClaudeConfigJSONPath string
-	LogWriter            io.Writer
+	Deliver   func(threadID, msgID string)
+	LogWriter io.Writer
 }
 
 // PublicConfig is the JSON contract served at GET <prefix>/api/config and
@@ -136,11 +121,10 @@ type PublicConfig struct {
 }
 
 type superJSONConfig struct {
-	LocalMachine   string `json:"local_machine"`
-	HerdrBin       string `json:"herdr_bin"`
-	HerdrSession   string `json:"herdr_session"`
-	SuperAgentName string `json:"super_agent_name"`
-	Board          struct {
+	LocalMachine string `json:"local_machine"`
+	HerdrBin     string `json:"herdr_bin"`
+	HerdrSession string `json:"herdr_session"`
+	Board        struct {
 		Title           string    `json:"title"`
 		Timezone        string    `json:"timezone"`
 		ExtraImageRoots *[]string `json:"extra_image_roots"`
@@ -168,6 +152,9 @@ type superJSONConfig struct {
 			HerdrArgs      []string `json:"herdr_args"`
 		} `json:"terminal"`
 	} `json:"web"`
+	AGY struct {
+		CLIDir *string `json:"cli_dir"`
+	} `json:"agy"`
 }
 
 // BasePrefix returns "" for root "/" or "/_super" (leading slash, no trailing slash).
@@ -276,9 +263,7 @@ func ParseConfig(args []string, getenv func(string) string) (Config, error) {
 		BasePath:          "",
 		AuthMode:          "local",
 		SessionTTL:        30 * 24 * time.Hour,
-		SuperAgentName:    "super",
 		AgyBin:            "agy",
-		ClaudeBin:         "claude",
 		CompatHerdrRoutes: true,
 		LocalMachine:      "local",
 		Title:             "Herdr Super",
@@ -351,17 +336,11 @@ func ParseConfig(args []string, getenv func(string) string) (Config, error) {
 		}
 		cfg.NoDeliver = parsed
 	}
-	if v := strings.TrimSpace(getenv(superTeamBinEnv)); v != "" {
-		cfg.TeamBin = v
-	}
 	if v := strings.TrimSpace(getenv(superAgyBinEnvVar)); v != "" {
 		cfg.AgyBin = v
 	}
-	if v := strings.TrimSpace(getenv(superClaudeBinEnvVar)); v != "" {
-		cfg.ClaudeBin = v
-	}
-	if v := strings.TrimSpace(getenv(claudeHomeEnvVar)); v != "" {
-		cfg.ClaudeHome = expandHomeDir(v)
+	if v := strings.TrimSpace(getenv(superAgyCLIDirEnvVar)); v != "" {
+		cfg.AGYCLIDir = v
 	}
 	if v := strings.TrimSpace(getenv(superWebCompatHerdrEnvVar)); v != "" {
 		parsed, parseErr := strconv.ParseBool(v)
@@ -414,7 +393,8 @@ func ParseConfig(args []string, getenv func(string) string) (Config, error) {
 	fs.StringVar(&cfg.TerminalURL, "terminal-url", cfg.TerminalURL, "URL for the optional Terminal link in the topbar (empty hides link)")
 	fs.StringVar(&cfg.DeliverBin, "deliver-bin", cfg.DeliverBin, "path to panel-deliver executable (or none/disabled)")
 	fs.BoolVar(&cfg.NoDeliver, "no-deliver", cfg.NoDeliver, "disable panel-deliver execution (for tests/sandboxes)")
-	fs.StringVar(&cfg.TeamBin, "team-bin", cfg.TeamBin, "path to team executable")
+	fs.StringVar(&cfg.AgyBin, "agy-bin", cfg.AgyBin, "agy executable for account usage queries (env: SUPER_AGY_BIN)")
+	fs.StringVar(&cfg.AGYCLIDir, "agy-cli-dir", cfg.AGYCLIDir, "AGY CLI config directory with accounts/ slots (env: SUPER_AGY_CLI_DIR; default $HOME/.gemini/antigravity-cli)")
 	fs.StringVar(&cfg.FileBrowserRoot, "file-browser-root", cfg.FileBrowserRoot, "safe upper boundary root for File Browser '..' navigation (default $HOME)")
 	fs.BoolVar(&cfg.CompatHerdrRoutes, "compat-herdr-routes", cfg.CompatHerdrRoutes, "also serve legacy /_herdr/super/* API aliases")
 	fs.BoolVar(&cfg.TerminalEnabled, "terminal", cfg.TerminalEnabled, "enable embedded ttyd + Herdr web terminal at /terminal")
@@ -469,17 +449,11 @@ func ParseConfig(args []string, getenv func(string) string) (Config, error) {
 			cfg.DeliverBin = expandHomeDir(cfg.DeliverBin)
 		}
 	}
-	if strings.TrimSpace(cfg.TeamBin) != "" {
-		cfg.TeamBin = expandHomeDir(cfg.TeamBin)
-	}
 	if strings.TrimSpace(cfg.AgyBin) != "" {
 		cfg.AgyBin = expandHomeDir(cfg.AgyBin)
 	}
-	if strings.TrimSpace(cfg.ClaudeBin) != "" {
-		cfg.ClaudeBin = expandHomeDir(cfg.ClaudeBin)
-	}
-	if strings.TrimSpace(cfg.ClaudeHome) != "" {
-		cfg.ClaudeHome = expandHomeDir(cfg.ClaudeHome)
+	if strings.TrimSpace(cfg.AGYCLIDir) != "" {
+		cfg.AGYCLIDir = expandHomeDir(cfg.AGYCLIDir)
 	}
 	if strings.TrimSpace(cfg.FileBrowserRoot) != "" {
 		cfg.FileBrowserRoot = expandHomeDir(cfg.FileBrowserRoot)
@@ -542,7 +516,8 @@ Flags:
   --terminal-url string      Optional terminal link URL; defaults to /terminal when --terminal is set (env: SUPER_TERMINAL_URL)
   --deliver-bin string       Path to panel-deliver executable, or "none"/"disabled" (env: SUPER_DELIVER_BIN)
   --no-deliver               Disable panel-deliver execution for tests/sandboxes (env: SUPER_NO_DELIVER)
-  --team-bin string          Path to team executable (env: SUPER_TEAM_BIN)
+  --agy-bin string           agy executable for live usage queries (env: SUPER_AGY_BIN; default agy)
+  --agy-cli-dir string       AGY CLI config dir with accounts/ slots (env: SUPER_AGY_CLI_DIR; default $HOME/.gemini/antigravity-cli)
   --file-browser-root string Safe upper boundary root for File Browser '..' (env: SUPER_FILE_BROWSER_ROOT; default: $HOME)
   --compat-herdr-routes      Serve legacy /_herdr/super/* API aliases (default: true)
   --terminal                 Enable embedded ttyd + Herdr web terminal at /terminal (env: SUPER_WEB_TERMINAL)
@@ -556,6 +531,10 @@ Flags:
   --font-weight string       Terminal font weight (e.g. normal, 400)
   --font-weight-bold string  Terminal bold font weight (default: normal)
   --open / --no-open         Open or suppress opening the web UI in a browser on startup
+
+Account slots / usage CLI (does not start the server):
+  herdr-super-web agy [list|usage [name] [--json] [--write-cache]|switch <name> [--force]|toggle|save <name>|new <name>|rm <name>]
+  (also available via the agy-switch symlink; run 'herdr-super-web agy --help' for details)
 `) + "\n"
 }
 
@@ -662,9 +641,6 @@ func applySuperJSON(cfg *Config, path string) error {
 	if v := strings.TrimSpace(parsed.HerdrSession); v != "" {
 		cfg.HerdrSession = v
 	}
-	if v := strings.TrimSpace(parsed.SuperAgentName); v != "" {
-		cfg.SuperAgentName = v
-	}
 	if v := strings.TrimSpace(parsed.Board.Title); v != "" {
 		cfg.Title = v
 	}
@@ -735,6 +711,9 @@ func applySuperJSON(cfg *Config, path string) error {
 	if parsed.Web.Terminal.HerdrArgs != nil {
 		cfg.HerdrArgs = append([]string(nil), parsed.Web.Terminal.HerdrArgs...)
 	}
+	if parsed.AGY.CLIDir != nil && strings.TrimSpace(*parsed.AGY.CLIDir) != "" {
+		cfg.AGYCLIDir = strings.TrimSpace(*parsed.AGY.CLIDir)
+	}
 	return nil
 }
 
@@ -781,20 +760,14 @@ func resolveDerivedPaths(cfg *Config, getenv func(string) string, deliverBinExpl
 	} else if cfg.DeliverBin == "" {
 		cfg.DeliverBin = detectDeliverBin(superDir)
 	}
-	if cfg.TeamBin == "" {
-		cfg.TeamBin = detectTeamBin(superDir)
-	}
 	if strings.TrimSpace(cfg.AgyBin) == "" {
 		cfg.AgyBin = "agy"
 	}
-	if strings.TrimSpace(cfg.ClaudeBin) == "" {
-		cfg.ClaudeBin = "claude"
-	}
-	if strings.TrimSpace(cfg.ClaudeHome) == "" {
+	if strings.TrimSpace(cfg.AGYCLIDir) == "" {
 		if home := strings.TrimSpace(getenv("HOME")); home != "" {
-			cfg.ClaudeHome = filepath.Join(filepath.Clean(home), ".claude")
+			cfg.AGYCLIDir = filepath.Join(filepath.Clean(home), ".gemini", "antigravity-cli")
 		} else if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-			cfg.ClaudeHome = filepath.Join(filepath.Clean(home), ".claude")
+			cfg.AGYCLIDir = filepath.Join(filepath.Clean(home), ".gemini", "antigravity-cli")
 		}
 	}
 
@@ -990,32 +963,6 @@ func detectDeliverBin(superDir string) string {
 		}
 	}
 	return filepath.Join(superDir, "bin", "panel-deliver")
-}
-
-func detectTeamBin(superDir string) string {
-	if exe, err := os.Executable(); err == nil && exe != "" {
-		candidates := []string{exe}
-		if realExe, err := filepath.EvalSymlinks(exe); err == nil && realExe != "" && realExe != exe {
-			candidates = append(candidates, realExe)
-		}
-		for _, exePath := range candidates {
-			sibling := filepath.Join(filepath.Dir(exePath), "team")
-			if info, statErr := os.Stat(sibling); statErr == nil && !info.IsDir() {
-				return sibling
-			}
-		}
-	}
-	superTeam := filepath.Join(superDir, "bin", "team")
-	if info, statErr := os.Stat(superTeam); statErr == nil && !info.IsDir() {
-		return superTeam
-	}
-	if wd, err := os.Getwd(); err == nil && wd != "" {
-		repoTeam := filepath.Join(wd, "bin", "team")
-		if info, statErr := os.Stat(repoTeam); statErr == nil && !info.IsDir() {
-			return repoTeam
-		}
-	}
-	return superTeam
 }
 
 func ensureUploadDirAllowed(roots []string, uploadDir string) []string {

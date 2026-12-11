@@ -379,12 +379,7 @@ func TestSuperEventsExternalThreadsAndQuotaChanges(t *testing.T) {
 
 func TestSuperEventsLocalPostMutationTriggersImmediateWakeup(t *testing.T) {
 	env := newSuperTestEnv(t, func(cfg *Config) {
-		applyOfflineDiscovery(t, cfg)
 		cfg.Deliver = func(string, string) {}
-		cfg.SuperHerdrExec = liveHerdrHook("agy", "idle", "w1:p0")
-		cfg.SuperSwitchExec = func(context.Context, []string) ([]byte, error) {
-			return []byte(`{"ok":true,"message":"switched"}`), nil
-		}
 	})
 	// Use a very long poll interval so any sub-second delivery proves Notify()
 	// woke the watcher immediately instead of waiting for periodic polling.
@@ -436,21 +431,6 @@ func TestSuperEventsLocalPostMutationTriggersImmediateWakeup(t *testing.T) {
 	createEvent := readSSEFrame(t, frames, 500*time.Millisecond)
 	if createEvent.event != "threads" {
 		t.Fatalf("POST create event=%q, want threads", createEvent.event)
-	}
-
-	// Local POST /api/super/switch triggers immediate quota hint (super.json updated).
-	switchReq := httptest.NewRequest(http.MethodPost, testOrigin+"/api/super/switch", strings.NewReader(`{"kind":"agy","model":"gemini-2.5-pro","effort":"high"}`))
-	switchReq.Header.Set("Content-Type", "application/json")
-	switchReq.Header.Set("Origin", testOrigin)
-	switchReq.AddCookie(env.cookie)
-	switchRec := httptest.NewRecorder()
-	env.srv.ServeHTTP(switchRec, switchReq)
-	if switchRec.Code != http.StatusOK {
-		t.Fatalf("POST /api/super/switch status=%d body=%s", switchRec.Code, switchRec.Body.String())
-	}
-	switchEvent := readSSEFrame(t, frames, 500*time.Millisecond)
-	if switchEvent.event != "quota" {
-		t.Fatalf("POST switch event=%q, want quota", switchEvent.event)
 	}
 }
 

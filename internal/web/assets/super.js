@@ -105,8 +105,12 @@
   const THREADS_API = `${API_BASE}/threads`;
   const QUOTA_API = `${API_BASE}/quota`;
   const EVENTS_API = `${API_BASE}/events`;
-  const SUPER_CONFIG_API = `${API_BASE}/super/config`;
-  const SUPER_SWITCH_API = `${API_BASE}/super/switch`;
+  const AGY_ACCOUNTS_API = `${API_BASE}/agy/accounts`;
+  const AGY_USAGE_REFRESH_API = `${API_BASE}/agy/usage/refresh`;
+  const AGY_SWITCH_API = `${API_BASE}/agy/switch`;
+  const AGY_SAVE_API = `${API_BASE}/agy/save`;
+  const AGY_REMOVE_API = `${API_BASE}/agy/remove`;
+  const AGY_SLOT_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
   const LOGIN_PATH = `${BASE_PATH}/login`;
 
   if (Array.isArray(SUPER_CONFIG.report_roots) && SUPER_CONFIG.report_roots.length) {
@@ -242,6 +246,9 @@
   let currentPollDelay = 0;
   let lastSyncAt = 0;
   let latestQuota = { statusline: null, claude: null, cache: null };
+  // Native AGY slot directory + local popover UI state (busy/confirm/feedback).
+  let latestAGYAccounts = null;
+  let agyAccountsFetchInFlight = false;
   let quotaEndpointActive = false;
   let quotaFromThreads = false;
   let quotaEtag = "";
@@ -261,13 +268,7 @@
   let sseQuotaTimer = 0;
   let sseThreadsPending = false;
   let sseQuotaPending = false;
-  let latestSuperConfig = null;
   let latestSuperProfile = null;
-  let lastDiskSuperProfile = null;
-  let superConfigInFlight = null;
-  let superConfigInFlightRefresh = false;
-  let superConfigSeq = 0;
-  let activeSuperConfigController = null;
   const detailControllers = new Map();
   const detailGenById = new Map();
   let feedbackTimer = 0;
@@ -564,32 +565,10 @@
     });
   }
 
-  function sameSuperProfile(a, b) {
-    if (!a && !b) return true;
-    if (!a || !b) return false;
-    return (
-      String(a.kind || "").trim() === String(b.kind || "").trim() &&
-      String(a.model || "").trim() === String(b.model || "").trim() &&
-      String(a.effort || "").trim() === String(b.effort || "").trim()
-    );
-  }
-
   function applyServerSuperProfile(data) {
     if (data?.super_profile && typeof data.super_profile === "object") {
-      const prevDisk = lastDiskSuperProfile;
-      const nextDisk = {
-        kind: String(data.super_profile.kind || "").trim(),
-        model: String(data.super_profile.model || "").trim(),
-        effort: String(data.super_profile.effort || "").trim(),
-      };
-      lastDiskSuperProfile = nextDisk;
       latestSuperProfile = data.super_profile;
-      const drifted = Boolean(prevDisk && !sameSuperProfile(prevDisk, nextDisk));
-      if (drifted || (!prevDisk && !latestSuperConfig)) {
-        void fetchSuperConfig().catch(() => null);
-      }
     } else if (data && "super_profile" in data) {
-      lastDiskSuperProfile = null;
       latestSuperProfile = null;
     }
   }
@@ -647,8 +626,7 @@
         };
         if (data.super_profile && typeof data.super_profile === "object") {
           applyServerSuperProfile(data);
-        } else if (lastDiskSuperProfile !== null) {
-          lastDiskSuperProfile = null;
+        } else if (latestSuperProfile !== null) {
           latestSuperProfile = null;
         }
         renderStatusline();
@@ -675,152 +653,205 @@
     return {
       ...latestQuota,
       superProfile: latestSuperProfile,
-      superConfig: latestSuperConfig,
+      agyAccounts: latestAGYAccounts,
     };
   }
 
-  function isValidSuperConfigPayload(data) {
-    return Boolean(
-      data &&
-      typeof data === "object" &&
-      ((data.configured && typeof data.configured === "object") ||
-        (data.runtime && typeof data.runtime === "object") ||
-        (data.options && typeof data.options === "object"))
-    );
+  // ---------------------------------------------------------------------------
+  // Native AGY account slots + live usage (list / refresh / switch / save / rm)
+  // ---------------------------------------------------------------------------
+
+  function setAGYUi(patch) {
+    const prev = latestAGYAccounts && typeof latestAGYAccounts === "object" ? latestAGYAccounts : { slots: [] };
+    const ui = { ...(prev.ui || {}), ...patch };
+    latestAGYAccounts = { ...prev, ui };
+    renderStatusline();
   }
 
-  function syncSuperProfileFromConfig(cfg) {
-    if (!isValidSuperConfigPayload(cfg)) return;
-    const rtKind = typeof cfg.runtime?.kind === "string" ? cfg.runtime.kind.trim() : "";
-    const confKind = typeof cfg.configured?.kind === "string" ? cfg.configured.kind.trim() : "";
-    if (rtKind) {
-      latestSuperProfile = {
-        kind: rtKind,
-        model: String(cfg.runtime?.model ?? "").trim(),
-        effort: String(cfg.runtime?.effort ?? "").trim(),
-      };
-    } else if (confKind) {
-      latestSuperProfile = {
-        kind: confKind,
-        model: String(cfg.configured?.model ?? "").trim(),
-        effort: String(cfg.configured?.effort ?? "").trim(),
-      };
-    }
-  }
-
-  async function fetchSuperConfig(opts = {}) {
-    const forceRefresh = Boolean(opts && opts.refresh);
-    if (superConfigInFlight && (!forceRefresh || superConfigInFlightRefresh)) {
-      return superConfigInFlight;
-    }
-    if (activeSuperConfigController) {
-      activeSuperConfigController.abort();
-      activeSuperConfigController = null;
-    }
-    const reqSeq = ++superConfigSeq;
-    const controller = createAbortController();
-    activeSuperConfigController = controller;
-    const url = forceRefresh ? `${SUPER_CONFIG_API}?refresh=1` : SUPER_CONFIG_API;
-    const run = (async () => {
-      try {
-        const resp = await fetchReadWithTimeout(url, { cache: "no-store", credentials: "same-origin" }, {
-          timeoutMs: FETCH_TIMEOUT_MS,
-          externalController: controller,
-        });
-        if (resp.status === 401 || (resp.redirected && new URL(resp.url, window.location.origin).pathname === LOGIN_PATH)) {
-          loginRedirect();
-          return null;
-        }
-        if (resp.status === 404 || resp.status === 405) {
-          return null;
-        }
-        if (!resp.ok) {
-          throw new Error(`HTTP ${resp.status}`);
-        }
-        const data = await resp.json();
-        if (!isValidSuperConfigPayload(data)) {
-          return null;
-        }
-        if (reqSeq === superConfigSeq) {
-          latestSuperConfig = data;
-          syncSuperProfileFromConfig(data);
-          renderStatusline();
-        }
-        return data;
-      } finally {
-        if (activeSuperConfigController === controller) activeSuperConfigController = null;
-        if (superConfigInFlight === run) {
-          superConfigInFlight = null;
-          superConfigInFlightRefresh = false;
-        }
+  async function fetchAGYAccounts() {
+    if (agyAccountsFetchInFlight) return;
+    agyAccountsFetchInFlight = true;
+    try {
+      const resp = await fetchReadWithTimeout(AGY_ACCOUNTS_API, {
+        cache: "no-store",
+        credentials: "same-origin",
+      }, { timeoutMs: FETCH_TIMEOUT_MS });
+      if (resp.status === 401 || (resp.redirected && new URL(resp.url, window.location.origin).pathname === LOGIN_PATH)) {
+        loginRedirect();
+        return;
       }
-    })();
-    superConfigInFlight = run;
-    superConfigInFlightRefresh = forceRefresh;
-    return run;
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (!data || typeof data !== "object") return;
+      const ui = latestAGYAccounts?.ui || null;
+      latestAGYAccounts = { ...data, ui };
+      renderStatusline();
+    } catch {
+      // Keep last known slot directory.
+    } finally {
+      agyAccountsFetchInFlight = false;
+    }
   }
 
-  async function switchSuperConfig(payload) {
-    const resp = await fetch(SUPER_SWITCH_API, {
-      method: "POST",
-      credentials: "same-origin",
-      cache: "no-store",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        kind: String(payload?.kind || "").trim(),
-        model: String(payload?.model || "").trim(),
-        effort: String(payload?.effort ?? "").trim(),
-        fresh: Boolean(payload?.fresh),
-      }),
-    });
+  async function agyPostJSON(url, body) {
+    let resp;
+    try {
+      resp = await fetch(url, {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body || {}),
+      });
+    } catch {
+      return { ok: false, error: "网络请求失败，请重试" };
+    }
     if (resp.status === 401 || (resp.redirected && new URL(resp.url, window.location.origin).pathname === LOGIN_PATH)) {
       loginRedirect();
       return { ok: false, error: "需要重新登录" };
     }
     let data = null;
-    try {
-      data = await resp.json();
-    } catch {
-      data = null;
-    }
-    if (!resp.ok || data?.ok === false) {
-      const msg = (data && typeof data.error === "string" && data.error.trim())
-        ? data.error.trim()
-        : (resp.status === 409 ? "正在切换 Super，请稍候" : `切换失败 (${resp.status})`);
-      return { ok: false, error: msg };
-    }
-    if (isValidSuperConfigPayload(data?.config)) {
-      latestSuperConfig = data.config;
-      syncSuperProfileFromConfig(latestSuperConfig);
-    } else if (data?.current && typeof data.current === "object") {
-      latestSuperProfile = {
-        kind: String(data.current.kind || payload?.kind || "").trim(),
-        model: String(data.current.model || payload?.model || "").trim(),
-        effort: String(data.current.effort ?? payload?.effort ?? "").trim(),
+    try { data = await resp.json(); } catch { data = null; }
+    if (!resp.ok || (data && data.ok === false)) {
+      return {
+        ok: false,
+        status: resp.status,
+        data,
+        code: data?.code || "",
+        error: (data && typeof data.error === "string" && data.error.trim()) ? data.error.trim() : `操作失败 (${resp.status})`,
       };
     }
+    return { ok: true, status: resp.status, data };
+  }
+
+  async function agyRefreshUsage(slot) {
+    setAGYUi({ busy: slot ? `refresh:${slot}` : "refresh-all", feedback: null });
+    const res = await agyPostJSON(AGY_USAGE_REFRESH_API, slot ? { slot } : {});
+    if (!res.ok) {
+      setAGYUi({ busy: null, feedback: { tone: "error", text: res.error } });
+      return;
+    }
+    if (res.data?.cache && typeof res.data.cache === "object") {
+      latestQuota = { ...latestQuota, cache: res.data.cache };
+    }
+    if (res.data?.refresh && typeof res.data.refresh === "object") {
+      latestAGYAccounts = { ...(latestAGYAccounts || {}), refresh: res.data.refresh };
+    }
+    const results = Array.isArray(res.data?.results) ? res.data.results : [];
+    const failed = results.filter((r) => r && r.ok === false);
+    if (failed.length) {
+      const names = failed.map((f) => String(f.slot || "?")).join("、");
+      setAGYUi({
+        busy: null,
+        feedback: { tone: "warn", text: `部分槽位刷新失败：${names}（已保留上次额度）` },
+      });
+    } else {
+      setAGYUi({
+        busy: null,
+        feedback: { tone: "success", text: slot ? `槽位 ${slot} 额度已刷新` : "所有槽位额度已实时刷新" },
+      });
+    }
+    void fetchQuota(true);
+  }
+
+  async function agySwitchSlot(slot, force) {
+    const name = String(slot || "").trim();
+    if (!AGY_SLOT_NAME_RE.test(name)) {
+      setAGYUi({ feedback: { tone: "error", text: "槽位名称不合法（1-64 位字母/数字/._-）" } });
+      return;
+    }
+    setAGYUi({ busy: `switch:${name}`, forceSlot: null, feedback: null });
+    const res = await agyPostJSON(AGY_SWITCH_API, { slot: name, force: Boolean(force) });
+    if (!res.ok) {
+      if (res.code === "agy_running") {
+        setAGYUi({ busy: null, forceSlot: name, feedback: { tone: "error", text: res.error || "agy 正在运行，需强制切换" } });
+      } else {
+        setAGYUi({ busy: null, feedback: { tone: "error", text: res.error } });
+      }
+      return;
+    }
+    const d = res.data || {};
+    latestAGYAccounts = {
+      ...(latestAGYAccounts || {}),
+      current: typeof d.current === "string" ? d.current : name,
+      slots: Array.isArray(d.slots) ? d.slots : (latestAGYAccounts?.slots || []),
+      ui: {
+        ...(latestAGYAccounts?.ui || {}),
+        busy: null,
+        forceSlot: null,
+        confirmRemove: null,
+        feedback: { tone: "success", text: d.result?.message || `已切换到槽位 ${name}` },
+      },
+    };
     renderStatusline();
-    invalidateListCache();
-    void fetchThreads(true);
-    return data || { ok: true };
+    void fetchAGYAccounts();
+    // Closed loop: immediately re-collect quotas for the new active slot set.
+    void agyRefreshUsage("");
+  }
+
+  function agyRequestRemove(slot) {
+    setAGYUi({ confirmRemove: slot, forceSlot: null, feedback: null });
+  }
+
+  function agyCancelRemove() {
+    setAGYUi({ confirmRemove: null });
+  }
+
+  async function agyRemoveSlot(slot) {
+    const name = String(slot || "").trim();
+    setAGYUi({ busy: `remove:${name}`, feedback: null });
+    const res = await agyPostJSON(AGY_REMOVE_API, { slot: name });
+    if (!res.ok) {
+      setAGYUi({ busy: null, confirmRemove: null, feedback: { tone: "error", text: res.error } });
+      return;
+    }
+    latestAGYAccounts = {
+      ...(latestAGYAccounts || {}),
+      slots: Array.isArray(res.data?.slots) ? res.data.slots : (latestAGYAccounts?.slots || []),
+      ui: { ...(latestAGYAccounts?.ui || {}), busy: null, confirmRemove: null, feedback: { tone: "success", text: `已移除槽位 ${name}` } },
+    };
+    renderStatusline();
+    void fetchAGYAccounts();
+    void fetchQuota(true);
+  }
+
+  async function agySaveSlot(rawName) {
+    const name = String(rawName || "").trim();
+    if (!AGY_SLOT_NAME_RE.test(name)) {
+      setAGYUi({ feedback: { tone: "error", text: "槽位名需为 1-64 位字母、数字、点、下划线或连字符" } });
+      return;
+    }
+    setAGYUi({ busy: "save", saveDraft: name, feedback: null });
+    const res = await agyPostJSON(AGY_SAVE_API, { slot: name });
+    if (!res.ok) {
+      setAGYUi({ busy: null, feedback: { tone: "error", text: res.error } });
+      return;
+    }
+    const d = res.data || {};
+    latestAGYAccounts = {
+      ...(latestAGYAccounts || {}),
+      current: typeof d.current === "string" ? d.current : name,
+      slots: Array.isArray(d.slots) ? d.slots : (latestAGYAccounts?.slots || []),
+      ui: { ...(latestAGYAccounts?.ui || {}), busy: null, saveDraft: "", feedback: { tone: "success", text: `已保存当前登录为槽位 ${name}` } },
+    };
+    renderStatusline();
+    void fetchAGYAccounts();
   }
 
   core.bindQuotaPopover?.(els.statusline, currentQuotaBundle, {
     onOpen: () => {
       void fetchQuota(false, { respectCooldown: true });
+      void fetchAGYAccounts();
     },
-    superControl: {
-      getConfig: () => latestSuperConfig,
-      loadConfig: (opts) => fetchSuperConfig(opts),
-      onSwitch: (payload) => switchSuperConfig(payload),
-      onRefresh: () => {
-        renderStatusline();
-        void fetchQuota(true);
-        if (!polling) {
-          invalidateListCache();
-          void fetchThreads(true);
-        }
-      },
+    agyAccounts: {
+      onRefreshAll: () => void agyRefreshUsage(""),
+      onRefreshSlot: (name) => void agyRefreshUsage(name),
+      onSwitch: (name, force) => void agySwitchSlot(name, force),
+      onSwitchCancel: () => setAGYUi({ forceSlot: null }),
+      onRequestRemove: (name) => agyRequestRemove(name),
+      onRemove: (name) => void agyRemoveSlot(name),
+      onRemoveCancel: () => agyCancelRemove(),
+      onSave: (name) => void agySaveSlot(name),
     },
   });
   function createMediaWatcher(query, onChange) {
@@ -4226,10 +4257,6 @@
         activeQuotaController = null;
         quotaInFlight = false;
       }
-      if (activeSuperConfigController) {
-        activeSuperConfigController.abort();
-        activeSuperConfigController = null;
-      }
       for (const [id, ctrl] of detailControllers) {
         detailGenById.set(id, (detailGenById.get(id) || 0) + 1);
         ctrl.abort();
@@ -4261,7 +4288,7 @@
   syncComposerState();
   void fetchThreads(false);
   void fetchQuota(false);
-  void fetchSuperConfig().catch(() => null);
+  void fetchAGYAccounts().catch(() => null);
   connectEventStream();
   window.setInterval(() => {
     if (document.hidden) return;

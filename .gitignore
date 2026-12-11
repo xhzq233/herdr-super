@@ -3,6 +3,7 @@ bin/herdr-super-web
 bin/herdr-super-web-*
 bin/super-web
 bin/super-web-*
+bin/agy-switch
 dist/
 
 # Python caches

@@ -10,6 +10,7 @@ build:
 	mkdir -p bin
 	$(GO) build -trimpath -ldflags="-s -w" -o bin/herdr-super-web ./cmd/herdr-super-web
 	ln -sf herdr-super-web bin/super-web
+	ln -sf herdr-super-web bin/agy-switch
 
 build-all:
 	mkdir -p dist
