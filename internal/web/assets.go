@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"embed"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -17,7 +18,7 @@ import (
 	"strings"
 )
 
-//go:embed assets/super.html assets/super.css assets/super-stream.css assets/super-core.js assets/super.js assets/fonts/*.woff2
+//go:embed assets/super.html assets/super.css assets/super-stream.css assets/super-core.js assets/super.js assets/super-mermaid.js assets/mermaid-frame.js assets/vendor/mermaid-12.4.1.min.js assets/fonts/*.woff2
 var assetsFS embed.FS
 
 const immutableAssetCacheControl = "public, max-age=31536000, immutable"
@@ -182,6 +183,8 @@ var (
 
 	superCSSAsset      cachedAsset
 	superJSAsset       cachedAsset
+	mermaidFrameAsset  cachedAsset
+	mermaidFrameCSP    string
 	icon180Asset       cachedAsset
 	icon512Asset       cachedAsset
 	embeddedFontAssets map[string]*cachedAsset
@@ -195,7 +198,8 @@ func init() {
 	superJavaScript = mustReadAsset("assets/super.js")
 
 	superCSSAsset = newCachedAsset(joinAssets(superStreamCSS, superCSS))
-	superJSAsset = newCachedAsset(joinAssets(superCoreJavaScript, superJavaScript))
+	superJSAsset = newCachedAsset(joinAssets(superCoreJavaScript, superJavaScript, mustReadAsset("assets/super-mermaid.js")))
+	mermaidFrameAsset, mermaidFrameCSP = buildMermaidFrame()
 	icon180Asset = newBinaryAsset(renderSuperIcon(180))
 	icon512Asset = newBinaryAsset(renderSuperIcon(512))
 
@@ -204,6 +208,28 @@ func init() {
 		asset := newBinaryAsset(mustReadAsset("assets/fonts/" + name))
 		embeddedFontAssets[name] = &asset
 	}
+}
+
+// The frame can execute only the pinned Mermaid bundle and its renderer. The
+// browser passes diagram source into the frame via postMessage.
+func buildMermaidFrame() (cachedAsset, string) {
+	var page bytes.Buffer
+	page.WriteString(`<!doctype html><html><head><meta charset="utf-8"><title>Mermaid</title></head><body>`)
+	hashes := make([]string, 0, 2)
+	for _, name := range []string{"assets/vendor/mermaid-12.4.1.min.js", "assets/mermaid-frame.js"} {
+		script := mustReadAsset(name)
+		// HTML input normalizes newlines before checking inline script hashes.
+		script = bytes.ReplaceAll(script, []byte("\r\n"), []byte("\n"))
+		sum := sha256.Sum256(script)
+		hashes = append(hashes, "'sha256-"+base64.StdEncoding.EncodeToString(sum[:])+"'")
+		page.WriteString("<script>")
+		page.Write(script)
+		page.WriteString("</script>")
+	}
+	page.WriteString("</body></html>")
+	csp := "sandbox allow-scripts; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; " +
+		"style-src 'unsafe-inline'; img-src data:; script-src " + strings.Join(hashes, " ")
+	return newCachedAsset(page.Bytes()), csp
 }
 
 func buildSuperHTMLAsset(cfg Config) cachedAsset {

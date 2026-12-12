@@ -219,6 +219,19 @@ test("autolink and inline Markdown strip surrounding delimiters, CJK/ASCII punct
   assert.equal(renderInline("https://*"), "https://*");
 });
 
+test("only closed Mermaid fences opt in and keep their source escaped", () => {
+  const rendered = renderSafeMarkdown([
+    "~~~MeRmAiD", 'A->>B: <img src=x onerror="alert(1)">', "~~~",
+    "```text", "sequenceDiagram", "```",
+    "```mermaid", "sequenceDiagram",
+  ].join("\n"));
+  assert.equal((rendered.match(/class="sv-mermaid"/g) || []).length, 1);
+  assert.match(rendered, /class="sv-mermaid"><div class="sv-code" data-lang="mermaid">/);
+  assert.match(rendered, /&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt;/);
+  assert.doesNotMatch(rendered, /<img|<svg|<script/);
+  assert.match(rendered, /data-lang="text"><pre><code>sequenceDiagram/);
+});
+
 test("renderSafeMarkdown renders nested lists, tasks, aligned tables and fenced code safely", () => {
   const md = [
     "处理计划：",
@@ -4748,7 +4761,7 @@ test("statuslineView and quotaBarView format AGY slot, 3P, Claude Code, patrol c
   assert.match(barHtml, /AGY.*\(slot-a\)/);
   assert.match(barHtml, /ctx.*43%/);
   assert.match(barHtml, /92%.*55%/);
-  assert.match(barHtml, /CC.*80%.*60%/);
+  assert.doesNotMatch(barHtml, /CC|80%|60%/);
 
   const popHtml = quotaPopoverHTML(barView);
   assert.match(popHtml, /当前 AGY/);
@@ -4769,7 +4782,7 @@ test("statuslineView and quotaBarView format AGY slot, 3P, Claude Code, patrol c
   assert.equal(warnCtx.ctx.level, "warn");
 
   const critQuota = statuslineView({ model: "Pro", ctx_pct: 40, quota_5h_pct: 10, quota_week_pct: 20, updated_at: "2026-11-28T15:30:00Z" }, now);
-  assert.equal(critQuota.tone, "crit");
+  assert.equal(critQuota.tone, "normal");
   assert.equal(critQuota.q5h.level, "crit");
   assert.equal(critQuota.qWeek.level, "warn");
   assert.equal(critQuota.stale, true);
@@ -4811,7 +4824,7 @@ test("agy accounts view merges cache metrics and renders switch/refresh manageme
   assert.equal(alpha.gWeek.reset, "12-13 08:30");
 
   const html = quotaPopoverHTML(view);
-  assert.match(html, /AGY 账号槽位/);
+  assert.match(html, /AGY Switch/);
   assert.match(html, /data-agy-refresh/);
   assert.match(html, /data-agy-switch="beta"/);
   assert.match(html, /data-agy-refresh-slot="alpha"/);
@@ -4847,7 +4860,7 @@ test("agy accounts view merges cache metrics and renders switch/refresh manageme
   assert.match(quotaPopoverHTML(legacy), /其他 AGY 槽位/);
 });
 
-test("page: topbar capsule renders AGY + CC, opens/closes quota popover cleanly and scopes Esc to popover", async () => {
+test("page: topbar capsule renders AGY, keeps Claude quota in the popover and scopes Esc to the popover", async () => {
   let slPayload = null;
   let clPayload = null;
   let qcPayload = null;
@@ -4922,7 +4935,8 @@ test("page: topbar capsule renders AGY + CC, opens/closes quota popover cleanly 
   };
   await app.poll();
   assert.equal(pop.hidden, false, "live poll refreshes open popover in place");
-  assert.match(bar.innerHTML, /CC.*80%.*60%/);
+  assert.doesNotMatch(bar.innerHTML, /CC|80%|60%/);
+  assert.match(pop.innerHTML, /80%.*60%/);
   assert.match(pop.innerHTML, /2h/);
   assert.match(pop.innerHTML, /slot-c/);
 
@@ -4942,6 +4956,11 @@ test("page: topbar capsule renders AGY + CC, opens/closes quota popover cleanly 
   app.advance(20 * 60 * 1000);
   await app.poll();
   assert.equal(bar.dataset.stale, "true");
+  assert.equal(bar.dataset.tone, "normal");
+  assert.match(bar.innerHTML, /数据待更新/);
+  assert.doesNotMatch(bar.innerHTML, /18%|78%/);
+  assert.doesNotMatch(pop.innerHTML, /data-section="agy".*?data-level="warn".*?data-section="claude"/);
+  assert.match(pop.innerHTML, /18%/);
   assert.match(pop.innerHTML, /1h10m/);
 
   // Dropping all snapshots hides the bar and closes the popover cleanly.
@@ -8146,6 +8165,25 @@ test("File Browser preview preserves scrollTop/scrollLeft across polling, live s
   assert.equal(filesPane.querySelector(".sv-fb-preview-body").scrollTop, 0);
 });
 
+test("Codex Super is labeled independently from account quotas and future launch policy", () => {
+  const now = Date.parse("2026-12-04T12:00:00Z");
+  const view = quotaBarView({
+    super_profile: { kind: "codex", model: "gpt-test", effort: "high", disabled: true },
+    statusline: { slot: "slot-a", quota_5h_pct: 1, updated_at: "2026-12-04T10:00:00Z" },
+    claude_statusline: { five_hour_pct: 3, updated_at: "2026-12-04T11:59:00Z" },
+  }, now);
+  assert.equal(view.super.kind, "codex");
+  assert.equal(view.tone, "normal");
+  assert.equal(view.stale, false);
+  assert.match(view.tooltip, /Super: Codex/);
+  assert.doesNotMatch(view.tooltip, /slot-a|1%|3%/);
+  assert.match(quotaBarHTML(view), /Codex.*gpt-test.*high/);
+  assert.match(quotaBarHTML(view), /已禁用新启动/);
+  assert.doesNotMatch(quotaBarHTML(view), /AGY|CC|1%|3%/);
+  assert.match(quotaPopoverHTML(view), /slot-a.*1%.*个人 Claude Code.*3%/);
+  assert.equal(quotaBarView({ super_profile: { kind: "retired" } }), null);
+});
+
 test("quotaBarView & quotaBarHTML render AGY Super, Claude Super, and fresh workspace superProfile without quota files", () => {
   const now = Date.parse("2026-12-04T12:00:00Z");
 
@@ -8197,18 +8235,18 @@ test("quotaBarView & quotaBarHTML render AGY Super, Claude Super, and fresh work
       slot: "slot-a",
       model: "gemini-2.5-pro",
       ctx_pct: 38,
-      quota_5h_pct: 89,
+      quota_5h_pct: 1,
       quota_week_pct: 59,
       updated_at: "2026-12-04T10:00:00Z", // stale AGY from earlier
     },
   }, now);
   assert.equal(claudeLive.stale, false, "old stale AGY snapshot does not mark active Claude Super stale");
+  assert.equal(claudeLive.tone, "normal");
   const claudeHtml = quotaBarHTML(claudeLive);
   assert.match(claudeHtml, /Claude.*opus.*max/);
   assert.match(claudeHtml, /CC.*84%.*66%/);
-  assert.match(claudeHtml, /AGY\(slot-a\).*G.*89%.*59%/);
-  assert.ok(claudeHtml.indexOf("Claude") < claudeHtml.indexOf("CC"), "Claude badge leads CC quota");
-  assert.ok(claudeHtml.indexOf("CC") < claudeHtml.indexOf("AGY(slot-a)"), "CC quota precedes optional AGY quota");
+  assert.doesNotMatch(claudeHtml, /AGY|slot-a|1%|59%/);
+  assert.match(quotaPopoverHTML(claudeLive), /slot-a.*1%.*59%/);
 
   // 4. AGY Super with live AGY statusline preserves existing crisp AGY layout
   const agyLive = quotaBarView({
@@ -8221,10 +8259,98 @@ test("quotaBarView & quotaBarHTML render AGY Super, Claude Super, and fresh work
       quota_week_pct: 59,
       updated_at: "2026-12-04T11:59:00Z",
     },
-    claude: { seven_day_pct: 77, updated_at: "2026-12-04T11:59:00Z" },
+    claude: { seven_day_pct: 2, updated_at: "2026-12-04T11:59:00Z" },
   }, now);
   const agyHtml = quotaBarHTML(agyLive);
-  assert.match(agyHtml, /AGY.*\(slot-a\).*ctx.*38%.*G.*89%.*59%.*CC.*--.*77%/);
+  assert.match(agyHtml, /AGY.*\(slot-a\).*ctx.*38%.*G.*89%.*59%/);
+  assert.doesNotMatch(agyHtml, /CC|2%/);
+  assert.equal(agyLive.tone, "normal");
+});
+
+test("current Super status stays scoped while independent quotas and AGY Switch remain available", () => {
+  const now = Date.parse("2026-12-04T12:00:00Z");
+  const input = {
+    statusline: { slot: "old-agy", ctx_pct: 99, quota_5h_pct: 2, quota_3p_week_pct: 20,
+      updated_at: "2026-12-04T10:00:00Z" },
+    claude: { five_hour_pct: 5 },
+    cache: { slots: [{ slot: "old-agy", gemini_5h_pct: 73 }, { slot: "second-account", gemini_week_pct: 77 }] },
+    agyAccounts: { current: "old-agy", slots: [{ name: "old-agy" }, { name: "second-account" }] },
+    currentSuperStatus: {
+      profile: { kind: "codex", model: "fixture" },
+      snapshot: { kind: "codex", source: "terminal", ctx_pct: 35, ctx_window: "258K", quota_week_pct: 96 },
+    },
+  };
+  const view = quotaBarView(input, now);
+  const bar = quotaBarHTML(view);
+  assert.match(bar, /Codex.*ctx.*35%.*窗口.*258K.*5h.*--.*周.*96%/);
+  assert.doesNotMatch(bar, /AGY|Claude|99%|>2%|>5%/);
+  assert.equal(view.tone, "normal");
+  const pop = quotaPopoverHTML(view);
+  assert.match(pop, /当前 Codex.*35%.*窗口.*258K.*Codex 额度.*5h.*--.*周.*96%/);
+  assert.match(pop, /个人 Claude Code.*5%/);
+  assert.match(pop, /AGY Switch.*data-agy-row="old-agy".*Gemini.*73%.*3P.*20%.*会话记录 · 较久/);
+  assert.match(pop, /data-agy-switch="second-account".*77%/);
+  assert.equal((pop.match(/data-agy-row="old-agy"/g) || []).length, 1);
+  assert.doesNotMatch(pop, /data-section="agy"|99%|>2%</);
+
+  const offline = quotaPopoverHTML(quotaBarView({ ...input, agyAccounts: null }, now));
+  assert.match(offline, /AGY Switch.*data-agy-row="old-agy".*73%.*20%/);
+  assert.doesNotMatch(offline, /data-agy-switch|data-agy-save/);
+  const removed = quotaPopoverHTML(quotaBarView({ ...input, agyAccounts: {
+    current: "second-account", slots: [{ name: "second-account" }],
+  } }, now));
+  assert.doesNotMatch(removed, /data-agy-row="old-agy"/);
+
+  input.currentSuperStatus.profile = { kind: "claude" };
+  const switched = quotaBarView(input, now);
+  assert.match(quotaBarHTML(switched), /Claude.*待读数/);
+  assert.doesNotMatch(quotaBarHTML(switched), /99%|35%|96%|5%/);
+  const switchedPop = quotaPopoverHTML(switched);
+  assert.match(switchedPop, /当前 Claude Code.*暂无读数.*Codex 额度.*5h.*--.*周.*--/);
+  assert.doesNotMatch(switchedPop, /99%|35%/);
+  const noSlots = quotaBarView({ ...input, agyAccounts: { current: "", slots: [] } }, now);
+  assert.match(quotaPopoverHTML(noSlots), /AGY Switch.*保存当前/);
+  input.currentSuperStatus.profile = { disabled: true };
+  const withoutSuper = quotaBarView(input, now);
+  assert.match(quotaBarHTML(withoutSuper), /额度/);
+  assert.match(quotaPopoverHTML(withoutSuper), /AGY Switch.*second-account/);
+  assert.doesNotMatch(quotaPopoverHTML(withoutSuper), /data-section="current-super"|99%|35%/);
+});
+
+test("Codex keeps the footer's fields and renders missing ones in both views", () => {
+  const view = (snapshot) => quotaBarView({ currentSuperStatus: { profile: { kind: "codex" }, snapshot } });
+  const partial = view({ kind: "codex", source: "terminal", ctx_window: "1.1M", quota_5h_pct: 0 });
+  assert.match(quotaBarHTML(partial), /ctx.*--.*窗口.*1.1M.*5h.*0%.*周.*--/);
+  assert.match(quotaPopoverHTML(partial), /上下文.*--.*窗口.*1.1M.*5h.*0%.*周.*--/);
+  for (const snapshot of [null, { kind: "codex", ctx_pct: 97, ctx_size: 258400, quota_week_pct: 4 }]) {
+    const missing = view(snapshot);
+    assert.match(quotaBarHTML(missing), /ctx.*--.*窗口.*--.*5h.*--.*周.*--/);
+    assert.match(quotaPopoverHTML(missing), /上下文.*--.*窗口.*--.*5h.*--.*周.*--/);
+    assert.equal(missing.tone, "normal");
+  }
+});
+
+test("active quota stops warning when its window resets and keeps the old reading in the popover", () => {
+  const now = Date.parse("2026-12-04T12:00:00Z");
+  const data = {
+    super_profile: { kind: "claude" },
+    claude_statusline: {
+      five_hour_pct: 2, five_hour_reset_ms: now,
+      seven_day_pct: 17, seven_day_reset_ms: now + 86400000,
+      updated_at: "2026-12-04T11:59:00Z",
+    },
+  };
+  const beforeReset = quotaBarView(data, now - 1);
+  assert.equal(beforeReset.tone, "crit");
+  const afterReset = quotaBarView(data, now);
+  assert.equal(afterReset.tone, "warn");
+  assert.doesNotMatch(quotaBarHTML(afterReset), /2%|data-level="crit"/);
+  assert.match(quotaBarHTML(afterReset), /--.*17%/);
+  assert.match(quotaPopoverHTML(afterReset), /data-level="normal"[^>]*>.*?2%.*?已过重置时间/);
+  const stale = quotaBarView(data, now + 16 * 60000);
+  assert.equal(stale.tone, "normal");
+  assert.doesNotMatch(quotaBarHTML(stale), /17%/);
+  assert.match(quotaPopoverHTML(stale), /17%/);
 });
 
 test("4-role filter defense: isVisibleRole, buildStreamItems, threadPreviewParts, and stream DOM never leak internal roles", () => {
@@ -9069,12 +9195,12 @@ test("P0-3: AbortController timeout & manual refresh unblock stuck fetchThreads,
 });
 
 test("P0-4: /api/quota independent polling, GET /api/threads?quota=0, disk-to-disk drift fix, and renderStream WeakMap + midnight in-place time update", async () => {
-  const baseNow = Date.parse("2026-12-04T08:00:00Z");
+  const baseNow = Date.now();
   const seenThreadUrls = [];
   const quotaReqs = [];
   let configCalls = 0;
   let quotaEtag = '"q-v1"';
-  let quotaPct = 88;
+  let claudePct = 57;
   let quotaEmpty = false;
   let diskProfile = { kind: "agy", model: "gemini-2.5-pro", effort: "high" };
 
@@ -9104,10 +9230,11 @@ test("P0-4: /api/quota independent polling, GET /api/threads?quota=0, disk-to-di
             slot: "slot-a",
             model: "Gemini 2.5 Pro",
             ctx_pct: 30,
-            quota_5h_pct: quotaPct,
+            quota_5h_pct: 88,
             quota_week_pct: 60,
             updated_at: new Date(baseNow).toISOString(),
           },
+          claude_statusline: { five_hour_pct: claudePct, updated_at: new Date(baseNow).toISOString() },
           super_profile: diskProfile,
         }),
       };
@@ -9149,6 +9276,8 @@ test("P0-4: /api/quota independent polling, GET /api/threads?quota=0, disk-to-di
   await app.poll();
   assert.equal(configCalls, 0, "never calls removed /api/super/config endpoint");
   assert.match(bar.innerHTML, /Claude/);
+  assert.match(bar.innerHTML, /57%/);
+  assert.doesNotMatch(bar.innerHTML, /88%/);
 
   // 15s quota timer sends If-None-Match and handles 304, then picks up updated ETag.
   await app.runTimers(15000);
@@ -9164,7 +9293,7 @@ test("P0-4: /api/quota independent polling, GET /api/threads?quota=0, disk-to-di
 
   // After advancing > 15s, opening popover fetches fresh /api/quota.
   quotaEtag = '"q-v2"';
-  quotaPct = 64;
+  claudePct = 64;
   app.advance(16000);
   bar.click();
   await flush();
@@ -10180,7 +10309,7 @@ function makeMockEventSource() {
 
 test("Batch 3B SSE: boot EventSource + base_path, hello relaxes poll to 45s/60s, threads hint deduplicates & appends, quota hint throttles without touching threads", async () => {
   const { MockEventSource, instances } = makeMockEventSource();
-  const baseNow = Date.parse("2026-12-06T08:00:00Z");
+  const baseNow = Date.now();
   const messages = [
     { id: "m-001", role: "user", text: "启动任务", ts: "2026-12-06T07:58:00Z", delivered: true },
     { id: "m-002", role: "super", text: "处理中", ts: "2026-12-06T07:59:00Z" },

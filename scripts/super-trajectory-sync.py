@@ -1,23 +1,24 @@
 #!/usr/bin/env python3
 """Super 轨迹同步与 Thread 自动汇报：单一常驻守护进程，每轮非阻塞执行 3 个阶段。
 
-Stage 1 — 双引擎 Super 轨迹同步（Super → 看板）：
+Stage 1 — Super 轨迹同步（Super → 看板）：
   - AGY Super：增量 tail brain/<cid>/.../transcript.jsonl（+ transcript_full）。
   - Claude Super：消费 jobs/super-events/*.json（由 claude-stop-hook.py 以 SUPER_HOOK_ROLE=super 落盘），
-    并解析 Claude JSONL transcript 还原触发 Thread 与本轮 `panel use` 回执。
+    并按 Stop 锚点读取 Claude JSONL，恢复该轮触发 Thread 与显式选卡回执。
+  - Codex Super：消费 codex-super-notify.py 的事件，按 turn ID 从 rollout JSONL 读取该轮的输入、选卡和最终回复。
   把 Super 每轮最终回复整条写进本轮 Thread（本轮最后一次 panel use，或触发本轮的
   【看板回复】tNNN / 【tNNN·汇报|空回复|异常|ready|waiting|blocked|failed】（兼容旧 th-NNN）；都没有则只留终端）。
   写入用 panel note --hand-back：执行窗口不在跑（meta.run_state 不是 working / open）就去掉「进行中」；用户的 Done 不碰。
   若 Super 本轮返回空正文（"" / "\\n" / None）或异常终止（status=ERROR / StopFailure）且绑定了 Thread：
   不再静默挂死，打 warning 并写兜底提示 + --hand-back 摘除「进行中」（绝不盲目自动重跑）。
 
-Stage 2 — 双引擎 Worker Spool 消费（Worker → 记录 thread_to_super + 置 idle + 入队）：
+Stage 2 — Worker Spool 消费（Worker → 记录 thread_to_super + 置 idle + 入队）：
   - Claude Worker（--settings 注入 Stop / StopFailure 异步 Hook）：消费 jobs/thread-events/*.json 中
     source=="claude" 的 spool 事件；在 threads.json.lock 排他锁内确认 meta.run_state == working 后，
     原子写入 thread_to_super 消息到 threads/<tid>.d/messages.json、更新 threads.json（run_state=idle），
     按 thread_store.format_worker_delivery 格式化后入队 pending_deliveries。
-  - AGY Headless Worker（lib/agy_worker.py）：已完成 messages.json 与 threads.json 写入并在
-    jobs/thread-events/*.json 落盘 source=="agy-headless"（already_recorded=true）事件；
+  - AGY 无头进程和 Codex TUI 的 notify（lib/agy_worker.py、lib/codex_worker.py）：已完成 messages.json 与 threads.json 写入并在
+    jobs/thread-events/*.json 落盘 source 为 agy-headless、codex-pty 或历史 codex-headless（already_recorded=true）事件；
     守护直接按 key 去重、入队 pending_deliveries 并清理 spool 文件。
 
 Stage 3 — 非阻塞投递 Super（FIFO 持久化队列）：
@@ -35,6 +36,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import fcntl
+import glob
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -278,7 +280,7 @@ def _eof(path):
 def new_turn():
     """这一轮的绑定。trigger：触发本轮的输入点名的 Thread；use：本轮最后一次 panel use（"none" 即 --none）；
     open：这一轮还没回完；tasks：本轮起的后台任务（它们做完、agy 接着回的那条还算本轮）。"""
-    return {"trigger": None, "use": None, "open": False, "tasks": []}
+    return {"trigger": None, "use": None, "open": False, "tasks": [], "route_tools": []}
 
 
 def _tid(num):
@@ -325,6 +327,58 @@ def use_receipt(text):
     return found
 
 
+# Match direct shell invocations and the shell snippets recorded by Codex's
+# exec tool. Route only from a matching tool call in the same turn.
+PANEL_ROUTE_CMD_RE = re.compile(
+    r"(?:^|[\s;|&`\"'])(?:[^\s;|&`\"']*/)?panel[ \t]+(?:use|new)(?=[ \t]|$)"
+)
+
+
+def is_panel_route_command(command):
+    return isinstance(command, str) and bool(PANEL_ROUTE_CMD_RE.search(command.replace(r"\n", "\n")))
+
+
+def set_route_from_output(turn, chunks):
+    for chunk in chunks:
+        receipt = use_receipt(chunk)
+        if receipt:
+            turn["use"] = receipt
+
+
+def transcript_records(path, anchor="", *, cutoff=None):
+    """Read the transcript prefix captured by the completion hook."""
+    limit = int(anchor.split(":")[1]) if re.fullmatch(r"sz:\d+(?::[^:]+)?", anchor) else None
+    try:
+        with open(path, "rb") as f:
+            while limit is None or f.tell() < limit:
+                raw = f.readline(-1 if limit is None else limit - f.tell())
+                if not raw.endswith(b"\n"):
+                    break
+                try:
+                    rec = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict):
+                    if cutoff is not None:
+                        stamp = parse_ts(rec.get("timestamp"))
+                        if stamp is None or stamp > cutoff:
+                            continue
+                    yield rec
+    except (OSError, TypeError):
+        pass
+
+
+def parsed_turn(turn, assistant_texts, fallback_text="", *, ready=True):
+    turn["assistant_texts"] = assistant_texts
+    return {
+        "turn": turn,
+        "tid": bound_thread(turn),
+        "binding": describe_binding(turn),
+        "text": reply_body(fallback_text) or reply_body("\n".join(assistant_texts)),
+        "ready": ready,
+    }
+
+
 def bound_thread(turn):
     """本轮的最终回复该写进哪条 Thread；None 表示只留终端。"""
     use = turn.get("use")
@@ -349,12 +403,18 @@ def track(turn, rec, content):
     if kind == "USER_INPUT":
         turn.update(new_turn(), trigger=trigger_thread(content), open=True)
     elif kind == "PLANNER_RESPONSE":
-        if not rec.get("tool_calls"):
+        calls = rec.get("tool_calls") or []
+        if not calls:
             turn["open"] = False
-    elif kind == "GENERIC":
-        use = use_receipt(content)
-        if use:
-            turn["use"] = use
+        turn["route_tools"] = [
+            call.get("name") == "run_command"
+            and is_panel_route_command((call.get("args") or {}).get("CommandLine"))
+            for call in calls if isinstance(call, dict)
+        ]
+    elif kind == "GENERIC" and turn.get("open"):
+        tools = turn.get("route_tools") or []
+        if tools and tools.pop(0) and "Command output:" in str(content or ""):
+            set_route_from_output(turn, (content,))
         if rec.get("status") == "RUNNING":
             body = _strip_generic_header(content)
             m = TASK_START_RE.match(body)
@@ -364,10 +424,12 @@ def track(turn, rec, content):
     elif kind == "SYSTEM_MESSAGE" and not turn.get("open"):
         senders = [m.group(1) for m in TASK_DONE_RE.finditer(str(content or ""))]
         if senders:
-            # 这一轮已经回完，后台任务的结果又让 agy 接着回：本轮起的任务算本轮，更早那轮起的只留终端。
+            # Only tasks started by the most recent turn may continue its route.
             known_tasks = set(turn.get("tasks") or [])
-            if not any(s in known_tasks for s in senders):
-                turn.update(trigger=None, use=None, tasks=[])
+            if not set(senders).issubset(known_tasks):
+                turn.update(new_turn())
+            else:
+                turn["tasks"] = [task for task in turn["tasks"] if task not in senders]
             turn["open"] = True
 
 
@@ -386,171 +448,192 @@ def _claude_tool_result_texts(blk):
     return []
 
 
-def parse_claude_super_turn(transcript_path, fallback_text=""):
-    """解析 Claude Super JSONL transcript 的最后一轮，还原触发 Thread、panel use 回执与最终可见文本。"""
+def parse_claude_super_turn(transcript_path, fallback_text="", *, anchor="", cutoff=None, match_reply=False):
+    """Recover only the main Claude turn visible to this completion hook."""
     turn = new_turn()
     assistant_texts = []
-    if transcript_path:
-        try:
-            with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
-                for raw in f:
-                    if not raw.strip():
-                        continue
-                    try:
-                        rec = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if not isinstance(rec, dict):
-                        continue
-                    if rec.get("isSidechain") is True or rec.get("isMeta") is True:
-                        continue
-                    rtype = rec.get("type")
-                    if rtype == "user":
-                        msg = rec.get("message")
-                        content = msg.get("content") if isinstance(msg, dict) else rec.get("content")
-                        if isinstance(content, str):
-                            if content.strip():
-                                turn = new_turn()
-                                turn["trigger"] = trigger_thread(content)
-                                turn["open"] = True
-                                assistant_texts = []
-                        elif isinstance(content, list):
-                            tool_results = [
-                                b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"
-                            ]
-                            text_parts = [
-                                b["text"] for b in content
-                                if isinstance(b, dict)
-                                and b.get("type") == "text"
-                                and isinstance(b.get("text"), str)
-                                and b["text"].strip()
-                            ]
-                            real_text_parts = [
-                                t for t in text_parts
-                                if not (tool_results and t.strip().startswith("<system-reminder>"))
-                            ]
-                            if tool_results and not real_text_parts:
-                                for blk in tool_results:
-                                    for chunk in _claude_tool_result_texts(blk):
-                                        u = use_receipt(chunk)
-                                        if u:
-                                            turn["use"] = u
-                                tur = rec.get("toolUseResult")
-                                if isinstance(tur, dict):
-                                    stdout = tur.get("stdout")
-                                    if isinstance(stdout, str):
-                                        u = use_receipt(stdout)
-                                        if u:
-                                            turn["use"] = u
-                                assistant_texts = []
-                            elif real_text_parts:
-                                turn = new_turn()
-                                turn["trigger"] = trigger_thread("\n".join(real_text_parts))
-                                turn["open"] = True
-                                assistant_texts = []
-                    elif rtype == "assistant":
-                        msg = rec.get("message")
-                        content = msg.get("content") if isinstance(msg, dict) else rec.get("content")
-                        if isinstance(content, str):
-                            if content.strip():
-                                assistant_texts.append(content)
-                        elif isinstance(content, list):
-                            for blk in content:
-                                if not isinstance(blk, dict):
-                                    continue
-                                btype = blk.get("type")
-                                if btype == "tool_use":
-                                    assistant_texts = []
-                                elif btype == "text":
-                                    txt = blk.get("text")
-                                    if isinstance(txt, str) and txt.strip():
-                                        assistant_texts.append(txt)
-        except OSError:
-            pass
-    turn["assistant_texts"] = list(assistant_texts)
-    text = reply_body(fallback_text) or reply_body("\n".join(assistant_texts))
-    return {
-        "turn": turn,
-        "tid": bound_thread(turn),
-        "binding": describe_binding(turn),
-        "text": text,
-    }
+    route_calls = set()
+    expected = reply_body(fallback_text) if match_reply else ""
+    matching_turn = None
+
+    def capture_match():
+        if expected and assistant_texts and expected in (
+            reply_body("\n".join(assistant_texts)), reply_body(assistant_texts[-1])
+        ):
+            return parsed_turn(turn, assistant_texts, fallback_text)
+        return None
+
+    for rec in transcript_records(transcript_path, anchor, cutoff=cutoff):
+        if rec.get("isSidechain") or rec.get("isMeta") or rec.get("agentId"):
+            continue
+        rtype = rec.get("type")
+        msg = rec.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else rec.get("content")
+        blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+        if rtype == "user":
+            results = [b for b in blocks if b.get("type") == "tool_result"]
+            texts = [content] if isinstance(content, str) else [
+                b["text"] for b in blocks if b.get("type") == "text" and isinstance(b.get("text"), str)
+            ]
+            user_input = "\n".join(text for text in texts if text.strip()).strip()
+            internal_input = user_input.startswith(("<system-reminder", "<task-notification", "<local-command"))
+            if user_input and not internal_input:
+                matching_turn = capture_match()
+                turn = new_turn()
+                turn.update(trigger=trigger_thread(user_input), open=True)
+                assistant_texts = []
+                route_calls.clear()
+            elif results:
+                matched = [b for b in results if b.get("tool_use_id") in route_calls and not b.get("is_error")]
+                for blk in results:
+                    route_calls.discard(blk.get("tool_use_id"))
+                for blk in matched:
+                    set_route_from_output(turn, _claude_tool_result_texts(blk))
+                result = rec.get("toolUseResult")
+                if len(results) == 1 and matched and isinstance(result, dict):
+                    set_route_from_output(turn, (result.get("stdout"),))
+                assistant_texts = []
+            elif internal_input and assistant_texts:
+                # An autonomous wake-up following a reply must not inherit its route.
+                matching_turn = capture_match()
+                turn = new_turn()
+                assistant_texts = []
+                route_calls.clear()
+        elif rtype == "assistant":
+            if isinstance(content, str) and content.strip():
+                assistant_texts.append(content)
+            for blk in blocks:
+                if blk.get("type") == "tool_use":
+                    assistant_texts = []
+                    args = blk.get("input")
+                    if (blk.get("name") == "Bash" and isinstance(args, dict)
+                            and blk.get("id") and is_panel_route_command(args.get("command"))):
+                        route_calls.add(blk["id"])
+                elif blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                    assistant_texts.append(blk["text"])
+    if expected:
+        return capture_match() or matching_turn or parsed_turn(new_turn(), [], fallback_text)
+    return parsed_turn(turn, assistant_texts, fallback_text)
 
 
-def _pi_content_texts(content):
-    """提取 Pi message.content 中的纯文本块列表。"""
-    if isinstance(content, str):
-        return [content] if content.strip() else []
-    if not isinstance(content, list):
-        return []
+CODEX_INJECTED_USER_PREFIXES = (
+    "<environment_context", "<user_instructions", "<turn_aborted", "# AGENTS.md",
+    "<skills_instructions", "<subagent_notification",
+)
+
+
+def codex_rollout_path(session_id):
+    if not UUID_RE.fullmatch(session_id):
+        return ""
+    home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
+    matches = glob.glob(os.path.join(home, "sessions", "*", "*", "*", f"rollout-*{session_id}.jsonl"))
+    return matches[0] if len(matches) == 1 else ""
+
+
+def _codex_output_texts(output):
+    """展开 Codex tool 输出：字符串/输入块列表；JSON 块里的 output 字段（转义换行）还原为原文。"""
+    raw = []
+    if isinstance(output, str):
+        raw = [output]
+    elif isinstance(output, list):
+        for blk in output:
+            if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                raw.append(blk["text"])
+            elif isinstance(blk, str):
+                raw.append(blk)
+    elif isinstance(output, dict):
+        raw = [json.dumps(output, ensure_ascii=False)]
     out = []
-    for blk in content:
-        if isinstance(blk, dict) and blk.get("type") == "text":
-            txt = blk.get("text")
-            if isinstance(txt, str) and txt.strip():
-                out.append(txt)
+    for txt in raw:
+        out.append(txt)
+        stripped = txt.strip()
+        if stripped.startswith("{"):
+            try:
+                obj = json.loads(stripped)
+            except ValueError:
+                obj = None
+            if isinstance(obj, dict):
+                for key in ("output", "stdout", "aggregated_output"):
+                    val = obj.get(key)
+                    if isinstance(val, str) and val:
+                        out.append(val)
     return out
 
 
-def parse_pi_super_turn(transcript_path, fallback_text=""):
-    """解析 Pi Super JSONL session 文件的最后一轮，还原触发 Thread、panel use 回执与最终可见文本。"""
+def parse_codex_super_turn(transcript_path, fallback_text="", *, anchor=""):
+    """Match Codex notify's turn ID to its rollout boundaries before resolving a route."""
+    target = anchor[5:] if anchor.startswith("turn:") else ""
+    current = ""
+    matched = False
     turn = new_turn()
     assistant_texts = []
-    if transcript_path:
-        try:
-            with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
-                for raw in f:
-                    if not raw.strip():
-                        continue
-                    try:
-                        rec = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if not isinstance(rec, dict) or rec.get("type") != "message":
-                        continue
-                    msg = rec.get("message")
-                    if not isinstance(msg, dict):
-                        continue
-                    role = msg.get("role")
-                    content = msg.get("content")
-                    if role == "user":
-                        parts = _pi_content_texts(content)
-                        if parts:
-                            turn = new_turn()
-                            turn["trigger"] = trigger_thread("\n".join(parts))
-                            turn["open"] = True
-                            assistant_texts = []
-                    elif role == "toolResult":
-                        for chunk in _pi_content_texts(content):
-                            u = use_receipt(chunk)
-                            if u:
-                                turn["use"] = u
-                        assistant_texts = []
-                    elif role == "assistant":
-                        if isinstance(content, str):
-                            if content.strip():
-                                assistant_texts.append(content)
-                        elif isinstance(content, list):
-                            for blk in content:
-                                if not isinstance(blk, dict):
-                                    continue
-                                btype = blk.get("type")
-                                if btype == "toolCall":
-                                    assistant_texts = []
-                                elif btype == "text":
-                                    txt = blk.get("text")
-                                    if isinstance(txt, str) and txt.strip():
-                                        assistant_texts.append(txt)
-        except OSError:
-            pass
-    turn["assistant_texts"] = list(assistant_texts)
-    text = reply_body(fallback_text) or reply_body("\n".join(assistant_texts))
-    return {
-        "turn": turn,
-        "tid": bound_thread(turn),
-        "binding": describe_binding(turn),
-        "text": text,
-    }
+    route_calls = set()
+    for rec in transcript_records(transcript_path, anchor):
+        rtype = rec.get("type")
+        item = rec.get("payload")
+        if not isinstance(item, dict):
+            continue
+        itype = item.get("type")
+        if rtype == "session_meta" and (
+            item.get("agent_role") or item.get("parent_thread_id")
+            or isinstance(item.get("source"), dict) and "subagent" in item["source"]
+        ):
+            return parsed_turn(new_turn(), [], fallback_text)
+        if rtype == "turn_context" or (rtype == "event_msg" and itype == "task_started"):
+            turn_id = str(item.get("turn_id") or "")
+            if turn_id and turn_id != current:
+                if target and matched:
+                    break
+                current = turn_id
+                matched = current == target
+                turn = new_turn()
+                assistant_texts = []
+                route_calls.clear()
+            continue
+        if target and not matched:
+            continue
+        if rtype == "event_msg" and itype == "task_complete" and target and item.get("turn_id") == target:
+            # This marker belongs to the same completion as the notify message.
+            return parsed_turn(turn, assistant_texts, fallback_text or item.get("last_agent_message") or "")
+        if rtype != "response_item":
+            continue
+        if itype == "message":
+            role = item.get("role")
+            texts = [b["text"] for b in item.get("content") or []
+                     if isinstance(b, dict) and isinstance(b.get("text"), str) and b["text"].strip()]
+            if role == "user":
+                joined = "\n".join(texts).strip()
+                if not joined or joined.startswith(CODEX_INJECTED_USER_PREFIXES):
+                    continue
+                if not target or not turn["open"]:
+                    turn = new_turn()
+                    turn.update(trigger=trigger_thread(joined), open=True)
+                    route_calls.clear()
+                assistant_texts = []
+            elif role == "assistant" and item.get("phase") != "commentary":
+                assistant_texts.extend(texts)
+        elif itype in ("function_call", "custom_tool_call", "local_shell_call"):
+            assistant_texts = []
+            call_id = item.get("call_id")
+            content = item.get("input") or item.get("arguments")
+            if itype == "function_call" and isinstance(content, str):
+                try:
+                    args = json.loads(content)
+                except ValueError:
+                    args = {}
+                content = (args.get("cmd") or args.get("command")) if isinstance(args, dict) else None
+            if (call_id and item.get("name") in ("exec", "exec_command", "shell", "shell_command")
+                    and is_panel_route_command(content)):
+                route_calls.add(call_id)
+        elif itype in ("function_call_output", "custom_tool_call_output", "local_shell_call_output"):
+            call_id = item.get("call_id")
+            if call_id in route_calls:
+                route_calls.remove(call_id)
+                set_route_from_output(turn, _codex_output_texts(item.get("output")))
+            assistant_texts = []
+    if target:
+        return parsed_turn(new_turn(), [], fallback_text, ready=False)
+    return parsed_turn(turn, assistant_texts, fallback_text)
 
 
 # ---------------------------------------------------------------- 后台任务辅助（Super Stage 1 使用）
@@ -663,6 +746,7 @@ def load_state(path, log=_log):
             fresh = new_turn()
             fresh.update({k: _norm_loaded_tid(turn.get(k)) for k in ("trigger", "use") if isinstance(turn.get(k), str)})
             fresh["open"] = turn.get("open") is True
+            fresh["route_tools"] = [item is True for item in (turn.get("route_tools") or [])]
             fresh["tasks"] = [t for t in turn.get("tasks") or [] if isinstance(t, str)][-TASK_LIMIT:]
             conv["turn"] = fresh
         else:
@@ -813,6 +897,8 @@ class Syncer:
             return None, f"没有名为 {SUPER_AGENT_NAME} 的 pane"
         if agent.get("agent") == "claude":
             return None, f"{SUPER_AGENT_NAME} 运行在 claude，改由 Claude Stop Hook 同步"
+        if agent.get("agent") == "codex":
+            return None, f"{SUPER_AGENT_NAME} 运行在 codex，改由 Codex notify 钩子同步"
         if agent.get("agent") != "agy":
             return None, f"{SUPER_AGENT_NAME} 不是 agy（{agent.get('agent') or '未知'}），不跟踪"
         proc = t._find_pane_agent_proc(agent.get("pane_id"), "agy")
@@ -1008,11 +1094,11 @@ class Syncer:
                         pass
                 continue
             ev_source = str(ev.get("source") or "").strip().lower() if isinstance(ev, dict) else ""
-            if not isinstance(ev, dict) or ev_source not in ("claude", "pi"):
+            if not isinstance(ev, dict) or ev_source not in ("claude", "codex"):
                 if not self.dry_run:
                     self._unlink_quiet(fpath)
                 continue
-            src_label = "Pi" if ev_source == "pi" else "Claude"
+            src_label = {"codex": "Codex"}.get(ev_source, "Claude")
             agent_id = str(ev.get("agent_id") or "").strip()
             if agent_id:
                 self.log(f"跳过 {src_label} Super spool 事件 {fn}：子代理事件（agent_id={agent_id}）")
@@ -1037,16 +1123,16 @@ class Syncer:
             sid = str(ev.get("session_id") or "").strip().lower()
             pane_id = str(ev.get("pane_id") or "").strip()
             is_stop_failure = (ev_name == "StopFailure" or str(ev.get("kind") or "") == "error")
-            if ev_source == "pi":
-                tpath = str(ev.get("transcript_path") or "").strip()
-                if is_stop_failure and _is_superseded_by_newer_stop(
-                    batch, idx, ev, session_id=sid, pane_id=pane_id, now=now
-                ):
-                    self.log(f"忽略已被后续 Stop 取代的 Pi Super StopFailure 事件 {fn}")
+            if ev_source == "codex":
+                tpath = str(ev.get("transcript_path") or "").strip() or codex_rollout_path(sid)
+                parsed = parse_codex_super_turn(tpath, fallback_text=ev.get("text") or "", anchor=anchor)
+                if not parsed["ready"]:
+                    if ev_ts and now - ev_ts < FULL_WAIT_SEC:
+                        continue
+                    self.log(f"warning: Codex Super 事件 {fn} 缺少匹配的轮次结束记录（{anchor}），只留终端")
                     if not self.dry_run:
                         self._unlink_quiet(fpath)
                     continue
-                parsed = parse_pi_super_turn(tpath, fallback_text=ev.get("text") or "")
             else:
                 if is_stop_failure:
                     if _is_superseded_by_newer_stop(batch, idx, ev, session_id=sid, pane_id=pane_id, now=now):
@@ -1070,7 +1156,11 @@ class Syncer:
                         continue
                 else:
                     tpath = self._resolve_claude_transcript(ev)
-                parsed = parse_claude_super_turn(tpath, fallback_text=ev.get("text") or "")
+                cutoff = None if anchor.startswith("sz:") else ev_ts
+                parsed = parse_claude_super_turn(
+                    tpath, fallback_text=ev.get("text") or "", anchor=anchor, cutoff=cutoff,
+                    match_reply=not is_stop_failure,
+                )
 
             tid = parsed["tid"]
             binding = parsed["binding"]
@@ -1198,7 +1288,7 @@ class Syncer:
             except ValueError:
                 continue
             if isinstance(rec, dict):
-                content = self._content(cid, i, rec, full_path, 0.0, wait=False)
+                content = self._content(cid, i, rec, full_path, 0.0, wait=False, want_sys_msg=True)
                 track(turn, rec, content)
         self.log(f"恢复本轮上下文：{cid} 第 {start + 1} 行的输入起，{describe_binding(turn)}"
                  f"{'，这一轮还没回完' if turn['open'] else ''}")
@@ -1239,7 +1329,7 @@ class Syncer:
             return 0
         if not isinstance(rec, dict):
             return 0
-        content = self._content(cid, conv["lines"], rec, full_path, now)
+        content = self._content(cid, conv["lines"], rec, full_path, now, want_sys_msg=True)
         if content is WAIT:
             return WAIT
         turn = conv.setdefault("turn", new_turn())
@@ -1323,7 +1413,7 @@ class Syncer:
         self.log(f"error: 写入 {what}（{where}）失败：{out[-200:]}")
         return RETRY
 
-    # ---- Stage 2：双引擎 Worker Spool 消费（Claude Stop/StopFailure + AGY Headless）
+    # ---- Stage 2：Worker Spool 消费（Claude Stop/StopFailure + AGY / Codex Headless）
 
     def _read_board_threads(self):
         bp = self._board_path()
@@ -1410,7 +1500,8 @@ class Syncer:
                 continue
 
             ev_source = ev.get("source")
-            if ev_source in ("agy-headless", "pi-headless"):
+            # A running worker must still report even if its kind was disabled mid-turn.
+            if ev_source in super_config.HEADLESS_RUNNERS or (ev_source == "codex-pty" and ev.get("already_recorded") is True):
                 tid = str(ev.get("tid") or "").strip()
                 if not tid:
                     if not self.dry_run:
@@ -1931,8 +2022,8 @@ def main(argv=None):
     ap.add_argument("--state", default=DEFAULT_STATE)
     ap.add_argument("--panel", default=DEFAULT_PANEL)
     ap.add_argument("--agy-home", default=DEFAULT_AGY_HOME)
-    ap.add_argument("--events-dir", default=None, help="Worker spool 目录（Claude Stop Hook / AGY headless）")
-    ap.add_argument("--super-events-dir", default=None, help="Claude Super Stop Hook spool 目录")
+    ap.add_argument("--events-dir", default=None, help="Worker spool 目录（Claude Stop Hook / AGY / Codex notify / 历史 exec）")
+    ap.add_argument("--super-events-dir", default=None, help="Super Stop Hook / notify spool 目录")
     ap.add_argument("--threads-dir", default=None, help="Thread 产出根目录（读写 messages.json 用）")
     args = ap.parse_args(argv)
 

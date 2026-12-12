@@ -94,6 +94,7 @@ func hashSuperEventRev(parts ...string) string {
 
 func computeSuperEventRevs(cfg Config) superEventRevs {
 	superJSONKey, superSessionKey := superProfileStatKeys(cfg)
+	_, activeSource := activeSuperStatusSource(cfg)
 	return superEventRevs{
 		threads: hashSuperEventRev("threads", statFileKeyString(cfg.ThreadsFile)),
 		quota: hashSuperEventRev(
@@ -101,6 +102,7 @@ func computeSuperEventRevs(cfg Config) superEventRevs {
 			statFileKeyString(cfg.StatuslineFile),
 			statFileKeyString(cfg.ClaudeStatuslineFile),
 			statFileKeyString(cfg.QuotaCacheFile),
+			statFileKeyString(activeSource),
 			superJSONKey,
 			superSessionKey,
 		),

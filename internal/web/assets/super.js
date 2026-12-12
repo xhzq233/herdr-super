@@ -269,6 +269,7 @@
   let sseThreadsPending = false;
   let sseQuotaPending = false;
   let latestSuperProfile = null;
+  let currentSuperStatus = null;
   const detailControllers = new Map();
   const detailGenById = new Map();
   let feedbackTimer = 0;
@@ -406,7 +407,7 @@
   }
 
   function nextQuotaPollDelay() {
-    return sseConnected ? QUOTA_SSE_SAFETY_MS : QUOTA_POLL_INTERVAL_MS;
+    return sseConnected && currentSuperStatus?.profile?.kind !== "codex" ? QUOTA_SSE_SAFETY_MS : QUOTA_POLL_INTERVAL_MS;
   }
 
   function scheduleNextQuotaPoll() {
@@ -619,6 +620,9 @@
       if (!("threads" in data)) {
         quotaEndpointActive = true;
         quotaFromThreads = false;
+        currentSuperStatus = "active_status" in data
+          ? { profile: data.super_profile, snapshot: data.active_status }
+          : null;
         latestQuota = {
           statusline: data.statusline && typeof data.statusline === "object" ? data.statusline : null,
           claude: data.claude_statusline && typeof data.claude_statusline === "object" ? data.claude_statusline : null,
@@ -653,6 +657,7 @@
     return {
       ...latestQuota,
       superProfile: latestSuperProfile,
+      currentSuperStatus,
       agyAccounts: latestAGYAccounts,
     };
   }

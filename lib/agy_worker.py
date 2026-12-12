@@ -1,29 +1,27 @@
 #!/usr/bin/env python3
-"""Headless AGY worker runner backed by `agy --output-format stream-json -p`.
-
-Replaces PTY screen scraping, trust-dialog clicking, `/proc/<pid>/fd` session
-sniffing, and 1.5s transcript polling for AGY workers (Claude workers and Super
-remain unchanged).
+"""Headless AGY and Codex worker runner.
 
 Lifecycle per turn:
 1. `team run` / `team say` writes `threads/<tid>.d/agy-run.json` and spawns this
    module detached (`start_new_session=True`).
-2. Runner launches:
+2. Team AGY Workers prefer ACP for live steering. Before a prompt has been
+   sent, older clients may fall back to:
      agy --output-format stream-json --dangerously-skip-permissions
          [--resume <cid>] [--model <model>] [--effort <effort>]
          -p <prompt>
    strictly keeping `-p <prompt>` last, omitting `--effort` when `--model`
    already carries an effort suffix (`-low|-medium|-high|-xhigh|-max`), and
    never passing `--add-dir` so the worker loads only its target `cwd`.
-3. First `init` event immediately persists `conversation_id` -> `meta.session_id`.
-4. `step_update` events stream readable progress into `threads/<tid>.d/agy-progress.log`
+   Legacy Codex specs still use `codex exec --json` with optional `resume <sid>`.
+   New Codex Workers use Herdr TUI and lib/codex_worker.py instead.
+3. First `init` or `thread.started` event immediately persists `conversation_id` -> `meta.session_id`.
+4. Tool and response events stream readable progress into `threads/<tid>.d/agy-progress.log`
    and `threads/<tid>.d/agy-worker.json` (for `team peek` / `team ls` / `team watch`).
-5. Final `result` event atomically records a `thread_to_super` message in
+5. Turn completion atomically records a `thread_to_super` message in
    `threads/<tid>.d/messages.json`, updates `state/threads.json` (`run_state="idle"`),
    writes a notification spool file into `$SUPER_HOME/jobs/thread-events/` for
    `super-trajectory-sync.py` Stage 3 FIFO delivery, and exits cleanly (0 residual RAM).
-6. `SIGTERM` (from `team close` / replacement) forwards `SIGTERM` to child `agy`
-   (which cleanly terminates any child `run_command` and exits <1s), clears runtime
+6. `SIGTERM` (from `team close` / replacement) forwards `SIGTERM` to the child, clears runtime
    PID state, and suppresses completion notifications.
 """
 
@@ -48,7 +46,7 @@ ENGINE_DIR = os.path.dirname(LIB_DIR)
 if ENGINE_DIR not in sys.path:
     sys.path.insert(0, ENGINE_DIR)
 
-from lib import proc_compat, super_config, thread_store
+from lib import agy_acp, proc_compat, super_config, thread_store
 
 WORKER_STATE_FILE = "agy-worker.json"
 WORKER_PROGRESS_FILE = "agy-progress.log"
@@ -71,42 +69,61 @@ def model_has_effort_suffix(model: str | None) -> bool:
     return bool(EFFORT_SUFFIX_RE.search(str(model or "").strip()))
 
 
+RUNNER_NAMES = {runner.removesuffix("-headless"): runner for runner in super_config.HEADLESS_RUNNERS}
+WORKER_DISPLAY_LABELS = {"agy": "AGY headless", "codex": "Codex headless"}
+
+
+def runner_name_for(cli_kind: str | None) -> str:
+    kind = str(cli_kind or "agy").strip().lower()
+    if kind not in RUNNER_NAMES:
+        raise ValueError(f"Unsupported headless CLI: {kind!r}")
+    return RUNNER_NAMES[kind]
+
+
+def _check_worker_kind(spec):
+    kind = str(spec.get("cli_kind") or "agy").strip().lower()
+    home = os.path.dirname(os.path.abspath(spec["threads_dir"]))
+    if kind not in RUNNER_NAMES or kind not in super_config.enabled_kinds(super_config.load_config(home)):
+        raise ValueError(f"Worker CLI {kind!r} 不可用，请检查 super.json 的 disabled_kinds")
+    return kind
+
+
+def worker_display_label(cli_kind: str | None) -> str:
+    return WORKER_DISPLAY_LABELS[str(cli_kind or "agy").strip().lower()]
+
+
 def agy_bin_path(override: str | None = None) -> str:
     return str(override or os.environ.get("SUPER_AGY_BIN") or "agy").strip() or "agy"
 
 
-def pi_bin_path(override: str | None = None) -> str:
-    return str(override or os.environ.get("SUPER_PI_BIN") or "pi").strip() or "pi"
+def codex_bin_path(override: str | None = None) -> str:
+    return str(override or os.environ.get("SUPER_CODEX_BIN") or os.environ.get("CODEX_BIN") or "codex").strip() or "codex"
 
 
-def build_pi_print_cmd(
+def build_codex_exec_cmd(
     prompt: str,
     *,
-    pi_bin: str | None = None,
+    codex_bin: str | None = None,
     model: str | None = None,
     effort: str | None = None,
     resume_sid: str | None = None,
-    extra_args: list[str] | None = None,
 ) -> list[str]:
-    """Build `pi` headless JSON-stream argv (`pi --mode json --approve ... -p <prompt>`)."""
-    cmd = [
-        pi_bin_path(pi_bin),
-        "--mode",
-        "json",
-        "--approve",
-    ]
-    if extra_args:
-        cmd += [str(a) for a in extra_args if str(a)]
+    """Build `codex exec --json` headless argv.
+
+    Fresh:  codex exec --json --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox [-m M] [-c model_reasoning_effort=E] -- <prompt>
+    Resume: codex exec ... resume <session_id> -- <prompt>
+    """
+    cmd = [codex_bin_path(codex_bin), "exec", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox"]
+    m = str(model or "").strip()
+    if m:
+        cmd += ["-m", m]
+    e = str(effort or "").strip()
+    if e:
+        cmd += ["-c", f"model_reasoning_effort={e}"]
     sid = str(resume_sid or "").strip()
     if sid:
-        cmd += ["--session-id", sid]
-    norm_model = str(model or "").strip()
-    if norm_model:
-        cmd += ["--model", norm_model]
-    norm_effort = str(effort or "").strip()
-    if norm_effort:
-        cmd += ["--thinking", norm_effort]
-    cmd += ["-p", str(prompt or "")]
+        cmd += ["resume", sid]
+    cmd += ["--", str(prompt or "")]
     return cmd
 
 
@@ -117,8 +134,6 @@ def build_agy_print_cmd(
     model: str | None = None,
     effort: str | None = None,
     resume_sid: str | None = None,
-    role_dir: str | None = None,
-    super_home: str | None = None,
     extra_args: list[str] | None = None,
 ) -> list[str]:
     """Build `agy` print-mode argv: flags first, `-p <prompt>` strictly last."""
@@ -128,10 +143,6 @@ def build_agy_print_cmd(
         "stream-json",
         "--dangerously-skip-permissions",
     ]
-    if role_dir:
-        cmd += ["--add-dir", str(role_dir)]
-    if super_home:
-        cmd += ["--add-dir", str(super_home)]
     if extra_args:
         cmd += [str(a) for a in extra_args if str(a)]
     sid = str(resume_sid or "").strip()
@@ -230,7 +241,7 @@ def stop_worker(
     *,
     grace: float = DEFAULT_STOP_GRACE_SEC,
 ) -> bool:
-    """Terminate a running headless AGY worker cleanly via SIGTERM (fallback SIGKILL).
+    """Terminate a running headless worker cleanly via SIGTERM (fallback SIGKILL).
 
     Returns True if a live worker process was signalled/stopped.
     """
@@ -292,7 +303,7 @@ def _stamp_min() -> str:
 def _brief_params(params: Any) -> str:
     if not isinstance(params, dict) or not params:
         return ""
-    for key in ("CommandLine", "Path", "TargetFile", "Query", "Pattern", "Description", "Prompt"):
+    for key in ("CommandLine", "command", "Path", "TargetFile", "Query", "Pattern", "Description", "Prompt"):
         val = params.get(key)
         if isinstance(val, str) and val.strip():
             s = " ".join(val.split())
@@ -368,19 +379,21 @@ def _record_completion(
     events_dir = str(spec["events_dir"])
 
     body = thread_store.reply_body(text)
+    display_label = worker_display_label(spec.get("cli_kind"))
     if kind == "empty":
-        archive_text = "（本轮模型返回空正文：AGY headless）"
-        short_hint = f"本轮模型返回空正文（AGY headless），请 team peek {tid} 查看日志或 team say 追问。"
+        archive_text = f"（本轮模型返回空正文：{display_label}）"
+        short_hint = f"本轮模型返回空正文（{display_label}），请 team peek {tid} 查看日志或 team say 追问。"
     elif kind == "error":
-        prefix = f"AGY headless 异常（exit={exit_code}" + (f": {error_detail}" if error_detail else "") + "）"
+        prefix = f"{display_label} 异常（exit={exit_code}" + (f": {error_detail}" if error_detail else "") + ")"
         archive_text = f"{prefix}\n{body}".strip() if body else prefix
         short_hint = ""
     else:
         archive_text = body
         short_hint = ""
 
+    cli_kind = str(spec.get("cli_kind") or "agy").strip().lower()
     msg_meta: dict[str, Any] = {
-        "source": "agy",
+        "source": cli_kind,
         "status": kind,
         "model": str(spec.get("model") or ""),
         "exit_code": int(exit_code),
@@ -432,8 +445,6 @@ def _record_completion(
             "last_active": stamp_sec,
             "last_report": f"{kind} · {stamp_min} · {first_line}",
         }
-        cli_kind = str(spec.get("cli_kind") or "agy").strip().lower()
-        runner_name = "pi-headless" if cli_kind == "pi" else "agy-headless"
         if conversation_id:
             meta_patch["session_id"] = conversation_id
             meta_patch["session_kind"] = cli_kind
@@ -453,6 +464,8 @@ def _record_completion(
         body_short = f"{archive_text}，请 team peek {tid} 查看日志。"
     else:
         body_short = thread_store.format_worker_delivery(tid, msg_id, archive_text, msg_path=msg_path)
+
+    runner_name = runner_name_for(spec.get("cli_kind"))
 
     spool_event = {
         "version": 1,
@@ -485,11 +498,51 @@ def _run_single_attempt(
     run_id = str(spec.get("run_id") or "")
     threads_file = str(spec["threads_file"])
     pane_cwd = str(spec.get("pane_cwd") or spec.get("cwd") or os.getcwd())
-    cli_kind = str(spec.get("cli_kind") or "agy").strip().lower()
-    if cli_kind == "pi":
-        cmd = build_pi_print_cmd(
+    cli_kind = _check_worker_kind(spec)
+    agy_bin = agy_bin_path(spec.get("agy_bin"))
+    if cli_kind == "agy" and spec.get("use_acp") and agy_acp.supported(agy_bin, pane_cwd):
+        def log(text):
+            _append_progress(progress_path, f"[{_stamp_hms()}] {text}")
+
+        def ready(sid, pid, path):
+            state.update(status="running", init_received=True, child_pid=pid, conversation_id=sid,
+                         steer_socket=path, last_event_at=time.time(), updated_at=_stamp_sec())
+            _update_board_meta_fenced(threads_file, tid, run_id, {
+                "session_id": sid, "session_kind": "agy", "session_cwd": spec["cwd"],
+                "last_active": _stamp_sec(),
+            }, require_working=True)
+            _write_json_atomic(state_path, state)
+            log(f"ACP init cid={sid[:8]} model={state['model']}")
+
+        def update(event):
+            typ = event.get("sessionUpdate")
+            if typ == "tool_call":
+                state["step_count"] += 1
+                state["last_tool"] = str(event.get("title") or "tool")[:140]
+                log(f"TOOL START {state['last_tool']}")
+            elif typ == "tool_call_update" and event.get("status") in ("completed", "failed"):
+                log(f"TOOL {event['status']}")
+            elif time.time() - state["last_event_at"] < 1:
+                return
+            state.update(last_step_type=typ, last_event_at=time.time(), updated_at=_stamp_sec())
+            _write_json_atomic(state_path, state)
+
+        try:
+            acp_spec = dict(spec, effort="") if model_has_effort_suffix(spec.get("model")) else spec
+            result = agy_acp.run(acp_spec, agy_bin, pane_cwd, resume_sid,
+                                 prompt, child_holder, cancel_flag, ready, update, log)
+        finally:
+            state.pop("steer_socket", None)
+        if result is not None:
+            log("ACP cancelled" if result.get("cancelled") else "ACP result status=SUCCESS")
+            return result
+        _check_worker_kind(spec)
+    if cancel_flag["cancelled"]:
+        return {"cancelled": True}
+    if cli_kind == "codex":
+        cmd = build_codex_exec_cmd(
             prompt,
-            pi_bin=spec.get("pi_bin"),
+            codex_bin=spec.get("codex_bin"),
             model=spec.get("model"),
             effort=spec.get("effort"),
             resume_sid=resume_sid,
@@ -543,9 +596,10 @@ def _run_single_attempt(
     conv_id = str(resume_sid or "").strip()
     result_obj: dict[str, Any] | None = None
     delta_buf: list[str] = []
-    pi_last_text = ""
-    pi_error = ""
-    pi_turns = 0
+    codex_last_text = ""
+    codex_error = ""
+    codex_turns = 0
+    codex_step = -1
 
     def _flush_delta() -> None:
         if not delta_buf:
@@ -574,11 +628,13 @@ def _run_single_attempt(
                 continue
             if not isinstance(ev, dict):
                 continue
-            if cli_kind == "pi":
-                ptype = ev.get("type")
-                if ptype == "session":
+            if cli_kind == "codex":
+                event_type = str(ev.get("type") or "")
+                item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
+                item_type = str(item.get("type") or "")
+                if event_type == "thread.started":
                     got_init = True
-                    init_sid = str(ev.get("id") or "").strip().lower()
+                    init_sid = str(ev.get("thread_id") or "").strip().lower()
                     if init_sid:
                         conv_id = init_sid
                     state["status"] = "running"
@@ -592,78 +648,72 @@ def _run_single_attempt(
                     if conv_id:
                         patch = {
                             "session_id": conv_id,
-                            "session_kind": "pi",
+                            "session_kind": cli_kind,
                             "last_active": now_s,
                         }
                         if spec.get("cwd"):
                             patch["session_cwd"] = str(spec["cwd"])
                         _update_board_meta_fenced(threads_file, tid, run_id, patch)
-                elif ptype == "tool_execution_start":
-                    tname = str(ev.get("toolName") or "tool")
-                    state["step_count"] = int(state.get("step_count") or 0) + 1
+                elif event_type == "error":
+                    codex_error = str(ev.get("message") or ev.get("error") or codex_error or "codex error")
+                    _append_progress(progress_path, f"[{_stamp_hms()}] error: {codex_error[:200]}")
+                elif item_type == "agent_message" and event_type == "item.completed":
+                    txt = item.get("text")
+                    if isinstance(txt, str) and txt.strip():
+                        codex_last_text = txt.strip()
+                        preview = " ".join(codex_last_text.splitlines())
+                        if len(preview) > 200:
+                            preview = preview[:200] + "…"
+                        _append_progress(progress_path, f"[{_stamp_hms()}] response: {preview}")
+                elif event_type in ("item.started", "item.completed") and item_type not in ("", "reasoning", "agent_message"):
+                    start = event_type == "item.started"
+                    if start:
+                        codex_step += 1
+                    tname = item_type or "tool"
+                    if tname == "command_execution":
+                        tname = "bash"
+                    state["step_count"] = max(int(state.get("step_count") or 0), codex_step + 1)
                     state["last_step_type"] = "tool"
                     state["last_tool"] = tname
-                    brief = _brief_params(ev.get("args"))
+                    if start:
+                        brief = _brief_params({"command": item.get("command")} if item.get("command") else item)
+                        _append_progress(
+                            progress_path,
+                            f"[{_stamp_hms()}] step {codex_step} TOOL START {tname}"
+                            + (f" ({brief})" if brief else ""),
+                        )
+                    else:
+                        rc_item = item.get("exit_code")
+                        rc_s = f" exit={rc_item}" if isinstance(rc_item, int) else ""
+                        _append_progress(
+                            progress_path,
+                            f"[{_stamp_hms()}] step {codex_step} TOOL DONE  {tname}{rc_s}",
+                        )
+                    _write_json_atomic(state_path, state)
+                elif event_type in ("turn.completed", "turn.failed"):
+                    codex_turns += 1
+                    usage = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
+                    if usage:
+                        state["usage"] = usage
+                    err_obj = ev.get("error") if isinstance(ev.get("error"), dict) else {}
+                    if event_type == "turn.failed":
+                        codex_error = str(err_obj.get("message") or ev.get("message") or codex_error or "turn failed")
+                    dur_sec = max(0.0, time.time() - attempt_started)
+                    result_obj = {
+                        "status": "SUCCESS" if event_type == "turn.completed" else "ERROR",
+                        "response": codex_last_text,
+                        "conversation_id": conv_id,
+                        "duration_seconds": dur_sec,
+                        "num_turns": codex_turns,
+                        "usage": usage or state.get("usage"),
+                        "error": "" if event_type == "turn.completed" else codex_error,
+                    }
                     _append_progress(
                         progress_path,
-                        f"[{_stamp_hms()}] step {state['step_count']} TOOL START {tname}"
-                        + (f" ({brief})" if brief else ""),
+                        f"[{_stamp_hms()}] result status={result_obj['status']} {dur_sec:.1f}s turns={codex_turns}"
+                        + (f" err={codex_error[:160]}" if codex_error else ""),
                     )
                     _write_json_atomic(state_path, state)
-                elif ptype == "tool_execution_end":
-                    tname = str(ev.get("toolName") or state.get("last_tool") or "tool")
-                    dur_ms = ev.get("durationMs")
-                    dur_s = f" ({dur_ms / 1000.0:.1f}s)" if isinstance(dur_ms, (int, float)) else ""
-                    _append_progress(
-                        progress_path,
-                        f"[{_stamp_hms()}] step {state.get('step_count', 0)} TOOL DONE  {tname}{dur_s}",
-                    )
-                    _write_json_atomic(state_path, state)
-                elif ptype == "message_end":
-                    msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
-                    if msg.get("role") == "assistant":
-                        pi_turns += 1
-                        if isinstance(msg.get("usage"), dict):
-                            state["usage"] = msg["usage"]
-                        if msg.get("stopReason") == "error" or msg.get("errorMessage"):
-                            pi_error = str(msg.get("errorMessage") or msg.get("stopReason") or "error")
-                        content = msg.get("content")
-                        parts: list[str] = []
-                        if isinstance(content, str) and content.strip():
-                            parts.append(content.strip())
-                        elif isinstance(content, list):
-                            for blk in content:
-                                if isinstance(blk, dict) and blk.get("type") == "text":
-                                    txt = blk.get("text")
-                                    if isinstance(txt, str) and txt.strip():
-                                        parts.append(txt.strip())
-                        if parts:
-                            pi_last_text = "\n\n".join(parts)
-                            preview = " ".join(pi_last_text.splitlines())
-                            if len(preview) > 200:
-                                preview = preview[:200] + "…"
-                            _append_progress(progress_path, f"[{_stamp_hms()}] response: {preview}")
-                        _write_json_atomic(state_path, state)
-                elif ptype == "agent_end":
-                    msgs = ev.get("messages") if isinstance(ev.get("messages"), list) else []
-                    for msg in reversed(msgs):
-                        if not isinstance(msg, dict) or msg.get("role") != "assistant":
-                            continue
-                        if msg.get("stopReason") == "error" or msg.get("errorMessage"):
-                            pi_error = str(msg.get("errorMessage") or msg.get("stopReason") or pi_error)
-                        content = msg.get("content")
-                        parts = []
-                        if isinstance(content, str) and content.strip():
-                            parts.append(content.strip())
-                        elif isinstance(content, list):
-                            for blk in content:
-                                if isinstance(blk, dict) and blk.get("type") == "text":
-                                    txt = blk.get("text")
-                                    if isinstance(txt, str) and txt.strip():
-                                        parts.append(txt.strip())
-                        if parts:
-                            pi_last_text = "\n\n".join(parts)
-                            break
                 continue
             etype = ev.get("event")
             if etype == "init":
@@ -762,21 +812,21 @@ def _run_single_attempt(
     if stderr_text:
         _append_progress(progress_path, f"[{_stamp_hms()}] stderr: {stderr_text[:400]}")
 
-    if cli_kind == "pi" and result_obj is None:
+    if cli_kind == "codex" and result_obj is None:
         dur_sec = max(0.0, time.time() - attempt_started)
-        ok = (rc == 0 and not pi_error)
+        ok = (rc == 0 and not codex_error)
         result_obj = {
             "status": "SUCCESS" if ok else "ERROR",
-            "response": pi_last_text,
+            "response": codex_last_text,
             "conversation_id": conv_id,
             "duration_seconds": dur_sec,
-            "num_turns": pi_turns,
+            "num_turns": codex_turns,
             "usage": state.get("usage"),
-            "error": pi_error or (stderr_text if rc != 0 else ""),
+            "error": codex_error or (stderr_text if rc != 0 else ""),
         }
         _append_progress(
             progress_path,
-            f"[{_stamp_hms()}] result status={result_obj['status']} {dur_sec:.1f}s turns={pi_turns}"
+            f"[{_stamp_hms()}] result status={result_obj['status']} {dur_sec:.1f}s turns={codex_turns}"
             + (f" err={result_obj['error'][:160]}" if result_obj["error"] else ""),
         )
 
@@ -844,7 +894,7 @@ def run_worker_from_spec(spec_path: str) -> int:
         "error": "",
     }
     cli_kind = str(spec.get("cli_kind") or "agy").strip().lower()
-    runner_name = "pi-headless" if cli_kind == "pi" else "agy-headless"
+    runner_name = runner_name_for(cli_kind)
     state["runner"] = runner_name
     _write_json_atomic(state_path, state)
     _update_board_meta_fenced(
@@ -972,6 +1022,7 @@ def start_detached_worker(
     wait_init_sec: float | None = None,
 ) -> tuple[int, str, dict[str, Any]]:
     """Write launch spec and spawn `lib/agy_worker.py` detached; wait briefly for `init`."""
+    _check_worker_kind(spec)
     tid = str(spec["tid"])
     threads_dir = str(spec["threads_dir"])
     os.makedirs(os.path.join(threads_dir, f"{tid}.d"), mode=0o700, exist_ok=True)
@@ -1052,7 +1103,7 @@ def format_peek_output(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="agy_worker", description="Headless AGY stream-json worker runner")
+    parser = argparse.ArgumentParser(prog="agy_worker", description="Headless AGY and Codex worker runner")
     parser.add_argument("--spec", required=True, help="Path to agy-run.json launch spec")
     args = parser.parse_args(argv)
     return run_worker_from_spec(args.spec)

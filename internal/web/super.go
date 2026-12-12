@@ -738,6 +738,10 @@ func parseSuperStatusline(raw []byte) *superStatusline {
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil
 	}
+	return cleanSuperStatusline(in)
+}
+
+func cleanSuperStatusline(in superStatusline) *superStatusline {
 	out := superStatusline{}
 	if slot := strings.TrimSpace(in.Slot); slot != "" && superSlotPattern.MatchString(slot) {
 		out.Slot = slot
@@ -869,11 +873,16 @@ func serveSuperQuota(w http.ResponseWriter, r *http.Request, cfg Config) {
 		return
 	}
 	superJSONKey, superSessionKey := superProfileStatKeys(cfg)
+	session, activeSource := activeSuperStatusSource(cfg)
+	terminalStatus := readCodexTerminalStatus(r.Context(), cfg, session)
+	terminalRevision, _ := json.Marshal(terminalStatus)
 	fastETag := hashSuperETag(
 		"quota",
 		statFileKeyString(cfg.StatuslineFile),
 		statFileKeyString(cfg.ClaudeStatuslineFile),
 		statFileKeyString(cfg.QuotaCacheFile),
+		statFileKeyString(activeSource),
+		string(terminalRevision),
 		superJSONKey,
 		superSessionKey,
 	)
@@ -890,6 +899,11 @@ func serveSuperQuota(w http.ResponseWriter, r *http.Request, cfg Config) {
 		}
 		if sp := readSuperProfileSummary(cfg); sp != nil {
 			resp["super_profile"] = sp
+		}
+		if session.Kind == "codex" {
+			resp["active_status"] = terminalStatus
+		} else if session.Exists || len(resp) > 0 {
+			resp["active_status"] = readActiveSuperStatus(session, activeSource)
 		}
 		return resp, nil
 	})

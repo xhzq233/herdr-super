@@ -8,13 +8,21 @@
 
 ---
 
+## 升级已有工作区的 CLI 配置
+
+升级前保留 `super.json` 和会话目录，核对 `super.kind`、`super.model`、`default_worker_kind` 与 `levels`。支持的类型为 `agy`、`claude`、`codex`，可按[配置说明](../README.md#配置-super-和-worker)设置 `disabled_kinds`。安装脚本保留已有配置。若默认类型已不受支持，请改为可用类型，并同步修正模型。用 `team run --help` 和 `team up --help` 检查实际可用项。
+
+无需批量改写旧卡片或删除任何 CLI 会话文件。`panel show t001 --all` 可查看历史，`team run t001 --kind codex --prompt "背景和本轮目标"` 在原卡片开新会话。引擎无法再续接已移除类型的原生会话，原 CLI 及数据是否仍可直接使用取决于本机安装和会话文件。只禁用某种 CLI 时，正在执行的任务仍能收尾。
+
+更新代码后重新构建看板并按部署方式重启看板和同步服务，让常驻进程识别 Codex 及其自动汇报。日常只改 `disabled_kinds` 无需重启服务。
+
 ## 一、架构对比：迁移前后发生了什么变化
 
 | 维度 | 旧单目录模式（`$HOME/super`） | 新分离模式（`herdr-super` Engine + `$SUPER_HOME` Workspace） |
 | --- | --- | --- |
 | **代码位置** | `bin/`、`scripts/`、`roles/` 与私有数据混在同一目录 | 通用引擎代码独立在 `$ENGINE_DIR`（如 `~/dev/herdr-super`），可随时升级或分享 |
 | **运行态数据** | `$HOME/super/{state,threads,jobs,context}/` | **完全留在原位** `$HOME/super/`（作为私有 `$SUPER_HOME`） |
-| **个性化配置** | 硬编码在 `bin/team`、`bin/panel` 与 `service` 文件中 | 集中到 `$HOME/super/super.json` 与 `roles/super/AGENTS.local.md` |
+| **个性化配置** | 硬编码在 `bin/team`、`bin/panel` 与 `service` 文件中 | 集中到 `$HOME/super/super.json` 与 `$HOME/super/AGENTS.local.md` |
 | **旧路径兼容** | 外部 cron / statusline / hook 直接调 `$HOME/super/bin/*` | 由薄 exec wrapper 自动注入 `SUPER_HOME` 并委托给 `$ENGINE_DIR` |
 | **Web 看板** | 内嵌在旧反代网关 / 上游 Web 终端中 | 独立零依赖 Go 二进制 `herdr-super-web`（兼容别名 `super-web`），支持独立运行、内置 `/terminal` 或挂在反代之后 |
 
@@ -23,13 +31,13 @@
 │  Engine 仓 ($ENGINE_DIR, e.g. ~/dev/herdr-super)         │
 │    bin/{team,panel,panel-deliver,super-web}              │
 │    scripts/{super-trajectory-sync.py,claude-stop-hook.py}│
-│    roles/super/AGENTS.md            (Super 通用基线)      │
+│    templates/super/AGENTS.md        (Super 通用基线)      │
 └──────────────────────────▲───────────────────────────────┘
                            │ 薄 exec wrapper (自动注入 SUPER_HOME)
 ┌──────────────────────────┴───────────────────────────────┐
 │  私有 Workspace ($SUPER_HOME, 保留原 $HOME/super 不动)    │
 │    super.json                       (本机/模型/会话配置)  │
-│    roles/super/AGENTS.local.md      (Super 私有规则叠加) │
+│    AGENTS.local.md                  (Super 私有规则叠加) │
 │    state/threads.json · threads/tNNN.d/ · context/ · jobs/│
 └──────────────────────────────────────────────────────────┘
 ```
@@ -73,7 +81,7 @@ make build
 
 核对输出中的以下确认项：
 - 检测到的运行中 `herdr` 进程将保持 `UNTOUCHED`；
-- `state/threads.json`、`threads/`、`context/`、`jobs/` 全部标记为 `[keep]`；
+- `state/threads.json`、`threads/`、`context/` 标记为 `[keep]`，并预览 `jobs/rendered/AGENTS.md` 和工作区入口的处理方式。
 - 待备份与替换为薄 wrapper 的 5 个核心入口：`bin/team`、`bin/panel`、`bin/panel-deliver`、`scripts/super-trajectory-sync.py`、`scripts/claude-stop-hook.py`；
 - 备份目录路径：`$HOME/super/.migration-backup-<YYYYMMDD-HHMMSS>/`。
 
@@ -82,8 +90,11 @@ make build
 正式切换前（或切换后重启守护前），准备两项工作区私有配置：
 
 1. **提取私有提示词到 `AGENTS.local.md`**
-   - 将你原 `$HOME/super/roles/super/AGENTS.md` 中的个人规则（如项目表路径、远端 `<ssh-host>` 约定、外部渠道纪律）整理到 `$HOME/super/roles/super/AGENTS.local.md`。
-   - **注意叠加优先级**：若工作区仍保留旧的 `$HOME/super/roles/super/AGENTS.md`，引擎会优先用它覆盖 Engine 仓的通用基线。建议拆分完私有段后将旧 `AGENTS.md` 归档或移除，以便后续同步享用 Engine 仓的通用基线更新（再自动叠加你的 `AGENTS.local.md`）。
+   - 初始化、迁移和启动 Super 时，根目录已有的 `AGENTS.local.md` 优先。若它不存在，引擎会从旧的 `roles/super/AGENTS.local.md` 迁入私有规则。普通文件在根目录使用独立的 `0600` 副本。只有一个文件名的旧文件会在复制成功后移除，手写入口仍指向旧文件时则保留原路径并通过软链接引用。
+   - 如果旧文件还有其他硬链接，预览和执行会显示 `Copy`。旧路径和所有硬链接保持原样，根目录副本与原文件可以分别编辑。后续启动只加载根目录副本。
+   - 如果旧文件、`roles/` 或 `roles/super/` 是软链接，根目录只创建指向旧路径的相对软链接。共享源文件留在原处，回滚只移除本次创建的链接。编辑前请核对链接目标，修改共享文件会影响其他工作区。
+   - 旧的 `roles/super/AGENTS.md` 不再覆盖引擎基线。请将其中需要保留的私有段落整理到根目录的 `AGENTS.local.md`，避免复制通用规则。
+   - 每次启动 Super 都会将引擎基线、私有规则和 `context_files` 入口依次写入 `jobs/rendered/AGENTS.md`，工作区 `AGENTS.md` 通过相对软链接指向它。引擎只会更新直接指向当前或旧版渲染文件的链接。已有普通文件、自定义链接（例如 `AGENTS.md -> private.md`）以及自定义断链都会原样保留，CLI 继续使用该入口。要改用自动合成，请先提取私有规则，再将原入口另行归档并重新启动。
 
 2. **核对 `$HOME/super/super.json`**（`--apply` 会在文件不存在时从 `super.example.json` 自动生成，已有则保留）：
    - `local_machine`：填你原来在 `threads.json` meta 里使用的本机名（保持已有 Thread 的本地/远端判定一致）。
@@ -131,7 +142,9 @@ journalctl --user -u super-trajectory-sync -n 50 --no-pager
 
 #### 一键回滚
 
-如任何环节不符合预期，直接执行脚本提示的回滚命令，即可从备份清单精确还原原有脚本与服务文件（生成的 `super.json` 会被安全移至备份目录保留，不丢编辑内容）：
+回滚会还原脚本、服务文件、渲染文件和原来的入口软链接。新生成的 `super.json` 会移至备份目录保留。
+
+两个迁移脚本对私有规则使用相同的回滚逻辑。迁走的普通文件会恢复到旧路径，根目录中的手工编辑会保留。多硬链接的原件始终留在原处，回滚只清理本次创建且未修改的副本。编辑、替换或调整过权限的副本会保留。通过其他硬链接对原件做的修改也会保留。
 
 ```bash
 ./scripts/migrate-from-legacy.sh \
@@ -222,7 +235,7 @@ location /_super/ {
 | **存储结构** | `state/threads.json` 内嵌全部 `threads[].messages` | `state/threads.json`（`version: 2`）仅存轻量 Thread 索引与缓存统计（`msg_count`、`total_msg_count`、`unread_count`、`first_unread_id`、`latest_msg_id`、`preview`、`pending_count`、`failed_count`、`has_draft`），零内嵌 `messages`；全量消息独立存于 `threads/<tid>.d/messages.json`（`version: 1`，独立 `.lock` 原子写，严格按 `threads.json.lock` → `messages.json.lock` 顺序加锁） |
 | **四角色消息模型** | 仅可见消息 + `reports.md` 文本追加 | 统一记录在 `messages.json`：对话可见角色 `user` / `incoming`（输入）与 `super`（Super 回复），叠加内部编排角色 `super_to_thread`（Super 派单/追问）与 `thread_to_super`（Thread 汇报输出）；短回报（`< 5` 非空行且 `≤ 1200` 字）直接内联给 Super，长回报推送 `panel show <tid> --output [m-id]`。历史 `reports.md` / `last-report.md` 只读保留在磁盘不动 |
 | **记录导出** | 无统一导出 | CLI 提供 `panel export <tid> [--format md\|json] [--scope all\|visible] [--output <path>]`；`herdr-super-web` 后端保留 `/api/threads/{id}/export` 导出接口，看板界面支持切换「仅对话 / 全部记录」 |
-| **AGY Worker 执行** | 交互式 PTY pane + 抓屏/轮询 | `lib/agy_worker.py` 改为无头 `agy --output-format stream-json --dangerously-skip-permissions [--resume <cid>] [--model ...] [--effort ...] -p <prompt>`：实时写入 `agy-progress.log` / `agy-worker.json`（`team peek` / `team ls` / `team watch` 可见），首条 `init` 即持久化 `conversation_id` 供续聊，完结原子写入 `thread_to_super` 并自动退出（0 残留内存）。Worker 只读取目标项目 `cwd` 本身的 `AGENTS.md`，不再注入 `worker/AGENTS.md`。Claude Worker 与交互式 Super pane 保持不变 |
+| **AGY Worker 执行** | 交互式 PTY pane + 抓屏/轮询 | 无头运行，AGY 1.5.28 起优先使用 ACP，旧版或初始化不兼容时回退到 `-p`。原有 print 进程保持到本轮结束。会话 ID 继续用于续聊，进度仍写入 `agy-progress.log` 和 `agy-worker.json`，完结写入 `thread_to_super`。执行中纠偏见 [追问与纠偏](../README.md#追问与纠偏)。 |
 
 ### 2. 一键原子切换（`scripts/cutover-v2.sh`）
 
@@ -233,7 +246,7 @@ location /_super/ {
 ```bash
 cd ~/dev/herdr-super
 
-# 1) 只读预览：检查检测到的用户服务、备份路径、索引瘦身预估与角色重渲染目标
+# 1) 只读预览：检查检测到的用户服务、备份路径、索引瘦身预估与 Super 提示词渲染位置
 ./scripts/cutover-v2.sh --super-home "$HOME/super"
 
 # 2) 可选：在 /tmp 副本上完整演练 --apply 与 --rollback（加 --skip-services 不碰任何系统服务）
@@ -258,7 +271,7 @@ rm -rf /tmp/super-staging
 2. 优雅停止相关用户服务；
 3. 在 `$SUPER_HOME/.v2-backup-<YYYYMMDD-HHMMSS>/` 创建完整备份（完整拷贝 `state/`、`jobs/rendered/`、已有 `messages.json`，并在 `manifest.json` 记录新建 `messages.json` 的 Thread 清单）；
 4. 执行幂等迁移与全量校验：`python3 scripts/migrate-v2-messages.py --super-home "$SUPER_HOME" --apply --verify`；
-5. 通过 `super_config.prepare_role_dir` 重渲染 `jobs/rendered/roles/super/AGENTS.md`；
+5. 通过 `super_config.ensure_super_prompt` 更新 `jobs/rendered/AGENTS.md` 和工作区入口软链接，保留手写文件和自定义链接；
 6. 校验（或配合 `--build` 编译）`bin/herdr-super-web`；
 7. 启动服务并执行健康检查（服务存活、`bin/panel ls`、可选 `--health-url` 探测 `/api/counts`）。
 

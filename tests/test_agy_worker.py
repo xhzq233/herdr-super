@@ -53,6 +53,9 @@ def flag_val(argv, flag):
 
 def main():
     argv = sys.argv[1:]
+    if argv == ["--version"]:
+        print("1.5.27")  # use print mode on this version
+        return 0
     log_path = os.environ.get("FAKE_AGY_LOG", "")
     if log_path:
         with open(log_path, "a", encoding="utf-8") as fh:
@@ -471,11 +474,10 @@ class TestAgyWorkerRunner(unittest.TestCase):
         self.root = self.tmp.name
         self.ws = os.path.join(self.root, "super")
         self.proj = os.path.join(self.root, "proj")
-        self.role_dir = os.path.join(self.ws, "jobs", "rendered", "roles", "worker")
         self.threads_file = os.path.join(self.ws, "state", "threads.json")
         self.threads_dir = os.path.join(self.ws, "threads")
         self.events_dir = os.path.join(self.ws, "jobs", "thread-events")
-        for d in (self.ws, self.proj, self.role_dir, os.path.dirname(self.threads_file), self.threads_dir, self.events_dir):
+        for d in (self.ws, self.proj, os.path.dirname(self.threads_file), self.threads_dir, self.events_dir):
             os.makedirs(d, exist_ok=True)
 
         # Install executable fake agy binary
@@ -589,8 +591,6 @@ class TestAgyWorkerRunner(unittest.TestCase):
             "level": "deep",
             "model": "gemini-2.5-pro",
             "effort": "",
-            "role_dir": self.role_dir,
-            "super_home": self.ws,
             "agy_bin": self.fake_agy,
             "resume_sid": "",
             "allow_resume_fallback": False,
@@ -600,6 +600,18 @@ class TestAgyWorkerRunner(unittest.TestCase):
         spec.update(overrides)
         return spec
 
+    def test_codex_worker_fresh_and_resume_do_not_inject_super_rules(self):
+        for sid in ("", "previous-session"):
+            cmd = agy_worker.build_codex_exec_cmd("task", codex_bin="codex", resume_sid=sid)
+            self.assertEqual(cmd[:3], ["codex", "exec", "--json"])
+            self.assertNotIn("--add-dir", cmd)
+            self.assertNotIn("--append-system-prompt-file", cmd)
+            self.assertEqual(cmd[-2:], ["--", "task"])
+            if sid:
+                self.assertEqual(cmd[-4:-2], ["resume", sid])
+            else:
+                self.assertNotIn("resume", cmd)
+
     def test_build_agy_print_cmd_flag_ordering_and_effort_suffix_conflict_prevention(self):
         # 1) Plain model keeps --effort, -p <prompt> strictly last
         cmd1 = agy_worker.build_agy_print_cmd(
@@ -608,12 +620,11 @@ class TestAgyWorkerRunner(unittest.TestCase):
             model="gemini-2.5-pro",
             effort="medium",
             resume_sid="aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa",
-            role_dir="/ws/roles/worker",
-            super_home="/ws",
         )
         self.assertEqual(cmd1[-2:], ["-p", "排查超时问题"])
         self.assertEqual(cmd1[0], "/usr/bin/agy")
         self.assertEqual(cmd1[cmd1.index("--output-format") + 1], "stream-json")
+        self.assertNotIn("--add-dir", cmd1)
         self.assertIn("--dangerously-skip-permissions", cmd1)
         self.assertEqual(cmd1[cmd1.index("--resume") + 1], "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa")
         self.assertEqual(cmd1[cmd1.index("--model") + 1], "gemini-2.5-pro")
@@ -927,6 +938,106 @@ class TestAgyWorkerRunner(unittest.TestCase):
             [],
         )
 
+    def install_acp(self):
+        with open(self.fake_agy, "w", encoding="utf-8") as fh:
+            fh.write(r'''#!/usr/bin/env python3
+import json, os, sys
+if sys.argv[1:] == ["--version"]:
+    print("1.5.28")
+    sys.exit(0)
+with open(os.environ["FAKE_AGY_LOG"], "a") as log:
+    print(json.dumps(sys.argv[1:]), file=log)
+assert sys.argv[1] == "acp"
+sid = "5aa48210-b51b-46ec-bb76-236a622f6305"
+pending = None
+resumed = False
+def emit(**msg):
+    print(json.dumps({"jsonrpc":"2.0", **msg}), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    method, params = req["method"], req["params"]
+    result = {}
+    if method == "initialize":
+        result = {"agentCapabilities": {"sessionCapabilities": {"resume": {}}}}
+    elif method == "session/new":
+        result = {"sessionId": sid}
+    elif method == "session/resume":
+        assert params["sessionId"] == sid
+        resumed = True
+    elif method == "session/prompt":
+        assert params["sessionId"] == sid
+        text = params["prompt"][0]["text"]
+        if text == "disconnect":
+            sys.exit(1)
+        if not resumed and not pending:
+            pending = req["id"]
+            continue
+        result = {"stopReason": "end_turn"}
+        if not resumed:
+            emit(id=pending, result=result)
+        update = {"sessionUpdate": "agent_message_chunk",
+                  "content": {"type": "text", "text": ("resume " if resumed else "steer ") + text}}
+        emit(method="session/update", params={"sessionId": sid, "update": update})
+    emit(id=req["id"], result=result)
+''')
+
+    def test_acp_disconnect_after_resume_prompt_never_replays_task(self):
+        self.install_acp()
+        self.seed_working_thread()
+        spec = self.make_spec(use_acp=True, resume_sid="5aa48210-b51b-46ec-bb76-236a622f6305",
+                              allow_resume_fallback=True, prompt="disconnect")
+        with open(self.scenario_path, "w") as fh:
+            json.dump(spec, fh)
+        result = subprocess.run([sys.executable, agy_worker.__file__, "--spec", self.scenario_path],
+                                capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(len(self.read_spool_events()), 1)
+        state = agy_worker.read_worker_state("t001", self.threads_dir)
+        self.assertEqual(state["status"], "error")
+        self.assertNotIn("steer_socket", state)
+        self.assertEqual([args[0] for args in self.read_invocations()], ["acp"])
+
+    def test_acp_live_correction_and_idle_resume(self):
+        self.install_acp()
+
+        def team(*args):
+            return subprocess.run([sys.executable, os.path.join(REPO_ROOT, "bin", "team"), *args],
+                                  capture_output=True, text=True, timeout=10)
+
+        thread_store.write_store_atomic_unlocked(self.threads_file, {
+            "version": 2, "next_id": 2,
+            "threads": [{"id": "t001", "title": "ACP", "working": False, "done": False, "meta": {}}],
+        })
+        start = team("run", "t001", "--cwd", self.proj, "--kind", "agy", "--prompt", "initial")
+        self.assertEqual(start.returncode, 0, start.stderr)
+        try:
+            state = agy_worker.read_worker_state("t001", self.threads_dir)
+            path = state["steer_socket"]
+            self.assertEqual(os.stat(os.path.dirname(path)).st_mode & 0o077, 0)
+            with self.assertRaises(ValueError):
+                agy_worker.agy_acp.steer(dict(state, run_id="stale"), "stale", "rejected")
+            config = os.path.join(self.ws, "super.json")
+            with open(config, "w") as fh:
+                json.dump({"disabled_kinds": ["agy"]}, fh)
+            with self.assertRaises(ValueError):
+                agy_worker.agy_acp.steer(state, state["run_id"], "disabled")
+            os.unlink(config)
+            correction = team("say", "t001", "纠偏")
+            self.assertEqual(correction.returncode, 0, correction.stderr)
+            self.assertIn("ACP", correction.stdout)
+            self.assertTrue(wait_until(lambda: len(self.read_spool_events()) == 1))
+            self.assertFalse(os.path.exists(path))
+            self.assertEqual(self.read_thread()["meta"]["run_id"], state["run_id"])
+            followup = team("say", "t001", "next")
+            self.assertEqual(followup.returncode, 0, followup.stderr)
+            self.assertTrue(wait_until(lambda: len(self.read_spool_events()) == 2))
+            msgs = thread_store.read_thread_messages("t001", data_path=self.threads_file,
+                                                     threads_dir=self.threads_dir, scope="all")
+            self.assertEqual([m["text"] for m in msgs], ["initial", "纠偏", "steer 纠偏", "next", "resume next"])
+            self.assertEqual(msgs[1]["meta"]["delivery"], "steer")
+        finally:
+            team("close", "t001")
+
     def test_end_to_end_team_cli_run_say_peek_close_with_real_agy_worker_subprocess(self):
         """Full vertical integration via real `bin/team` CLI subprocess (even with zero `herdr`)."""
         team_bin = os.path.join(REPO_ROOT, "bin", "team")
@@ -988,7 +1099,7 @@ class TestAgyWorkerRunner(unittest.TestCase):
         invocations = self.read_invocations()
         self.assertEqual(len(invocations), 2)
         self.assertNotIn("--resume", invocations[0]["argv"])
-        self.assertIn("t001：端到端验证", invocations[0]["argv"][-1])
+        self.assertEqual(invocations[0]["argv"][-1], "t001: 检查健康状态")
         self.assertIn("--resume", invocations[1]["argv"])
         self.assertEqual(invocations[1]["argv"][invocations[1]["argv"].index("--resume") + 1], cid1)
         self.assertEqual(invocations[1]["argv"][-1], "再确认一下边界")
@@ -1023,65 +1134,67 @@ class TestAgyWorkerRunner(unittest.TestCase):
         self.assertEqual(self.read_thread("t001")["meta"]["run_state"], "ended")
         self.assertEqual(len(self.read_spool_events()), 2)  # suppressed on cancel!
 
-    def test_pi_headless_worker_cmd_and_run_lifecycle(self):
-        cmd = agy_worker.build_pi_print_cmd(
+    def test_headless_launch_rejects_unknown_or_disabled_before_spawn(self):
+        with open(os.path.join(os.path.dirname(self.threads_dir), "super.json"), "w") as f:
+            json.dump({"disabled_kinds": ["codex"]}, f)
+        for kind in ("retired", "codex", "claude"):
+            with self.assertRaises(ValueError):
+                agy_worker.start_detached_worker({"cli_kind": kind, "threads_dir": self.threads_dir})
+
+    def test_codex_headless_worker_cmd_and_run_lifecycle(self):
+        cmd = agy_worker.build_codex_exec_cmd(
             "check status",
-            pi_bin="/usr/bin/pi",
-            model="provider/fast-model",
-            effort="low",
-            resume_sid="11111111-2222-3333-4444-555555555555",
+            codex_bin="/usr/bin/codex",
+            model="gpt-6.3-astra",
+            resume_sid="11111111-2222-7777-8888-555555555555",
         )
         self.assertEqual(
             cmd,
             [
-                "/usr/bin/pi",
-                "--mode",
-                "json",
-                "--approve",
-                "--session-id",
-                "11111111-2222-3333-4444-555555555555",
-                "--model",
-                "provider/fast-model",
-                "--thinking",
-                "low",
-                "-p",
-                "check status",
+                "/usr/bin/codex", "exec", "--json", "--skip-git-repo-check",
+                "--dangerously-bypass-approvals-and-sandbox", "-m", "gpt-6.3-astra",
+                "resume", "11111111-2222-7777-8888-555555555555",
+                "--", "check status",
             ],
         )
+        fresh_cmd = agy_worker.build_codex_exec_cmd("fresh task", codex_bin="codex", model="gpt-6.3-astra")
+        self.assertNotIn("resume", fresh_cmd)
+        self.assertEqual(fresh_cmd[-2:], ["--", "fresh task"])
 
-        fake_pi = os.path.join(self.root, "fake-pi.py")
+        fake_codex = os.path.join(self.root, "fake-codex.py")
         sid = "99999999-8888-7777-6666-555555555555"
-        with open(fake_pi, "w", encoding="utf-8") as fh:
+        with open(fake_codex, "w", encoding="utf-8") as fh:
             fh.write(
                 "#!/usr/bin/env python3\n"
                 "import json, sys\n"
-                f"print(json.dumps({{'type': 'session', 'id': '{sid}', 'cwd': '/tmp'}}), flush=True)\n"
-                "print(json.dumps({'type': 'tool_execution_start', 'toolName': 'bash', 'args': {'command': 'echo hi'}}), flush=True)\n"
-                "print(json.dumps({'type': 'tool_execution_end', 'toolName': 'bash', 'durationMs': 12}), flush=True)\n"
-                "print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Pi worker 完成'}], 'stopReason': 'stop'}}), flush=True)\n"
-                "print(json.dumps({'type': 'agent_end', 'messages': [{'role': 'assistant', 'content': [{'type': 'text', 'text': 'Pi worker 完成'}]}]}), flush=True)\n"
+                f"print(json.dumps({{'type': 'thread.started', 'thread_id': '{sid}'}}), flush=True)\n"
+                "print(json.dumps({'type': 'turn.started'}), flush=True)\n"
+                "print(json.dumps({'type': 'item.started', 'item': {'id': 'i1', 'type': 'command_execution', 'command': 'echo hi'}}), flush=True)\n"
+                "print(json.dumps({'type': 'item.completed', 'item': {'id': 'i1', 'type': 'command_execution', 'command': 'echo hi', 'exit_code': 0, 'status': 'completed'}}), flush=True)\n"
+                "print(json.dumps({'type': 'item.completed', 'item': {'id': 'i2', 'type': 'agent_message', 'text': 'Codex worker 完成'}}), flush=True)\n"
+                "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 100, 'output_tokens': 12}}), flush=True)\n"
             )
-        os.chmod(fake_pi, 0o755)
+        os.chmod(fake_codex, 0o755)
 
-        spec_path = os.path.join(self.threads_dir, "t001.d", "pi-run.json")
+        spec_path = os.path.join(self.threads_dir, "t001.d", "codex-run.json")
         os.makedirs(os.path.dirname(spec_path), exist_ok=True)
         with open(spec_path, "w", encoding="utf-8") as fh:
             json.dump(
                 {
                     "tid": "t001",
-                    "run_id": "run-pi-1",
+                    "run_id": "run-codex-1",
                     "action": "run",
-                    "cli_kind": "pi",
+                    "cli_kind": "codex",
                     "threads_file": self.threads_file,
                     "threads_dir": self.threads_dir,
                     "events_dir": self.events_dir,
                     "cwd": self.root,
                     "pane_cwd": self.root,
                     "machine": "local",
-                    "level": "fast",
-                    "model": "provider/fast-model",
-                    "effort": "low",
-                    "pi_bin": fake_pi,
+                    "level": "deep",
+                    "model": "gpt-6.3-astra",
+                    "effort": "",
+                    "codex_bin": fake_codex,
                     "resume_sid": "",
                     "allow_resume_fallback": False,
                     "prompt": "跑一下检查",
@@ -1090,24 +1203,25 @@ class TestAgyWorkerRunner(unittest.TestCase):
                 fh,
             )
 
-        self.seed_working_thread("t001", run_id="run-pi-1", extra_meta={"runner": "pi-headless"})
+        self.seed_working_thread("t001", run_id="run-codex-1", extra_meta={"runner": "codex-headless"})
         rc = agy_worker.run_worker_from_spec(spec_path)
         self.assertEqual(rc, 0)
 
         th = self.read_thread("t001")
         self.assertEqual(th["meta"]["run_state"], "idle")
         self.assertEqual(th["meta"]["session_id"], sid)
-        self.assertEqual(th["meta"]["session_kind"], "pi")
-        self.assertEqual(th["meta"]["runner"], "pi-headless")
+        self.assertEqual(th["meta"]["session_kind"], "codex")
+        self.assertEqual(th["meta"]["runner"], "codex-headless")
 
         spools = self.read_spool_events()
         self.assertEqual(len(spools), 1)
-        self.assertEqual(spools[0]["source"], "pi-headless")
-        self.assertIn("Pi worker 完成", spools[0]["body_short"])
+        self.assertEqual(spools[0]["source"], "codex-headless")
+        self.assertIn("Codex worker 完成", spools[0]["body_short"])
 
         peek_out = agy_worker.format_peek_output("t001", self.threads_dir, meta=th["meta"])
-        self.assertIn("[t001 · pi-headless]", peek_out)
+        self.assertIn("[t001 · codex-headless]", peek_out)
         self.assertIn("TOOL START bash", peek_out)
+        self.assertIn("echo hi", peek_out)
 
 
 if __name__ == "__main__":

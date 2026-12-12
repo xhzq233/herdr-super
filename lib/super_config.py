@@ -1,4 +1,4 @@
-"""Unified configuration, path resolution, herdr discovery, and role rendering for Herdr Super.
+"""Unified configuration, path resolution, herdr discovery, and Super prompt rendering.
 
 Pure Python 3.8+ standard library with zero third-party dependencies.
 """
@@ -9,16 +9,14 @@ import contextlib
 import copy
 import json
 import os
-import re
 import shlex
+import shutil
 import stat
 import sys
 import tempfile
 from typing import Any
 
 ENGINE_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-
-ROLE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 DEFAULT_CONTEXT_FILES: tuple[str, ...] = (
     "context/README.md",
@@ -36,12 +34,50 @@ WORKSPACE_DIRS: tuple[str, ...] = (
     "context",
     "context/projects",
     "context/infra",
-    "roles",
-    "roles/super",
 )
+
+SUPPORTED_KINDS = ("agy", "claude", "codex")
+HEADLESS_KINDS = ("agy",)
+# Retain the old runner for in-flight completions, status and close.
+HEADLESS_RUNNERS = ("agy-headless", "codex-headless")
+SAY_WHILE_BUSY = {
+    "agy": "AGY 通过 ACP 向当前轮追加纠偏，print 模式忙时拒收。",
+    "claude": "Claude 普通文本先入队，确认新队列后请求 Send Now，可能中断当前回复。",
+    "codex": "Codex TUI 执行中用 team say 追加 Steer，当前工具可能继续完成。旧 exec 任务等完工再续聊。",
+}
+
+
+def enabled_kinds(cfg: dict[str, Any]) -> tuple[str, ...]:
+    """Invalid policies block launches without blocking status, help or config repair."""
+    disabled = cfg.get("disabled_kinds", [])
+    if not isinstance(disabled, list) or any(
+        not isinstance(k, str) or k.strip().lower() not in SUPPORTED_KINDS for k in disabled
+    ):
+        return ()
+    blocked = {k.strip().lower() for k in disabled}
+    return tuple(k for k in SUPPORTED_KINDS if k not in blocked)
+
+
+def kind_summary(cfg: dict[str, Any]) -> str:
+    kinds = enabled_kinds(cfg)
+    if not kinds:
+        return "没有可用 CLI，请检查 super.json 的 disabled_kinds（字符串数组，[] 启用全部）。"
+
+    def default(value):
+        kind = str(value).strip().lower()
+        return kind if kind in kinds else "不可用，需显式指定 --kind 或修改 super.json"
+
+    return (
+        f"可用 CLI 为 {' / '.join(kinds)}。"
+        f"Super 默认 {default(cfg.get('super', {}).get('kind', 'agy'))}，"
+        f"新 Worker 默认 {default(cfg.get('default_worker_kind', 'agy'))}。"
+    )
+
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "local_machine": "local",
+    "default_worker_kind": "agy",
+    "disabled_kinds": [],
     "herdr_session": "",
     "herdr_bin": "herdr",
     "super_agent_name": "super",
@@ -53,10 +89,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "models": {
             "agy": ["gemini-2.5-pro"],
             "claude": ["opus", "sonnet"],
+            "codex": ["gpt-6.3-astra"],
         },
         "efforts": {
             "agy": ["", "low", "medium", "high", "xhigh", "max"],
             "claude": ["", "low", "medium", "high", "xhigh", "max"],
+            "codex": ["", "low", "medium", "high", "xhigh"],
         },
         "model_filter": {
             "include_overflow": False,
@@ -69,10 +107,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "deep": {
             "agy": ["gemini-2.5-pro", None],
             "claude": ["opus", "max"],
+            "codex": ["gpt-6.3-astra", "high"],
         },
         "fast": {
             "agy": ["gemini-2.5-flash", None],
             "claude": ["sonnet", "high"],
+            "codex": ["gpt-6.3-astra", "low"],
         },
     },
     "job_default_model": "gemini-2.5-flash",
@@ -140,8 +180,17 @@ def load_config(super_home: str | None = None) -> dict[str, Any]:
                 user_cfg = json.load(fh)
             if isinstance(user_cfg, dict):
                 cfg = _deep_merge(cfg, user_cfg)
+                # A kind override without a model must use that CLI's own defaults.
+                profile = user_cfg.get("super")
+                if isinstance(profile, dict) and "kind" in profile and "model" not in profile:
+                    kind = str(profile["kind"]).strip().lower()
+                    if kind in SUPPORTED_KINDS and kind != DEFAULT_CONFIG["super"]["kind"]:
+                        cfg["super"]["model"] = ""  # resolved from levels.deep by team
+            else:
+                cfg["disabled_kinds"] = None
         except (OSError, ValueError):
-            pass
+            # Never dispatch with implicit defaults while the file is being edited.
+            cfg["disabled_kinds"] = None
 
     env_herdr_bin = (os.environ.get("HERDR_BIN") or "").strip()
     if env_herdr_bin:
@@ -149,6 +198,8 @@ def load_config(super_home: str | None = None) -> dict[str, Any]:
     elif not str(cfg.get("herdr_bin") or "").strip():
         cfg["herdr_bin"] = "herdr"
 
+    if not isinstance(cfg.get("super"), dict):
+        cfg["super"] = {"kind": ""}
     if not str(cfg.get("local_machine") or "").strip():
         cfg["local_machine"] = "local"
     if not str(cfg.get("super_agent_name") or "").strip():
@@ -308,11 +359,6 @@ def agy_home() -> str:
 
 def claude_home() -> str:
     raw = (os.environ.get("CLAUDE_HOME") or "").strip() or "~/.claude"
-    return os.path.abspath(os.path.expanduser(raw))
-
-
-def pi_home() -> str:
-    raw = (os.environ.get("PI_CODING_AGENT_DIR") or "").strip() or "~/.pi/agent"
     return os.path.abspath(os.path.expanduser(raw))
 
 
@@ -479,13 +525,11 @@ def build_herdr_env(
 def _write_text_atomic(path: str, content: str, mode: int = 0o600, dir_mode: int = 0o700) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, mode=dir_mode, exist_ok=True)
-    if os.path.isfile(path):
+    if not os.path.islink(path) and os.path.isfile(path):
         try:
             with open(path, "r", encoding="utf-8") as fh:
-                if fh.read() == content:
-                    with contextlib.suppress(OSError):
-                        if stat.S_IMODE(os.stat(path).st_mode) != mode:
-                            os.chmod(path, mode)
+                # Never chmod an existing inode that another path may share.
+                if fh.read() == content and stat.S_IMODE(os.fstat(fh.fileno()).st_mode) == mode:
                     return
         except OSError:
             pass
@@ -546,79 +590,194 @@ def resolve_context_files(
     return out
 
 
-def prepare_role_dir(
-    role: str,
+def super_prompt_path(super_home: str | None = None) -> str:
+    return os.path.join(get_super_home(super_home), "AGENTS.md")
+
+
+def rendered_super_prompt_path(super_home: str | None = None) -> str:
+    return os.path.join(jobs_dir(get_super_home(super_home)), "rendered", "AGENTS.md")
+
+
+def legacy_super_local_path(home: str) -> str:
+    return os.path.join(home, "roles", "super", "AGENTS.local.md")
+
+
+def legacy_super_local_is_linked(home: str) -> bool:
+    """A link anywhere below the workspace root may name a shared source."""
+    path = home
+    for part in ("roles", "super", "AGENTS.local.md"):
+        path = os.path.join(path, part)
+        if os.path.islink(path):
+            return True
+    return False
+
+
+def super_local_action(home: str) -> str:
+    legacy = legacy_super_local_path(home)
+    if os.path.lexists(os.path.join(home, "AGENTS.local.md")) or not os.path.isfile(legacy):
+        return "keep"
+    if legacy_super_local_is_linked(home):
+        return "link"
+    # An ordinary backup cannot reconstruct hard links to unknown paths.
+    if os.stat(legacy).st_nlink > 1:
+        return "copy"
+    # A hand-written entry may itself refer to the old local file.
+    entry = super_prompt_path(home)
+    if os.path.islink(entry) and os.path.realpath(entry) == os.path.realpath(legacy):
+        return "link"
+    return "move"
+
+
+def super_prompt_link_action(home: str) -> str:
+    """Only direct links to known generated paths belong to the engine."""
+    link = super_prompt_path(home)
+    if not os.path.islink(link):
+        return "override" if os.path.lexists(link) else "create"
+    target = os.readlink(link)
+    rendered = rendered_super_prompt_path(home)
+    if target == os.path.relpath(rendered, home):
+        return "keep"
+    old_render = os.path.join(os.path.dirname(rendered), "roles", "super", "AGENTS.md")
+    # Do not follow a custom link chain, even if it ends at a generated file.
+    if os.path.normpath(os.path.join(home, target)) in (rendered, old_render):
+        return "update"
+    return "override"
+
+
+def super_prompt_steps(home: str) -> list[str]:
+    """Describe the same actions for installer and migration previews and applies."""
+    steps = []
+    action = super_local_action(home)
+    local = os.path.join(home, "AGENTS.local.md")
+    legacy = legacy_super_local_path(home)
+    if action == "link":
+        steps.append(f"Link {local} -> {os.path.relpath(legacy, home)} (preserve source)")
+    elif action == "copy":
+        steps.append(f"Copy {legacy} -> {local} (0600, preserve hard links)")
+    elif action == "move":
+        steps.append(f"Move {legacy} -> {local} (0600)")
+    rendered = rendered_super_prompt_path(home)
+    steps.append(f"Render Super prompt -> {rendered}")
+    link = super_prompt_path(home)
+    entry = super_prompt_link_action(home)
+    if entry == "override":
+        steps.append(f"Preserve existing {link} (user override)")
+    else:
+        steps.append(f"{entry.capitalize()} link {link} -> {os.path.relpath(rendered, home)}")
+    return steps
+
+
+def copy_super_local(home: str) -> os.stat_result:
+    """Publish an independent 0600 copy without replacing an existing file."""
+    local = os.path.join(home, "AGENTS.local.md")
+    legacy = legacy_super_local_path(home)
+    with tempfile.TemporaryDirectory(dir=home) as tmp:
+        staged = os.path.join(tmp, "AGENTS.local.md")
+        with open(legacy, "rb") as src, open(staged, "xb") as dst:
+            os.fchmod(dst.fileno(), 0o600)
+            shutil.copyfileobj(src, dst)
+            dst.flush()
+            os.fsync(dst.fileno())
+            os.link(staged, local)
+            os.unlink(staged)
+            return os.fstat(dst.fileno())
+
+
+def _migrate_super_local(home: str) -> None:
+    """Adopt private rules without changing shared files or exposing their contents."""
+    action = super_local_action(home)
+    if action == "keep":
+        return
+    local = os.path.join(home, "AGENTS.local.md")
+    legacy = legacy_super_local_path(home)
+    try:
+        if action == "link":
+            os.symlink(os.path.relpath(legacy, home), local)
+            return
+        copy_super_local(home)
+    except FileExistsError:
+        return
+    if action == "move":
+        os.unlink(legacy)
+
+
+def render_super_prompt(
     super_home: str | None = None,
     engine_dir: str | None = None,
     cfg: dict[str, Any] | None = None,
 ) -> str:
-    """Render two-layer role prompt into `$SUPER_HOME/jobs/rendered/roles/<role>/AGENTS.md`.
+    """Render Super prompt into `$SUPER_HOME/jobs/rendered/AGENTS.md`.
 
-    Precedence:
-    1. If `$SUPER_HOME/roles/<role>/AGENTS.md` exists (and is distinct from the engine file),
-       it overrides the engine base prompt.
-    2. Otherwise, `ENGINE_DIR/roles/<role>/AGENTS.md` is used as the base prompt.
-    3. If `$SUPER_HOME/roles/<role>/AGENTS.local.md` exists, its content is appended after
-       the base prompt (separated by a blank line).
-    4. If `resolve_context_files(home, cfg=cfg)` returns existing files, a
-       `## Workspace Context 入口` section listing their absolute paths is appended.
-
-    The returned path always ends with `/roles/<role>` so statusline/process inspection
-    can reliably distinguish `super` and `worker` invocations.
+    Layers: engine `templates/super/AGENTS.md` (generic base, public) + workspace
+    `$SUPER_HOME/AGENTS.local.md` (private rules) + `## Workspace Context 入口`.
     """
-    if not role or not ROLE_NAME_RE.match(role):
-        raise ValueError(f"Invalid role name: {role!r}")
     home = get_super_home(super_home)
     eng = os.path.abspath(engine_dir) if engine_dir else ENGINE_DIR
-
-    engine_prompt = os.path.join(eng, "roles", role, "AGENTS.md")
-    ws_override = os.path.join(home, "roles", role, "AGENTS.md")
-    ws_local = os.path.join(home, "roles", role, "AGENTS.local.md")
-    out_dir = os.path.join(jobs_dir(home), "rendered", "roles", role)
-    out_file = os.path.join(out_dir, "AGENTS.md")
-
-    base_path = engine_prompt
-    if os.path.isfile(ws_override):
-        override_real = os.path.realpath(ws_override)
-        skip_reals = {os.path.realpath(out_file)}
-        if os.path.isfile(engine_prompt):
-            skip_reals.add(os.path.realpath(engine_prompt))
-        if override_real not in skip_reals:
-            base_path = ws_override
-
-    parts: list[str] = []
-    if os.path.isfile(base_path):
-        with open(base_path, "r", encoding="utf-8") as fh:
+    base = os.path.join(eng, "templates", "super", "AGENTS.md")
+    local = os.path.join(home, "AGENTS.local.md")
+    out_file = rendered_super_prompt_path(home)
+    with open(base, encoding="utf-8") as fh:
+        template = fh.read().strip()
+    if cfg is None:
+        cfg = load_config(home)
+    kinds = enabled_kinds(cfg)
+    notes = [kind_summary(cfg)]
+    for kind in kinds:
+        runtime = "无头后台进程" if kind in HEADLESS_KINDS else "热窗 pane"
+        notes.append(f"- `{kind}` Worker 使用{runtime}。{SAY_WHILE_BUSY[kind]}")
+    parts = [template.replace("<!-- runtime-kinds -->", "\n".join(notes))]
+    if os.path.isfile(local) and os.path.realpath(local) not in (
+        os.path.realpath(base), os.path.realpath(out_file)
+    ):
+        with open(local, encoding="utf-8") as fh:
             text = fh.read().strip()
         if text:
             parts.append(text)
-    if os.path.isfile(ws_local):
-        with open(ws_local, "r", encoding="utf-8") as fh:
-            local_text = fh.read().strip()
-        if local_text:
-            parts.append(local_text)
-
     ctx_files = resolve_context_files(home, cfg=cfg)
     if ctx_files:
-        ctx_lines = [
+        parts.append("\n".join([
             "## Workspace Context 入口",
             "",
             "当前工作区已配置以下自定义上下文，开工或派单前按需阅读：",
             "",
             *(f"- `{path}`" for path in ctx_files),
-        ]
-        parts.append("\n".join(ctx_lines))
+        ]))
+    _write_text_atomic(out_file, "\n\n".join(parts) + "\n")
+    return out_file
 
-    rendered = ("\n\n".join(parts) + "\n") if parts else ""
-    _write_text_atomic(out_file, rendered, mode=0o600, dir_mode=0o700)
-    if role == "super":
-        prepare_agy_super_hooks(super_home=home)
-    return out_dir
+
+def ensure_super_prompt(
+    super_home: str | None = None,
+    engine_dir: str | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> str:
+    """Re-render the Super prompt and point `$SUPER_HOME/AGENTS.md` at it (symlink).
+
+    CLI runtimes read the workspace entry natively. Preserve regular files and
+    custom links, including dangling links. Refresh only known engine links.
+    """
+    home = get_super_home(super_home)
+    _migrate_super_local(home)
+    rendered = render_super_prompt(super_home=home, engine_dir=engine_dir, cfg=cfg)
+    link = super_prompt_path(home)
+    target = os.path.relpath(rendered, home)
+    action = super_prompt_link_action(home)
+    if action == "create":
+        with contextlib.suppress(FileExistsError):
+            os.symlink(target, link)
+    elif action == "update":
+        with tempfile.TemporaryDirectory(dir=home) as tmp:
+            staged = os.path.join(tmp, "AGENTS.md")
+            os.symlink(target, staged)
+            os.replace(staged, link)
+    return link
 
 
 def init_workspace(
     target_dir: str | None = None,
     engine_dir: str | None = None,
+    *,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Initialize a personal `$SUPER_HOME` workspace without overwriting existing files."""
     target = get_super_home(target_dir)
@@ -628,7 +787,8 @@ def init_workspace(
             f"Refusing to initialize workspace directly on top of the engine repository: {target}"
         )
 
-    os.makedirs(target, exist_ok=True)
+    if not dry_run:
+        os.makedirs(target, exist_ok=True)
     created_dirs: list[str] = []
     skipped_dirs: list[str] = []
     for rel_dir in WORKSPACE_DIRS:
@@ -636,7 +796,8 @@ def init_workspace(
         if os.path.isdir(dst_dir):
             skipped_dirs.append(rel_dir)
         else:
-            os.makedirs(dst_dir, exist_ok=True)
+            if not dry_run:
+                os.makedirs(dst_dir, exist_ok=True)
             created_dirs.append(rel_dir)
 
     tmpl_root = os.path.join(eng, "templates", "workspace")
@@ -658,12 +819,18 @@ def init_workspace(
 
     created_files: list[str] = []
     skipped_files: list[str] = []
+    updated_files: list[str] = []
+    prompt_steps = super_prompt_steps(target)
     for rel_norm, src, dst in template_entries:
         if os.path.lexists(dst):
             skipped_files.append(rel_norm)
             continue
+        # Leave the destination free for ensure_super_prompt to adopt the old rules.
+        if dry_run or (rel_norm == "AGENTS.local.md" and super_local_action(target) != "keep"):
+            created_files.append(rel_norm)
+            continue
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        mode = 0o600 if rel_norm == "super.json" else 0o644
+        mode = 0o600 if rel_norm in ("super.json", "AGENTS.local.md") else 0o644
         with open(src, "rb") as src_fh:
             data = src_fh.read()
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -693,12 +860,24 @@ def init_workspace(
             raise
         created_files.append(rel_norm)
 
+    entry = super_prompt_link_action(target)
+    if not dry_run:
+        ensure_super_prompt(super_home=target, engine_dir=eng)
+    if entry == "create":
+        created_files.append("AGENTS.md")
+    elif entry == "update":
+        updated_files.append("AGENTS.md")
+    else:
+        skipped_files.append("AGENTS.md")
+
     return {
         "workspace": target,
         "created_dirs": created_dirs,
         "skipped_dirs": skipped_dirs,
         "created_files": created_files,
         "skipped_files": skipped_files,
+        "updated_files": updated_files,
+        "prompt_steps": prompt_steps,
     }
 
 
@@ -741,6 +920,72 @@ def prepare_claude_hooks(
     out_path = os.path.join(jobs_dir(home), "claude-hooks.json")
     _write_text_atomic(out_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", mode=0o600, dir_mode=0o700)
     return out_path
+
+
+def _statusline_settings_from_file(path: str) -> dict[str, Any]:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _statusline_override(kind: str, home: str, engine_dir: str, settings: dict[str, Any], python_exe: str) -> None:
+    if kind == "agy":
+        paths = [os.path.join(agy_home(), "settings.json")]
+    else:
+        claude_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+        paths = [os.path.join(claude_dir, "settings.json"), os.path.join(home, ".claude", "settings.json"),
+                 os.path.join(home, ".claude", "settings.local.json")]
+    sources = [_statusline_settings_from_file(path) for path in paths] + [settings]
+    existing = next((layer["statusLine"] for layer in reversed(sources) if "statusLine" in layer), {})
+    if not isinstance(existing, dict) or existing.get("enabled") is False:
+        return
+    command = existing.get("command", "")
+    if not isinstance(command, str) or existing.get("type", "command") != "command":
+        return
+    args = [python_exe, os.path.join(engine_dir, "scripts", "super-statusline.py"), kind, home, command]
+    settings["statusLine"] = {**existing, "type": "command", "command": shlex.join(args)}
+    if kind == "agy":
+        settings["statusLine"]["enabled"] = True
+
+
+def prepare_super_statusline_args(kind: str, home: str, engine_dir: str, args: list[str]) -> list[str]:
+    """Wrap the effective statusLine in session settings, preserving user settings files."""
+    args = list(args)
+    index = next((i for i in range(len(args)-1, -1, -1)
+                  if args[i] == "--settings" or args[i].startswith("--settings=")), None)
+    settings = {}
+    if index is not None:
+        inline_flag = args[index].startswith("--settings=")
+        end = index + (1 if inline_flag else 2)
+        if end > len(args):
+            return args
+        source = args[index].partition("=")[2] if inline_flag else args[index + 1]
+        try:
+            if source.lstrip().startswith("{"):
+                settings = json.loads(source)
+            else:
+                path = os.path.expanduser(source)
+                if not os.path.isabs(path):
+                    path = os.path.join(home, path)
+                with open(path, encoding="utf-8") as fh:
+                    settings = json.load(fh)
+        except (OSError, ValueError):
+            return args
+        if not isinstance(settings, dict):
+            return args
+    old = settings.get("statusLine")
+    _statusline_override(kind, home, engine_dir, settings, sys.executable)
+    if settings.get("statusLine") == old:
+        return args
+    # Keep CLI values with secrets in a private file, never on the command line.
+    path = os.path.join(jobs_dir(home), f"{kind}-super-status-settings.json")
+    _write_text_atomic(path, json.dumps(settings, ensure_ascii=False, indent=2) + "\n", mode=0o600, dir_mode=0o700)
+    if index is None:
+        return [*args, "--settings", path]
+    return [*args[:index], "--settings", path, *args[end:]]
 
 
 def prepare_claude_super_hooks(
@@ -795,7 +1040,7 @@ AGY_SUPER_ASK_QUESTION_DENY_REASON = (
 def prepare_agy_super_hooks(
     super_home: str | None = None,
 ) -> str:
-    """Write `$SUPER_HOME/jobs/rendered/roles/super/.agents/hooks.json` for AGY Super.
+    """Merge the Super hook into `$SUPER_HOME/.agents/hooks.json` (AGY loads it from its cwd workspace).
 
     Denies `ask_question` via `PreToolUse` so AGY Super never opens a terminal-only
     interactive picker that stalls Web/Lark/herdr users and instead replies in plain
@@ -803,7 +1048,7 @@ def prepare_agy_super_hooks(
     `/bin/sh` with zero external runtime dependencies.
     """
     home = get_super_home(super_home)
-    out_path = os.path.join(jobs_dir(home), "rendered", "roles", "super", ".agents", "hooks.json")
+    out_path = os.path.join(home, ".agents", "hooks.json")
     reply_json = json.dumps(
         {
             "decision": "deny",
@@ -813,7 +1058,17 @@ def prepare_agy_super_hooks(
     )
     if "'" in reply_json:
         raise ValueError("AGY Super hook response JSON must not contain single quotes")
+    existing: dict[str, Any] = {}
+    if os.path.isfile(out_path):
+        try:
+            with open(out_path, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, ValueError):
+            existing = {}
     payload = {
+        **existing,
         "super-no-ask-question": {
             "PreToolUse": [
                 {
@@ -846,7 +1101,7 @@ def save_super_runtime_config(
 ) -> dict[str, Any]:
     """Atomically update `$SUPER_HOME/super.json` `super.{kind,model,effort}` while preserving all other fields."""
     norm_kind = str(kind or "").strip().lower()
-    if norm_kind not in ("agy", "claude", "pi"):
+    if norm_kind not in SUPPORTED_KINDS:
         raise ValueError(f"Unsupported super kind: {kind!r}")
     norm_model = str(model or "").strip()
     norm_effort = str(effort or "").strip()
@@ -860,6 +1115,8 @@ def save_super_runtime_config(
         if not isinstance(loaded, dict):
             raise ValueError(f"Invalid super.json root (expected object): {cfg_path}")
         data = loaded
+    if norm_kind not in enabled_kinds(data):
+        raise ValueError(f"{norm_kind} 不可用，请检查 super.json 的 disabled_kinds")
     existing_super = data.get("super")
     super_obj = dict(existing_super) if isinstance(existing_super, dict) else {}
     super_obj["kind"] = norm_kind

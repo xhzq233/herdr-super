@@ -6,6 +6,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
+from pathlib import Path
 import re
 import socketserver
 import stat
@@ -531,11 +532,13 @@ class TestCutoverV2Script(unittest.TestCase):
         self.assertIn("Safety check: detected", proc.stdout)
         self.assertIn("NEVER stop, signal, or touch herdr", proc.stdout)
         self.assertIn("Migration preview (read-only)", proc.stdout)
-        self.assertIn("Role re-render targets", proc.stdout)
+        self.assertIn("jobs/rendered/AGENTS.md", proc.stdout)
+        self.assertIn(self.local_overlay, proc.stdout)
         self.assertIn("ZERO files were modified and ZERO services were touched", proc.stdout)
         self.assertEqual(_snapshot_tree(self.ws), before_snap)
 
     def test_cutover_apply_and_exact_byte_for_byte_rollback(self) -> None:
+        orig_local = _read_bytes(self.local_overlay)
         orig_reports = _read_bytes(self.reports_md)
         orig_last_report = _read_bytes(self.last_report_md)
         orig_artifact = _read_bytes(self.artifact)
@@ -576,10 +579,13 @@ class TestCutoverV2Script(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.ws, "threads", "t002.d", "messages.json")))
         self.assertTrue(os.path.isfile(self.t003_mp))
 
-        # Verify roles were freshly re-rendered (super includes local overlay; no worker AGENTS.md rendered)
-        new_super_prompt = _read_text(self.old_rendered_super)
-        self.assertIn("# Staging Local Rule", new_super_prompt)
-        self.assertNotEqual(new_super_prompt.encode("utf-8"), self.orig_rendered_bytes)
+        link = Path(self.ws) / "AGENTS.md"
+        local = Path(self.ws) / "AGENTS.local.md"
+        self.assertEqual(os.readlink(link), "jobs/rendered/AGENTS.md")
+        self.assertEqual(link.read_text().count("# Staging Local Rule"), 1)
+        self.assertEqual(local.read_bytes(), orig_local)
+        self.assertFalse(os.path.lexists(self.local_overlay))
+        self.assertEqual(_read_bytes(self.old_rendered_super), self.orig_rendered_bytes)
         new_worker_prompt = os.path.join(self.ws, "jobs", "rendered", "roles", "worker", "AGENTS.md")
         self.assertFalse(os.path.exists(new_worker_prompt))
 
@@ -599,6 +605,9 @@ class TestCutoverV2Script(unittest.TestCase):
         self.assertEqual(_read_bytes(self.old_rendered_super), self.orig_rendered_bytes)
         self.assertFalse(os.path.exists(new_worker_prompt))
         self.assertEqual(_read_bytes(self.t003_mp), self.orig_t003_mp_bytes)
+        self.assertFalse(os.path.lexists(link))
+        self.assertFalse(os.path.lexists(local))
+        self.assertEqual(_read_bytes(self.local_overlay), orig_local)
 
         # Newly created messages.json files removed, empty newly created dir removed
         self.assertFalse(os.path.exists(os.path.join(self.ws, "threads", "t001.d", "messages.json")))
@@ -609,6 +618,70 @@ class TestCutoverV2Script(unittest.TestCase):
         self.assertEqual(_read_bytes(self.reports_md), orig_reports)
         self.assertEqual(_read_bytes(self.last_report_md), orig_last_report)
         self.assertEqual(_read_bytes(self.artifact), orig_artifact)
+
+    def test_cutover_rolls_back_old_link_without_removing_new_private_edits(self) -> None:
+        link = Path(self.ws) / "AGENTS.md"
+        old_target = os.path.relpath(self.old_rendered_super, self.ws)
+        link.symlink_to(old_target)
+        local = Path(self.ws) / "AGENTS.local.md"
+        orig_local = _read_bytes(self.local_overlay)
+        proc = self._run_cutover("--super-home", self.ws, "--skip-services", "--apply")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(os.readlink(link), "jobs/rendered/AGENTS.md")
+        local.write_text("Updated after migration")
+        backup = next(Path(self.ws).glob(".v2-backup-*"))
+        rb = self._run_cutover("--rollback", str(backup), "--skip-services")
+        self.assertEqual(rb.returncode, 0, rb.stderr)
+        self.assertEqual(os.readlink(link), old_target)
+        self.assertEqual(link.read_bytes(), self.orig_rendered_bytes)
+        self.assertEqual(local.read_text(), "Updated after migration")
+        self.assertEqual(_read_bytes(self.local_overlay), orig_local)
+
+    def test_cutover_rollback_keeps_original_hard_links(self):
+        legacy = Path(self.local_overlay)
+        alias = Path(self.tmp.name) / "other-rules"
+        os.link(legacy, alias)
+        inode = legacy.stat().st_ino
+        local = Path(self.ws) / "AGENTS.local.md"
+        proc = self._run_cutover("--super-home", self.ws, "--skip-services", "--apply")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(legacy.samefile(alias))
+        self.assertFalse(local.samefile(alias))
+        self.assertEqual(local.read_bytes(), legacy.read_bytes())
+        self.assertEqual(stat.S_IMODE(local.stat().st_mode), 0o600)
+        backup = next(Path(self.ws).glob(".v2-backup-*"))
+        rb = self._run_cutover("--rollback", str(backup), "--skip-services")
+        self.assertEqual(rb.returncode, 0, rb.stderr)
+        self.assertFalse(os.path.lexists(local))
+        self.assertTrue(legacy.samefile(alias))
+        self.assertEqual(legacy.stat().st_ino, inode)
+        self.assertEqual(legacy.stat().st_nlink, 2)
+
+    def test_cutover_preserves_custom_entry_and_never_restores_into_shared_directory(self):
+        ws = Path(self.ws)
+        entry = ws / "AGENTS.md"
+        (ws / "private.md").write_text("CUSTOM ENTRY")
+        entry.symlink_to("private.md")
+        legacy = Path(self.local_overlay)
+        local = ws / "AGENTS.local.md"
+        for flags in (["--dry-run"], ["--apply"]):
+            proc = self._run_cutover("--super-home", self.ws, "--skip-services", *flags)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(f"Preserve existing {entry} (user override)", proc.stdout)
+            self.assertIn(f"Move {legacy} -> {local} (0600)", proc.stdout)
+            self.assertEqual(os.readlink(entry), "private.md")
+        # The legacy location is shared now. Rollback must not write through it.
+        shared = Path(self.tmp.name) / "shared"
+        shared.mkdir()
+        legacy.parent.rmdir()
+        legacy.parent.symlink_to(shared)
+        backup = next(ws.glob(".v2-backup-*"))
+        proc = self._run_cutover("--rollback", str(backup), "--skip-services")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(list(shared.iterdir()), [])
+        self.assertIn("# Staging Local Rule", local.read_text())
+        self.assertEqual(os.readlink(entry), "private.md")
+        self.assertEqual(entry.read_text(), "CUSTOM ENTRY")
 
     def test_cutover_health_url_success_and_failure_recovery_hint(self) -> None:
         # 1. Start a temporary localhost server returning /api/counts

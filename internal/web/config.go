@@ -109,6 +109,7 @@ type Config struct {
 // PublicConfig is the JSON contract served at GET <prefix>/api/config and
 // embedded into super.html as window.__SUPER_CONFIG__.
 type PublicConfig struct {
+	EnabledKinds []string `json:"enabled_kinds"`
 	BasePath     string   `json:"base_path"`
 	APIBase      string   `json:"api_base"`
 	TerminalURL  string   `json:"terminal_url"`
@@ -189,7 +190,17 @@ func (c Config) PublicConfig() PublicConfig {
 	if authMode == "" {
 		authMode = "local"
 	}
+	var doc map[string]any
+	var err error
+	if c.SuperHome != "" {
+		doc, _, err = readSuperJSONRawExists(filepath.Join(c.SuperHome, "super.json"))
+	}
+	kinds := enabledKinds(doc)
+	if err != nil {
+		kinds = []string{}
+	}
 	return PublicConfig{
+		EnabledKinds: kinds,
 		BasePath:     basePath,
 		APIBase:      prefix + "/api",
 		TerminalURL:  strings.TrimSpace(c.TerminalURL),

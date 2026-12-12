@@ -128,9 +128,9 @@ class Transcript:
                          "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n"
                                     "Reminder: work efficiently.\n</SYSTEM_MESSAGE>"})
 
-    def tool_step(self, at, content=""):
+    def tool_step(self, at, content="", command="panel ls"):
         rec = {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(at),
-               "tool_calls": [{"name": "run_command", "args": {"CommandLine": "panel ls"}}]}
+               "tool_calls": [{"name": "run_command", "args": {"CommandLine": command}}]}
         if content:
             rec["content"] = content
         return self.add(rec)
@@ -759,19 +759,19 @@ class TestRouting(SyncTestBase):
     def test_panel_use_binds_the_round_and_the_last_call_wins(self):
         t, s = self.start()
         t.user("这条外部消息要怎么回", self.later(1))
-        t.tool_step(self.later(1))
+        t.tool_step(self.later(1), command="panel use t002")
         t.output("已切到工作 Thread t002 回个消息\r\n[conversation_id=conv_keep]\r\n", self.later(1))
         t.final("建议这样回：……", self.later(1))
         t.user("顺便问个别的", self.later(1))
         t.final("别的问题的回答", self.later(1))
         t.board("t001", self.later(1), "顺便看下报表")
-        t.tool_step(self.later(1))
+        t.tool_step(self.later(1), command="panel use t003")
         t.output("已切到工作 Thread t003 [进行中] 看个报表\r\n", self.later(1))
         t.final("报表看完了", self.later(1))
         t.board("t001", self.later(1), "这轮别上板")
-        t.tool_step(self.later(1))
+        t.tool_step(self.later(1), command="panel use t002")
         t.output("已切到工作 Thread t002 回个消息\r\n", self.later(1))
-        t.tool_step(self.later(1))
+        t.tool_step(self.later(1), command="panel use --none")
         t.output("已清空当前工作 Thread：本轮回复只留终端，不上看板\r\n", self.later(1))
         t.final("这轮只在终端说", self.later(1))
         t.user("现在在做哪条", self.later(1))
@@ -789,6 +789,16 @@ class TestRouting(SyncTestBase):
         self.assertEqual(self.texts("t003"), ["报表看完了"])
         self.assertEqual(self.notes("t001"), [])
         self.assertTrue(any("本轮 panel use --none" in l for l in self.logs), self.logs)
+
+    def test_agy_tool_output_cannot_select_another_thread(self):
+        t, s = self.start()
+        t.board("t001", self.later(1))
+        t.tool_step(self.later(1), command="panel show t002")
+        t.output("已切到工作 Thread t002", self.later(1))
+        t.final("回到来源卡片", self.later(1))
+        self.assertEqual(s.tick(), 1)
+        self.assertEqual(self.texts("t001"), ["回到来源卡片"])
+        self.assertEqual(self.texts("t002"), [])
 
     def test_background_task_follow_ups(self):
         t, s = self.start()
@@ -820,14 +830,14 @@ class TestRouting(SyncTestBase):
     def test_truncated_command_output_is_read_in_full(self):
         t, s = self.start()
         t.user("看下这条", self.later(1))
-        t.tool_step(self.later(1))
+        t.tool_step(self.later(1), command="panel use t003")
         head = "x" * 200 + "\r\n"
         t.output(head + "已切到工作 Thread t003 看个报表\r\n", self.later(1), cut=150)
         t.final("看完了", self.later(1))
         self.assertEqual(s.tick(), 1)
         self.assertEqual(self.texts("t003"), ["看完了"])
         t.user("再看一条", self.later(1))
-        t.tool_step(self.later(1))
+        t.tool_step(self.later(1), command="panel use t002")
         rec = t.output(head + "已切到工作 Thread t002 回个消息\r\n", self.later(1), cut=150, write_full=False)
         lines = self.state()["conversations"][CID_A]["lines"]
         self.assertEqual(s.tick(), 0)
@@ -847,7 +857,7 @@ class TestRouting(SyncTestBase):
             t.board("t001", t0 + i * 10, f"历史 {i}")
             t.final(f"历史回复 {i}", t0 + i * 10 + 5)
         t.board("t002", self.later(-30), "这一轮刚开始")
-        t.tool_step(self.later(1))
+        t.tool_step(self.later(1), command="panel use t003")
         t.output("已切到工作 Thread t003 看个报表\r\n", self.later(1))
         before = self.board_raw()
         s = self.syncer(conversation=CID_A)
@@ -934,7 +944,7 @@ class TestRouting(SyncTestBase):
         t.user(f"【th-001·汇报】[cwd={WORK_CWD} | kind=agy]\n旧前缀汇报内容", self.later(1))
         t.final("收到旧汇报", self.later(1))
         t.user("终端直聊切旧号", self.later(1))
-        t.tool_step(self.later(1))
+        t.tool_step(self.later(1), command="panel use th-001")
         t.output("已切到工作 Thread th-001 修个 bug\r\n", self.later(1))
         t.final("收到旧 panel use", self.later(1))
 
@@ -1054,14 +1064,47 @@ class TestAgyHeadlessSpoolDelivery(SyncTestBase):
         spec.update(extra)
         return spec
 
-    def test_agy_headless_spool_short_and_long_delivery_via_agy_worker(self):
+    def test_codex_pty_native_notify_fifo_survives_restart_and_duplicate_spool(self):
+        from lib import codex_worker
+        self.set_thread("t002", working=True, meta={
+            "kind": "codex", "cwd": WORK_CWD, "runner": "codex-pty", "run_id": "binding",
+            "pane_id": "w2:p5", "run_state": "working", "turn_id": "dispatch",
+            "codex_input": codex_worker.prompt_digest("follow up"),
+        })
+        data = {"type": "agent-turn-complete", "thread-id": CID_W2, "turn-id": CID_B,
+                "input-messages": ["initial", "follow up"], "last-assistant-message": "corrected"}
+        args = ("t002", "binding", self.board, self.threads_dir, self.events_dir, "w2:p5")
+        codex_worker.complete(*args, data)
+        codex_worker.complete(*args, data)
+        self.assertEqual(len(self.worker_outputs("t002")), 1)
+        self.assertEqual(self.threads()["t002"]["meta"]["run_state"], "idle")
+        self.assertEqual(len(os.listdir(self.events_dir)), 1)
+        path = os.path.join(self.events_dir, os.listdir(self.events_dir)[0])
+        with open(path) as f:
+            event = f.read()
+        self.team.super["agent_status"] = "working"
+        self.syncer(conversation=CID_A).tick()
+        self.assertEqual(len(self.state()["pending_deliveries"]), 1)
+        self.assertEqual(self.team.prompted, [])
+        with open(path, "w") as f:
+            f.write(event)
+        self.team.super["agent_status"] = "idle"
+        s = self.syncer(conversation=CID_A)
+        s.tick()
+        s.tick()
+        self.assertEqual(len(self.team.prompted), 1)
+        self.assertIn("【t002·汇报】", self.team.prompted[0][1])
+        self.assertTrue(self.team.prompted[0][1].endswith("corrected"))
+        self.assertEqual(self.state()["pending_deliveries"], [])
+
+    def test_agy_and_codex_headless_spool_short_and_long_delivery(self):
         t0 = self.now[0]
         self.set_thread("t001", working=True, meta={
             "kind": "agy", "cwd": WORK_CWD, "run_state": "working", "run_id": "run-short-1",
             "run_started": local_sec(t0), "turn_started": local_sec(t0), "last_active": local_sec(t0),
         })
         self.set_thread("t002", working=True, meta={
-            "kind": "agy", "cwd": WORK_CWD, "run_state": "working", "run_id": "run-long-1",
+            "kind": "codex", "cwd": WORK_CWD, "run_state": "working", "run_id": "run-long-1",
             "run_started": local_sec(t0), "turn_started": local_sec(t0), "last_active": local_sec(t0),
         })
 
@@ -1081,7 +1124,7 @@ class TestAgyHeadlessSpoolDelivery(SyncTestBase):
         # Long output (>= 5 non-empty lines) -> panel show --output pointer
         long_text = "\n".join([f"检查项 {i}：通过" for i in range(1, 8)])
         msg_id2, recorded2 = agy_worker._record_completion(
-            self._spec("t002", "run-long-1"),
+            self._spec("t002", "run-long-1", cli_kind="codex"),
             kind="auto",
             text=long_text,
             conversation_id=CID_W2,
@@ -1124,6 +1167,10 @@ class TestAgyHeadlessSpoolDelivery(SyncTestBase):
         self.assertEqual(len(self.team.prompted), 2)
         long_prompt = self.team.prompted[1][1]
         self.assertIn("【t002·汇报】", long_prompt)
+        self.assertIn("kind=codex", long_prompt)
+        self.assertEqual(len(self.worker_outputs("t002")), 1)
+        s.tick()
+        self.assertEqual(len(self.team.prompted), 2)
         self.assertIn(f"output: panel show t002 --output {msg_id2}", long_prompt)
         self.assertIn(f"messages.json#{msg_id2}", long_prompt)
         self.assertNotIn("reports.md", long_prompt)
@@ -1960,7 +2007,7 @@ class TestClaudeHookAutoReport(SyncTestBase):
         team_mod.THREADS_DIR = os.path.join(self.tmp.name, "threads")
         team_mod.SUPER = self.tmp.name
         team_mod.live_agents = lambda: {"t002": {"agent": "claude", "pane_id": "w8:p20", "agent_status": "idle", "cwd": WORK_CWD}}
-        team_mod._agent_status = lambda name: "idle"
+        team_mod._agent_info = lambda name: team_mod.live_agents().get(name)
         team_mod.herdr = lambda *args: {"ok": True}
         self.set_thread("t002", working=False, meta={
             "kind": "claude", "cwd": WORK_CWD, "pane_id": "w8:p20",
@@ -2298,6 +2345,33 @@ class TestClaudeSuperSync(SyncTestBase):
         self.assertEqual(self.texts("t001"), before_t001)
         self.assertEqual([fn for fn in os.listdir(self.super_events_dir) if fn.endswith(".json")], [])
 
+    def test_claude_stop_reads_its_own_transcript_prefix(self):
+        tpath = os.path.join(self.tmp.name, "claude-overlap.jsonl")
+        self._append_jsonl(tpath, [
+            {"type": "user", "uuid": "u1", "message": {"content": "【看板回复】t001"}},
+            {"type": "assistant", "uuid": "a1", "message": {"content": "回复 1"}},
+            # A slow hook may take its size snapshot after the next input was appended.
+            {"type": "user", "uuid": "u2", "message": {"content": "【看板回复】t002"}},
+        ])
+        self._run_super_hook({
+            "hook_event_name": "Stop", "session_id": self.CID_SUPER_CLAUDE,
+            "transcript_path": tpath, "last_assistant_message": "回复 1",
+        })
+        self._append_jsonl(tpath, [
+            {"type": "user", "uuid": "child", "isSidechain": True, "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "child", "content": "已切到工作 Thread t003"},
+            ]}},
+            {"type": "assistant", "uuid": "a2", "message": {"content": "回复 2"}},
+        ])
+        self._run_super_hook({
+            "hook_event_name": "Stop", "session_id": self.CID_SUPER_CLAUDE,
+            "transcript_path": tpath, "last_assistant_message": "回复 2",
+        })
+        self.assertEqual(self.syncer().tick(), 2)
+        self.assertEqual(self.texts("t001"), ["回复 1"])
+        self.assertEqual(self.texts("t002"), ["回复 2"])
+        self.assertEqual(self.texts("t003"), [])
+
     def test_parse_claude_super_turn_edge_cases(self):
         tpath = os.path.join(self.tmp.name, "edge.jsonl")
         with open(tpath, "w", encoding="utf-8") as f:
@@ -2578,67 +2652,80 @@ class TestNonBlockingDeliveryAndBugFixes(SyncTestBase):
         fallback = s_wrap._panel_mod()
         self.assertIs(fallback, self.mod.load_panel())
 
-    def test_pi_super_transcript_parse_and_spool_sync(self):
-        tpath = os.path.join(self.tmp.name, "pi-session.jsonl")
+    def test_codex_super_routes_completed_event_even_when_next_turn_has_started(self):
+        tpath = os.path.join(self.tmp.name, "rollout.jsonl")
+
+        def record(kind, **payload):
+            return {"type": kind, "payload": payload}
+
+        def message(role, text, **fields):
+            return record("response_item", type="message", role=role, content=[{"text": text}], **fields)
+
+        def start(turn_id, text):
+            return [
+                record("event_msg", type="task_started", turn_id=turn_id),
+                record("turn_context", turn_id=turn_id),
+                message("user", text),
+            ]
+
+        def finish(turn_id, text):
+            return [
+                message("assistant", text, phase="final_answer"),
+                record("event_msg", type="task_complete", turn_id=turn_id, last_agent_message=text),
+            ]
+
         lines = [
-            {"type": "session", "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "cwd": "/tmp"},
-            {
-                "type": "message",
-                "id": "u1",
-                "message": {"role": "user", "content": [{"type": "text", "text": "【看板回复】t042 查一下进度"}]},
-            },
-            {
-                "type": "message",
-                "id": "a1",
-                "message": {"role": "assistant", "content": [{"type": "toolCall", "name": "bash", "arguments": {}}]},
-            },
-            {
-                "type": "message",
-                "id": "tr1",
-                "message": {"role": "toolResult", "content": [{"type": "text", "text": "已切到工作 Thread t099"}]},
-            },
-            {
-                "type": "message",
-                "id": "a2",
-                "message": {"role": "assistant", "content": [{"type": "text", "text": "最终结论：已切到 t099 并完成。"}]},
-            },
+            *start("first", "【t001·汇报】\nWorker 已完成"),
+            record("response_item", type="function_call_output", call_id="stale", output="已切到工作 Thread t003"),
+            message("user", "【看板回复】t002 运行中追加的输入"),
+            *finish("first", "Worker 验收完成"),
+            *start("second", "【看板回复】t002 查一下进度"),
+            record("response_item", type="custom_tool_call", name="exec", call_id="route",
+                   input='text(await tools.exec_command({cmd:"panel new \"新卡\" --ingest"}))'),
+            record("response_item", type="custom_tool_call_output", call_id="route",
+                   output="已新建 t003\n已切到工作 Thread t003"),
+            message("assistant", "处理中", phase="commentary"),
+            *finish("second", "已新建并处理"),
+            *start("terminal", "终端直聊"),
+            record("response_item", type="function_call", name="exec_command", call_id="other",
+                   arguments=json.dumps({"cmd": "panel show t003"})),
+            record("response_item", type="function_call_output", call_id="other", output="已切到工作 Thread t003"),
+            *finish("terminal", "仅终端"),
+            *start("next", "【看板回复】t002 下一条尚未完成"),
         ]
         with open(tpath, "w", encoding="utf-8") as fh:
             for item in lines:
                 fh.write(json.dumps(item, ensure_ascii=False) + "\n")
 
-        parsed = self.mod.parse_pi_super_turn(tpath)
-        self.assertEqual(parsed["tid"], "t099")
-        self.assertEqual(parsed["text"], "最终结论：已切到 t099 并完成。")
-
         spool_dir = os.path.join(self.tmp.name, "super-events")
-        os.makedirs(spool_dir, exist_ok=True)
-        ev_path = os.path.join(spool_dir, "1700000000000-123-abcd.json")
-        with open(ev_path, "w", encoding="utf-8") as fh:
-            json.dump({
-                "version": 1,
-                "source": "pi",
-                "role": "super",
-                "event": "Stop",
-                "kind": "auto",
-                "session_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-                "pane_id": "w1:p1",
-                "transcript_path": tpath,
-                "anchor": "sz:500:a2",
-                "text": "",
-                "ts": time.time(),
-            }, fh, ensure_ascii=False)
+        os.makedirs(spool_dir)
+        for index, turn_id in enumerate(("second", "first", "first", "terminal", "next")):
+            with open(os.path.join(spool_dir, f"{index}.json"), "w", encoding="utf-8") as fh:
+                json.dump({
+                    "source": "codex",
+                    "session_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                    "transcript_path": tpath,
+                    "anchor": f"turn:{turn_id}",
+                    "ts": time.time(),
+                }, fh)
 
         posted = []
         s = self.syncer(super_events_dir=spool_dir)
-        s._post = lambda tid, body, src, why: (posted.append((tid, body, src, why)), self.mod.OK)[1]
-        count = s._tick_claude_super(time.time())
-        self.assertEqual(count, 1)
-        self.assertEqual(len(posted), 1)
-        self.assertEqual(posted[0][0], "t099")
-        self.assertEqual(posted[0][1], "最终结论：已切到 t099 并完成。")
-        self.assertTrue(posted[0][2].startswith("pi:"))
-        self.assertFalse(os.path.exists(ev_path))
+        s._post = lambda tid, body, src, why: (posted.append((tid, body)), self.mod.OK)[1]
+        self.assertEqual(s._tick_claude_super(time.time()), 2)
+        self.assertEqual(posted, [("t003", "已新建并处理"), ("t001", "Worker 验收完成")])
+        self.assertEqual(os.listdir(spool_dir), ["4.json"])
+        with open(tpath, "a", encoding="utf-8") as fh:
+            for item in finish("next", "现在完成了"):
+                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+        self.assertEqual(s._tick_claude_super(time.time()), 1)
+        self.assertEqual(posted[-1], ("t002", "现在完成了"))
+
+        child = os.path.join(self.tmp.name, "child.jsonl")
+        with open(child, "w", encoding="utf-8") as fh:
+            for item in [record("session_meta", source={"subagent": "review"}), *lines]:
+                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+        self.assertIsNone(self.mod.parse_codex_super_turn(child, anchor="turn:first")["tid"])
 
 
 if __name__ == "__main__":

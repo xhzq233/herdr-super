@@ -165,13 +165,13 @@ test("editable text file supports edit, save, and returns to updated preview", a
   const runtime = loadFiles({
     standalone: false,
     files: {
-      "/roles/lark-super.md": {
+      "/context/lark-super.md": {
         name: "lark-super.md", size: 5, contentType: "text/plain; charset=utf-8",
         text: "hello", body: "hello", editable: true, truncated: false, version: "v1",
       },
     },
   });
-  await runtime.open("/roles/lark-super.md");
+  await runtime.open("/context/lark-super.md");
   assert.equal(runtime.edit.hidden, false);
   assert.equal(runtime.save.hidden, true);
   assert.equal(runtime.cancel.hidden, true);
@@ -196,7 +196,7 @@ test("editable text file supports edit, save, and returns to updated preview", a
   runtime.save.fire("click");
   await settle();
   assert.equal(runtime.puts.length, 1);
-  assert.deepEqual(runtime.puts[0].payload, { path: "/roles/lark-super.md", content: "hello world", version: "v1" });
+  assert.deepEqual(runtime.puts[0].payload, { path: "/context/lark-super.md", content: "hello world", version: "v1" });
   assert.equal(runtime.browser.dataset.editing, undefined);
   assert.equal(editor.blurred >= 1, true);
   assert.equal(runtime.preview.children[0].tagName, "PRE");

@@ -292,78 +292,37 @@ fi
 # Prerequisite checks (non-fatal warnings so setup can proceed cleanly)
 command -v herdr >/dev/null 2>&1 || log_warn "'herdr' not found in PATH yet. Install herdr before running 'team up'."
 command -v ttyd >/dev/null 2>&1 || log_warn "'ttyd' not found in PATH yet. Install ttyd to enable the built-in /terminal view."
-if ! command -v agy >/dev/null 2>&1 && ! command -v claude >/dev/null 2>&1; then
-  log_warn "Neither 'agy' nor 'claude' found in PATH yet."
+if ! command -v agy >/dev/null 2>&1 && ! command -v claude >/dev/null 2>&1 && ! command -v codex >/dev/null 2>&1; then
+  log_warn "No supported CLI (agy, claude, codex) found in PATH yet."
 fi
 if [[ ! -x "${SUPER_WEB_BIN}" ]]; then
   log_warn "herdr-super-web binary not built yet at ${SUPER_WEB_BIN}. Build it with: (cd ${ENGINE_DIR} && make build)"
 fi
 
-# 1. Create workspace directory tree
-WORKSPACE_DIRS=(
-  "${SUPER_HOME_DIR}"
-  "${SUPER_HOME_DIR}/state"
-  "${SUPER_HOME_DIR}/state/inbox"
-  "${SUPER_HOME_DIR}/state/media"
-  "${SUPER_HOME_DIR}/threads"
-  "${SUPER_HOME_DIR}/threads/uploads"
-  "${SUPER_HOME_DIR}/jobs"
-  "${SUPER_HOME_DIR}/context"
-  "${SUPER_HOME_DIR}/context/projects"
-  "${SUPER_HOME_DIR}/context/infra"
-  "${SUPER_HOME_DIR}/roles"
-  "${SUPER_HOME_DIR}/roles/super"
-)
-
-for d in "${WORKSPACE_DIRS[@]}"; do
-  if [[ ! -d "${d}" ]]; then
-    log_plan "Create directory ${d}"
-    if [[ "${DRY_RUN}" -eq 0 ]]; then
-      mkdir -p "${d}"
-    fi
-  fi
-done
-
-# 2. Initialize missing workspace templates from templates/workspace/ (never overwrite)
-WORKSPACE_TMPL_DIR="${ENGINE_DIR}/templates/workspace"
+# 1–2. Share template precedence, legacy migration and rendering with team init.
 TARGET_CFG="${SUPER_HOME_DIR}/super.json"
-[[ -d "${WORKSPACE_TMPL_DIR}" ]] || die "Missing workspace templates directory: ${WORKSPACE_TMPL_DIR}"
-
-while IFS= read -r rel_file; do
-  [[ -n "${rel_file}" ]] || continue
-  src_file="${WORKSPACE_TMPL_DIR}/${rel_file}"
-  dst_file="${SUPER_HOME_DIR}/${rel_file}"
-  if [[ -e "${dst_file}" || -L "${dst_file}" ]]; then
-    log_info "Preserving existing ${dst_file}"
-    continue
-  fi
-  log_plan "Copy ${src_file} -> ${dst_file}"
-  if [[ "${DRY_RUN}" -eq 0 ]]; then
-    mkdir -p "$(dirname "${dst_file}")"
-    cp "${src_file}" "${dst_file}"
-    if [[ "${rel_file}" == "super.json" ]]; then
-      chmod 0600 "${dst_file}"
-    else
-      chmod 0644 "${dst_file}"
-    fi
-  fi
-done < <(
-  "${PYTHON_BIN}" - "${WORKSPACE_TMPL_DIR}" <<'PY'
+"${PYTHON_BIN}" -B - "${ENGINE_DIR}" "${SUPER_HOME_DIR}" "${DRY_RUN}" <<'PY'
 import os, sys
 
-root = sys.argv[1]
-rels = []
-for dirpath, dirnames, filenames in os.walk(root):
-    dirnames.sort()
-    filenames.sort()
-    rel_dir = os.path.relpath(dirpath, root)
-    for fname in filenames:
-        rel = fname if rel_dir == "." else os.path.join(rel_dir, fname)
-        rels.append(rel.replace(os.sep, "/"))
-for rel in sorted(rels):
-    print(rel)
+engine, home, preview = sys.argv[1:]
+sys.path.insert(0, engine)
+from lib import super_config
+
+dry_run = preview == "1"
+prefix = "[dry-run]" if dry_run else "[apply]  "
+adopt = super_config.super_local_action(home) != "keep"
+result = super_config.init_workspace(home, engine, dry_run=dry_run)
+for step in result["prompt_steps"]:
+    print(f"{prefix} {step}")
+for rel in result["created_dirs"]:
+    print(f"{prefix} Create directory {os.path.join(home, rel)}")
+for rel in result["created_files"]:
+    if rel != "AGENTS.md" and not (adopt and rel == "AGENTS.local.md"):
+        print(f"{prefix} Initialize {os.path.join(home, rel)}")
+for rel in result["skipped_files"]:
+    if rel != "AGENTS.md":
+        print(f"{prefix} Preserve existing {os.path.join(home, rel)}")
 PY
-)
 
 # 3. Symlink CLI binaries
 if [[ "${NO_LINK_BIN}" -eq 0 ]]; then
@@ -418,10 +377,10 @@ cat <<EOF
 Next steps:
   1. Review and customize your workspace config:
        ${TARGET_CFG}
-  2. Customize your personal context & private role overrides (optional: 'git init' inside ${SUPER_HOME_DIR}):
+  2. Review your personal context and private rules. Check for shared links before editing:
        ${SUPER_HOME_DIR}/context/projects/README.md
        ${SUPER_HOME_DIR}/context/infra/README.md
-       ${SUPER_HOME_DIR}/roles/super/AGENTS.local.md
+       ${SUPER_HOME_DIR}/AGENTS.local.md
   3. Export SUPER_HOME in your shell profile (optional if using default ~/super):
        export SUPER_HOME="${SUPER_HOME_DIR}"
        export PATH="${LINK_BIN_DIR}:\$PATH"

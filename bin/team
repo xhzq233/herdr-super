@@ -1,61 +1,54 @@
 #!/usr/bin/env python3
-"""Super 团队管理：Super（Router）+ Thread 执行（AGY 无头 -p / Claude PTY pane）+ 巡检。
+"""Super 团队管理：Super（Router）+ Thread 执行（无头后台或热窗 pane）+ 巡检。
 
 Thread（tNNN，兼容旧 th-NNN）是唯一的任务单元：看板条目用 bin/panel 建和写，执行用 team run 启动。
 
   team init [dir]
       初始化 Workspace 目录（默认 $SUPER_HOME 或 ~/super）：创建目录树，复制 super.json、
-      .gitignore、context/ 模板与 roles/super/AGENTS.local.md 模板；已有文件绝不覆盖（无需运行 herdr）。
+      .gitignore、context/ 模板与 Super 提示词 AGENTS.md；已有文件绝不覆盖（无需运行 herdr）。
 
-  team up [--kind agy|claude] [--model 模型] [--effort 档位] [--fresh] [--replace] [--json]
-      起 Super（agent 名默认 super，支持 agy / claude）。已经在且未传 --replace 时不会重起，只记下它当前的会话。
-      同 CLI 下默认 --resume 续回 state/super-session.json 里上次的 Super 会话；
+  team up [--kind {kinds}] [--model 模型] [--effort 档位] [--fresh] [--replace] [--json]
+      起 Super（agent 名默认 super）。已经在且未传 --replace 时不会重起，只记下它当前的会话。
+      同 CLI 下默认续回 state/super-session.json 里上次的 Super 会话；
       跨 CLI 切换强制 --fresh 新开（清空 super-session.json，绝不传 --resume）；
       记录失效（本地会话没了）或续不上（退出、报会话不存在、加载成别的会话）就关掉重来，新开会话。
       --fresh：清掉记录，直接新开会话；--replace：重启已运行的 Super（同 CLI 且未传 --fresh 时先捕会话再续回）。
       --json：以单行 JSON 输出结构化结果。
 
-  team switch [--kind agy|claude] [--model 模型] [--effort 档位] [--fresh] [--json]
+  team switch [--kind {kinds}] [--model 模型] [--effort 档位] [--fresh] [--json]
       team up --replace 的快捷别名，用于切换 Super 的 CLI / 模型 / effort。
 
-  team run <tNNN> --cwd 目录 [--machine 主机] [--level deep|fast] [--kind agy|claude]
+  team run <tNNN> --cwd 目录 [--machine 主机] [--level deep|fast] [--kind {kinds}]
            [--model 模型] [--effort 档位] [--prompt 文本 | --prompt-file 文件 | --stdin]
            [--replace] [--fresh]
       启动或续接名为 tNNN 的 Thread 执行，同时将本次指令作为 super_to_thread 记入 threads/tNNN.d/messages.json，
       并把 cwd/machine/kind/level/model/effort/runner/session_id 写回 Thread 的隐藏 meta，标为进行中（working）。
-      - agy（默认）：经 lib/agy_worker.py 启动无头后台进程（agy --output-format stream-json -p），不开 PTY pane；
-        首条 init 事件即持久化 session_id，流式进度写 threads/tNNN.d/agy-progress.log；本轮完结自动写
-        thread_to_super 到 threads/tNNN.d/messages.json、置 idle、通知 Super 并自动退出（0 残留内存）。
-        若上一轮仍在后台跑：参数变了或 --replace/--fresh 会发 SIGTERM 停止旧进程后重启，否则提示等待完工。
-      - claude：起名为 tNNN 的轻量热窗 PTY pane，配合异步 Stop Hook 自动记录 thread_to_super 并通知 Super；
-        pane 已在跑且参数未变时直接把新任务原文投递，参数变了或 --replace/--fresh 才换窗。
-      同一 CLI/cwd/machine 且未传 --fresh 时自动以 --resume 续回原上下文，并按新配置重新拼接极简头后投递；仅 --fresh、跨 CLI/cwd/machine 或续不上时清掉旧会话开全新会话。
+      新 Thread 取 default_worker_kind，旧 Thread 沿用原 CLI。若不可用，请显式指定 --kind 或修改 super.json。
+      无头进度写入 threads/tNNN.d/agy-progress.log，热窗直接投递。参数变更或 --replace/--fresh 会替换旧进程。
+      同一 CLI/cwd/machine 且未传 --fresh 时自动续回原上下文，并按新配置重新拼接极简头后投递；仅 --fresh、跨 CLI/cwd/machine 或续不上时清掉旧会话开全新会话。
       档位只有两档（可在 $SUPER_HOME/super.json 覆盖）：
         deep（默认）  复杂/多文件/跨仓
         fast          轻量查证、小改动
       旧的 std 自动按 deep。
 
   team say <tNNN> <消息> | --stdin           向该 Thread 追问（原文，不拼首条头）并记 super_to_thread，标为进行中；
-                                             agy 复用 session_id 起新一轮无头执行，claude 投给热窗 pane（发往 super 时等空闲）
+      空闲时续聊，执行中按 CLI 支持情况尝试纠偏（team say --help）。发往 super 时等空闲。
   team report <tNNN> <类型> <内容>           [过渡兼容] 手动汇报 CLI（写入 threads/tNNN.d/messages.json 的 thread_to_super，
                                              长回复以 panel show <tNNN> --output <m-NNN> 通知 super 并置 idle）
-  team close <tNNN> ...                      停止运行中的 AGY 无头进程（SIGTERM）或关闭 Claude pane（幂等，保留 session_id）
+  team close <tNNN> ...                      停止运行中的无头进程（SIGTERM）或关闭热窗 pane（幂等，保留 session_id）
 
   team watch [--stale 分钟] [--notify]
-      巡检活跃 Thread（AGY 无头进程存活/卡死；Claude pane 存活/审批框/静默）及同步守护存活：
-      AGY 无头完结退出（idle）或 Claude 热窗（idle）停着都不报。
+      巡检活跃 Thread（无头进程存活/卡死；热窗 pane 存活/审批框/静默）及同步守护存活：
+      无头完结退出（idle）或热窗（idle）停着都不报。
       刚起 60 秒内（或最近活动 30 秒内）不报；看着停下或卡在审批框的 pane，隔 4 秒再采一次样，两次一样才报。
       有异常退出码 1；--notify 有新异常时喊 super。
       顺手记下 Super 当前的会话（给下次 team up 续接）。
 
-  team job <名字> <消息> [--cwd 目录] [--model 模型] [--effort 档位] [--schema JSON或文件] [--timeout 秒]
-      headless 的 agy（默认模型取自 super.json 的 job_default_model），回复直接打印。同名再调就接着同一个对话。消息写成 @文件 从文件读。
-
-  team ask <名字> <消息> [--timeout 毫秒] [--no-read]
+{job_help}  team ask <名字> <消息> [--timeout 毫秒] [--no-read]
       给 pane 成员发消息并等它停下，读可见屏提取回复；发往 super 时等它空闲；对方卡在审批框上退出码 2。
 
-  team peek <名字> [--lines N]   看某个成员：pane 读屏幕（默认可见区零滚动）；AGY 无头 Thread 读 agy-progress.log 尾部进度
-  team ls                        列出 pane 成员、运行中的 AGY 无头 Thread（agy-p）与 headless job
+  team peek <名字> [--lines N]   看某个成员：pane 读屏幕（默认可见区零滚动）；无头 Thread 读 agy-progress.log 尾部进度
+  team ls                        列出 pane 成员、运行中的无头 Thread 与 headless job
   team down [名字 ...]           关掉 team 起的 pane（不给名字就全关；tNNN 等同 team close）
 """
 
@@ -78,16 +71,20 @@ ENGINE_DIR = os.path.dirname(BIN_DIR)
 if ENGINE_DIR not in sys.path:
     sys.path.insert(0, ENGINE_DIR)
 
-from lib import agy_worker, proc_compat, super_config, thread_store
+from lib import agy_acp, agy_worker, codex_worker, proc_compat, super_config, thread_store
 
 
 def _normalize_levels(raw_levels):
+    if not isinstance(raw_levels, dict):
+        return {}
     out = {}
-    for lvl, mapping in (raw_levels or {}).items():
+    for lvl, mapping in raw_levels.items():
         if not isinstance(mapping, dict):
             continue
         out[lvl] = {}
         for kind, pair in mapping.items():
+            if kind not in super_config.SUPPORTED_KINDS:
+                continue
             if isinstance(pair, (list, tuple)) and len(pair) >= 2:
                 out[lvl][kind] = (pair[0], pair[1])
             elif isinstance(pair, (list, tuple)) and len(pair) == 1:
@@ -105,17 +102,15 @@ THREADS_DIR = super_config.threads_dir(SUPER)
 PANEL_BIN = os.path.join(BIN_DIR, "panel")
 AGY_HOME = super_config.agy_home()
 CLAUDE_HOME = super_config.claude_home()
-PI_HOME = super_config.pi_home()
-SUPER_KINDS = ("agy", "claude", "pi")
-WORKER_KINDS = ("agy", "claude", "pi")
-HEADLESS_KINDS = ("agy", "pi")
-HEADLESS_RUNNERS = ("agy-headless", "pi-headless")
-_RAW_DEFAULT_WORKER_KIND = str(CFG.get("default_worker_kind") or "agy").strip().lower()
-DEFAULT_WORKER_KIND = _RAW_DEFAULT_WORKER_KIND if _RAW_DEFAULT_WORKER_KIND in WORKER_KINDS else "agy"
+SUPER_KINDS = super_config.SUPPORTED_KINDS
+HEADLESS_KINDS = super_config.HEADLESS_KINDS
+HEADLESS_RUNNERS = super_config.HEADLESS_RUNNERS
+CODEX_HOME = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
 SESSION_CAPTURE_WAIT = float(os.environ.get("TEAM_SESSION_CAPTURE_WAIT", "3.0"))
 SESSION_CAPTURE_POLL = float(os.environ.get("TEAM_SESSION_CAPTURE_POLL", "0.2"))
 JOB_DEFAULT_MODEL = str(CFG.get("job_default_model") or "gemini-2.5-flash")
 LEVELS = _normalize_levels(CFG.get("levels"))
+LEVELS_ERROR = "super.json 的 levels 必须是 JSON 对象，请修正该字段或删除它以恢复默认档位。"
 DEFAULT_LEVEL = "deep"
 # 向后兼容读取旧 super.json 中的 run_workflow_hint 字段（不再拼接到 Worker 首条消息）。
 _LEGACY_RUN_WORKFLOW_HINT = str(CFG.get("run_workflow_hint") or "")
@@ -141,7 +136,7 @@ def _events_dir():
 
 
 def start_agy_worker(spec, wait_init_sec=None):
-    """Hookable launcher for headless AGY worker subprocess (`lib/agy_worker.py`)."""
+    """Hookable launcher for headless worker subprocess (`lib/agy_worker.py`)."""
     return agy_worker.start_detached_worker(spec, wait_init_sec=wait_init_sec)
 
 
@@ -153,27 +148,20 @@ def _live_agents_safe():
 
 
 def _current_super_cfg():
-    """Return effective `super` config dict, merging live `$SUPER_HOME/super.json` on top of module `CFG`."""
-    base = CFG.get("super") if isinstance(CFG.get("super"), dict) else {}
-    scfg = dict(base)
-    cfg_path = os.path.join(SUPER, "super.json")
-    if os.path.isfile(cfg_path):
-        try:
-            with open(cfg_path, "r", encoding="utf-8") as fh:
-                disk = json.load(fh)
-            if isinstance(disk, dict) and isinstance(disk.get("super"), dict):
-                scfg = super_config._deep_merge(scfg, disk["super"])
-        except (OSError, ValueError):
-            pass
-    return scfg
+    return super_config.load_config(SUPER)["super"]
+
+
+def _require_levels():
+    if not isinstance(CFG.get("levels"), dict):
+        sys.exit(LEVELS_ERROR)
 
 
 def _default_super_model(scfg, target_kind):
-    cfg_kind = str(scfg.get("kind") or "agy").strip().lower()
+    cfg_kind = str(scfg.get("kind", "agy")).strip().lower()
     if cfg_kind == target_kind and str(scfg.get("model") or "").strip():
         return str(scfg["model"]).strip()
-    deep = LEVELS.get("deep") if isinstance(LEVELS, dict) else {}
-    fallback = ("opus", None) if target_kind == "claude" else ("gemini-2.5-pro", None)
+    deep = LEVELS.get("deep")
+    fallback = super_config.DEFAULT_CONFIG["levels"]["deep"][target_kind]
     pair = (deep or {}).get(target_kind) or fallback
     return str(pair[0])
 
@@ -181,51 +169,93 @@ def _default_super_model(scfg, target_kind):
 CLAUDE_DISALLOWED_TOOLS = "AskUserQuestion,EnterPlanMode"
 
 
+def _codex_super_extra(scfg):
+    """Codex Super：免审批 + notify 钩子回流看板（提示词由 cwd 下的 AGENTS.md 原生加载）。"""
+    hook = os.path.join(ENGINE_DIR, "scripts", "codex-super-notify.py")
+    extra = ["--dangerously-bypass-approvals-and-sandbox", "-c", "notify=" + json.dumps([sys.executable, hook])]
+    if isinstance(scfg.get("codex_extra_args"), list):
+        extra.extend(str(x) for x in scfg["codex_extra_args"])
+    return extra
+
+
+def _require_kind(kind, tid=None):
+    cfg = super_config.load_config(SUPER)
+    if kind not in super_config.enabled_kinds(cfg):
+        retry = f" 用 team run {tid} --kind <CLI> 选择可用类型。" if tid else ""
+        sys.exit(f"CLI {kind!r} 不可用，请检查 super.json 的 disabled_kinds 和默认值。"
+                 + super_config.kind_summary(cfg) + retry)
+
+
+def _worker_kind(meta):
+    runner = str(meta.get("runner") or "")
+    hint = runner.rsplit("-", 1)[0] if runner.endswith(("-headless", "-pty")) else ""
+    return str(meta.get("kind") or meta.get("session_kind") or hint).strip().lower()
+
+
+def _require_pane_kind(tid, agent, expected):
+    actual = str((agent or {}).get("agent") or "").strip().lower()
+    if not actual or (expected and actual != expected):
+        sys.exit(f"{tid} 热窗实际类型为 {actual or '未知'}，与预期 {expected or '已知 CLI'} 不符，未投递。"
+                 f"请核对 team ls，确认后用 team run {tid} --kind {expected or '<CLI>'} --replace 替换旧窗。")
+    _require_kind(actual, tid)
+    return actual
+
+
+def _effort_args(kind, effort):
+    if not effort:
+        return []
+    if kind == "codex":
+        return ["-c", f"model_reasoning_effort={effort}"]
+    return ["--effort", effort]
+
+
 def _profile(role, kind=None):
-    """Build runtime launch profile `(kind, default_model, extra_args)` with rendered roles & hooks."""
-    if role in ("super", "super-agy", "super-claude", "super-pi"):
-        role_dir = super_config.prepare_role_dir("super", super_home=SUPER, engine_dir=ENGINE_DIR)
+    """Build runtime launch profile `(kind, default_model, extra_args)` with Super prompt and hooks."""
+    if role in ("super", "super-agy", "super-claude", "super-codex"):
+        # Super 提示词就是 $SUPER_HOME/AGENTS.md：各 CLI 以 cwd=SUPER 启动时原生加载，不再额外注入。
         scfg = _current_super_cfg()
         if role == "super-agy":
             resolved_kind = "agy"
         elif role == "super-claude":
             resolved_kind = "claude"
-        elif role == "super-pi":
-            resolved_kind = "pi"
+        elif role == "super-codex":
+            resolved_kind = "codex"
         elif kind is not None:
             resolved_kind = str(kind).strip().lower()
         else:
-            resolved_kind = str(scfg.get("kind") or "agy").strip().lower()
-        if resolved_kind not in SUPER_KINDS:
-            raise ValueError(f"Unsupported super kind: {resolved_kind!r}")
+            resolved_kind = str(scfg.get("kind", "agy")).strip().lower()
+        _require_kind(resolved_kind)
+        # An explicit switch is only persisted after startup succeeds.
+        render_cfg = super_config.load_config(SUPER)
+        render_cfg["super"]["kind"] = resolved_kind
+        super_config.ensure_super_prompt(super_home=SUPER, engine_dir=ENGINE_DIR, cfg=render_cfg)
         model = _default_super_model(scfg, resolved_kind)
         if resolved_kind == "claude":
             super_hooks_path = super_config.prepare_claude_super_hooks(super_home=SUPER, engine_dir=ENGINE_DIR)
             extra = [
                 "--permission-mode", "bypassPermissions",
                 "--disallowedTools", CLAUDE_DISALLOWED_TOOLS,
-                "--append-system-prompt-file", os.path.join(role_dir, "AGENTS.md"),
                 "--settings", super_hooks_path,
-                "--add-dir", SUPER,
             ]
             if isinstance(scfg.get("claude_extra_args"), list):
                 extra.extend(str(x) for x in scfg["claude_extra_args"])
-            return ("claude", model, extra)
-        if resolved_kind == "pi":
-            pi_hook_path = os.path.join(ENGINE_DIR, "scripts", "pi-super-hook.ts")
-            extra = [
-                "--approve",
-                "--append-system-prompt", os.path.join(role_dir, "AGENTS.md"),
-                "-e", pi_hook_path,
-            ]
-            if isinstance(scfg.get("pi_extra_args"), list):
-                extra.extend(str(x) for x in scfg["pi_extra_args"])
-            return ("pi", model, extra)
+            return ("claude", model, super_config.prepare_super_statusline_args("claude", SUPER, ENGINE_DIR, extra))
+        if resolved_kind == "codex":
+            return ("codex", model, _codex_super_extra(scfg))
         base_extra = list(scfg.get("extra_args") or ["--dangerously-skip-permissions"])
-        return ("agy", model, [*base_extra, "--add-dir", role_dir])
+        super_config.prepare_agy_super_hooks(super_home=SUPER)
+        return ("agy", model, super_config.prepare_super_statusline_args("agy", SUPER, ENGINE_DIR, base_extra))
     if role == "worker":
+        _require_kind("agy")
+        _require_levels()
         return ("agy", LEVELS["deep"]["agy"][0], ["--dangerously-skip-permissions"])
+    if role == "worker-codex":
+        _require_kind("codex")
+        _require_levels()
+        return ("codex", LEVELS["deep"]["codex"][0], ["--dangerously-bypass-approvals-and-sandbox"])
     if role == "worker-claude":
+        _require_kind("claude")
+        _require_levels()
         hooks_path = super_config.prepare_claude_hooks(super_home=SUPER, engine_dir=ENGINE_DIR)
         return ("claude", LEVELS["deep"]["claude"][0], [
             "--permission-mode", "bypassPermissions",
@@ -431,9 +461,8 @@ def settle_startup(name, raise_on_fail=False):
 def start(role, name, pane, label, model=None, effort=None, extra_args=None, resume_mode=False):
     kind, default_model, extra = _profile(role)
     args = ["--model", model or default_model, *extra]
-    if effort:
-        args += ["--thinking" if kind == "pi" else "--effort", effort]
-    if kind in ("claude", "pi"):
+    args += _effort_args(kind, effort)
+    if kind == "claude":
         args += ["-n", label]
     if extra_args:
         args += list(extra_args)
@@ -515,6 +544,13 @@ def _flag_value_from_argv(argv, flags):
     return ""
 
 
+def _effort_from_argv(argv):
+    for arg in reversed(argv or []):
+        if str(arg).startswith("model_reasoning_effort="):
+            return arg.split("=", 1)[1].strip().strip('"')
+    return _flag_value_from_argv(argv, ("--effort",))
+
+
 def read_super_session_info():
     """读取上次记下的 Super 会话元信息；无文件、损坏或无合法 UUID 返回 None。
     兼容旧格式（仅有 conversation_id 时视作 session_id=conversation_id、kind='agy'）。
@@ -533,8 +569,6 @@ def read_super_session_info():
     if not UUID_RE.match(raw_cid):
         raw_cid = raw_sid
     raw_kind = str(data.get("kind") or "agy").strip().lower()
-    if raw_kind not in SUPER_KINDS:
-        raw_kind = "agy"
     return {
         "session_id": raw_sid,
         "conversation_id": raw_cid,
@@ -557,7 +591,7 @@ def write_super_session(sid, pane_id=None, via="", kind="agy", model="", effort=
     norm_sid = str(sid or "").strip().lower()
     norm_kind = str(kind or "agy").strip().lower()
     if norm_kind not in SUPER_KINDS:
-        norm_kind = "agy"
+        raise ValueError(f"Unsupported super kind: {kind!r}")
     payload = {
         "conversation_id": norm_sid,
         "session_id": norm_sid,
@@ -589,17 +623,19 @@ def _inspect_super_pane(pane_id, kind):
         proc = _find_pane_agent_proc(pane_id, "claude")
         sid = _claude_session_from_pane(pane_id)
         return proc, sid
-    if kind == "pi":
-        proc = _find_pane_agent_proc(pane_id, "pi")
-        sid = _pi_session_from_pane(pane_id)
+    if kind == "codex":
+        proc = _find_pane_agent_proc(pane_id, "codex")
+        sid = _codex_session_from_pane(pane_id)
         return proc, sid
+    if kind != "agy":
+        return None, None
     proc = _find_pane_agent_proc(pane_id, "agy")
     sid = _agy_session_from_pid(proc.get("pid")) if proc else None
     return proc, sid
 
 
 def capture_super_session(pane_id=None, wait_sec=0.0, via="", kind=None, model=None, effort=None):
-    """读 super pane 里 agy/claude/pi 进程持有的会话，和记录不同就记下；读不到不动记录。"""
+    """读 super pane 里 CLI 进程持有的会话，和记录不同就记下；读不到不动记录。"""
     live_agent = None
     if pane_id is None or kind is None:
         try:
@@ -614,8 +650,8 @@ def capture_super_session(pane_id=None, wait_sec=0.0, via="", kind=None, model=N
     if resolved_kind not in SUPER_KINDS:
         if _find_pane_agent_proc(pane_id, "claude"):
             resolved_kind = "claude"
-        elif _find_pane_agent_proc(pane_id, "pi"):
-            resolved_kind = "pi"
+        elif _find_pane_agent_proc(pane_id, "codex"):
+            resolved_kind = "codex"
         else:
             resolved_kind = "agy"
 
@@ -633,9 +669,9 @@ def capture_super_session(pane_id=None, wait_sec=0.0, via="", kind=None, model=N
     prev = read_super_session_info()
     argv = (proc or {}).get("argv") or []
     argv_model = _flag_value_from_argv(argv, ("--model", "-m"))
-    argv_effort = _flag_value_from_argv(argv, ("--effort", "--thinking"))
+    argv_effort = _effort_from_argv(argv)
     scfg = _current_super_cfg()
-    cfg_kind = str(scfg.get("kind") or "agy").strip().lower()
+    cfg_kind = str(scfg.get("kind", "agy")).strip().lower()
 
     if model is not None:
         eff_model = str(model).strip()
@@ -693,10 +729,7 @@ def _super_pane(exclude_pane=None):
 def _exec_super_here(pane, resume_sid=None, kind=None, model=None, effort=None):
     """在要用的这个 pane 里直接运行 team up：herdr 没法往正忙着的 pane 里起 agent，
     所以就地 exec 成目标 CLI，再让一个后台小进程等它就绪后改名、登记、记下会话。不返回。"""
-    role = (
-        "super-claude" if kind == "claude"
-        else ("super-pi" if kind == "pi" else ("super-agy" if kind == "agy" else "super"))
-    )
+    role = f"super-{kind}" if kind else "super"
     prof_kind, default_model, extra = _profile(role)
     use_model = model or default_model
     herdr("pane", "rename", pane, "Super")
@@ -704,12 +737,14 @@ def _exec_super_here(pane, resume_sid=None, kind=None, model=None, effort=None):
                      start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     os.chdir(SUPER)
     argv = [prof_kind, "--model", use_model, *extra]
-    if effort:
-        argv += ["--thinking" if prof_kind == "pi" else "--effort", effort]
-    if prof_kind in ("claude", "pi"):
+    argv += _effort_args(prof_kind, effort)
+    if prof_kind == "claude":
         argv += ["-n", "Super"]
     if resume_sid:
-        argv += ["--session-id" if prof_kind == "pi" else "--resume", resume_sid]
+        if prof_kind == "codex":
+            argv += ["resume", resume_sid]
+        else:
+            argv += ["--resume", resume_sid]
     os.execvp(prof_kind, argv)
 
 
@@ -725,20 +760,15 @@ def _super_profile_snapshot(kind="", model="", effort="", pane_id="", session_id
 
 def up(fresh=False, kind=None, model=None, effort=None, replace=False, json_out=False):
     scfg = _current_super_cfg()
-    cfg_kind = str(scfg.get("kind") or "agy").strip().lower()
-    if cfg_kind not in SUPER_KINDS:
-        cfg_kind = "agy"
-
-    if kind is not None:
-        target_kind = str(kind).strip().lower()
-        if target_kind not in SUPER_KINDS:
-            sys.exit(f"kind 只能是 agy / claude / pi（收到：{kind}）")
-    else:
-        target_kind = cfg_kind
+    cfg_kind = str(scfg.get("kind", "agy")).strip().lower()
+    target_kind = str(kind).strip().lower() if kind is not None else cfg_kind
+    _require_kind(target_kind)
 
     if model is not None and str(model).strip():
         target_model = str(model).strip()
     else:
+        if cfg_kind != target_kind or not str(scfg.get("model") or "").strip():
+            _require_levels()
         target_model = _default_super_model(scfg, target_kind)
 
     if effort is not None:
@@ -761,8 +791,7 @@ def up(fresh=False, kind=None, model=None, effort=None, replace=False, json_out=
     live_kind = ""
     if live_super:
         lk = str(live_super.get("agent") or "").strip().lower()
-        if lk in SUPER_KINDS:
-            live_kind = lk
+        live_kind = lk
 
     if live_super and not replace:
         pane = live_super["pane_id"]
@@ -777,7 +806,7 @@ def up(fresh=False, kind=None, model=None, effort=None, replace=False, json_out=
             or (str(scfg.get("model") or "").strip() if cfg_kind == eff_kind else "")
         )
         eff_effort = (
-            _flag_value_from_argv(argv, ("--effort", "--thinking"))
+            _effort_from_argv(argv)
             or ("" if _flag_value_from_argv(argv, ("--model", "-m")) else (
                 cur_info["effort"] if cur_info and cur_info["kind"] == eff_kind else (
                     str(scfg.get("effort") or "").strip() if cfg_kind == eff_kind else ""
@@ -823,7 +852,7 @@ def up(fresh=False, kind=None, model=None, effort=None, replace=False, json_out=
         proc, peek_sid = _inspect_super_pane(prev_pane, inspect_kind)
         argv = (proc or {}).get("argv") or []
         argv_model = _flag_value_from_argv(argv, ("--model", "-m"))
-        argv_effort = _flag_value_from_argv(argv, ("--effort", "--thinking"))
+        argv_effort = _effort_from_argv(argv)
         prev_model = (
             argv_model
             or (saved_info["model"] if saved_info and saved_info["kind"] == inspect_kind and saved_info.get("model") else "")
@@ -882,8 +911,8 @@ def up(fresh=False, kind=None, model=None, effort=None, replace=False, json_out=
 
     if target_kind == "claude":
         role = "super-claude"
-    elif target_kind == "pi":
-        role = "super-pi"
+    elif target_kind == "codex":
+        role = "super-codex"
     elif cfg_kind != "agy":
         role = "super-agy"
     else:
@@ -894,7 +923,7 @@ def up(fresh=False, kind=None, model=None, effort=None, replace=False, json_out=
     sid = None
     if saved:
         try:
-            resume_flag = "--session-id" if target_kind == "pi" else "--resume"
+            resume_flag = "resume" if target_kind == "codex" else "--resume"
             out = spawn(
                 role, SUPER_AGENT_NAME, SUPER, "Super",
                 pane=pane, model=target_model, effort=(target_effort or None),
@@ -917,7 +946,7 @@ def up(fresh=False, kind=None, model=None, effort=None, replace=False, json_out=
             saved = None
 
     if not resumed:
-        new_explicit_sid = str(uuid.uuid4()) if target_kind in ("claude", "pi") else None
+        new_explicit_sid = str(uuid.uuid4()) if target_kind == "claude" else None
         extra_args = ["--session-id", new_explicit_sid] if new_explicit_sid else None
         out = spawn(
             role, SUPER_AGENT_NAME, SUPER, "Super",
@@ -1153,6 +1182,13 @@ def extract_reply(screen, sent):
 
 
 def ask(name, text, timeout=None, no_read=False):
+    if is_tid(name):
+        tid = norm_tid(name)
+        meta = _thread_meta(board_thread(tid) or {})
+        stored_kind = _worker_kind(meta)
+        if stored_kind:
+            _require_kind(stored_kind, tid)
+        _require_pane_kind(tid, _agent_info(name), stored_kind)
     text = read_text(text)
     if name == SUPER_AGENT_NAME:
         ok, reason = safe_prompt_super(text, wait=True, timeout=timeout)
@@ -1197,6 +1233,7 @@ def read_text(text):
 
 
 def job(name, text, cwd=None, model=None, effort=None, schema=None, timeout=0):
+    _require_kind("agy")
     if not NAME_RE.match(name):
         sys.exit(f"名字不合法：{name}")
     os.makedirs(JOBS, exist_ok=True)
@@ -1251,19 +1288,17 @@ def job(name, text, cwd=None, model=None, effort=None, schema=None, timeout=0):
 
 def resolve_level(kind="agy", level=None, model=None, effort=None):
     """返回 (level, model, effort)。只有 deep（默认）和 fast；旧的 std 按 deep 处理。"""
+    _require_levels()
     level = (level or DEFAULT_LEVEL).lower()
     if level in LEVEL_ALIASES:
         sys.stderr.write(f"提示：档位 {level} 已并入 {LEVEL_ALIASES[level]}\n")
         level = LEVEL_ALIASES[level]
     if level not in LEVELS:
         sys.exit(f"level 只能是：{' / '.join(LEVELS)}")
+    _require_kind(kind)
     if kind not in LEVELS[level]:
-        if kind == "pi":
-            default_model, default_effort = ("gemini-2.5-pro", None)
-        else:
-            sys.exit(f"kind 只能是：{' / '.join(LEVELS[level])}")
-    else:
-        default_model, default_effort = LEVELS[level][kind]
+        sys.exit(f"super.json 的 levels.{level} 缺少 {kind} 模型")
+    default_model, default_effort = LEVELS[level][kind]
     resolved_effort = (str(effort).strip() or None) if effort is not None else default_effort
     return level, model or default_model, resolved_effort
 
@@ -1472,32 +1507,18 @@ def _thread_meta(th):
     return meta if isinstance(meta, dict) else {}
 
 
-def _thread_header(tid, cfg, title):
-    title = " ".join(str(title or "").split()) or "（无标题）"
-    lines = [f"{tid}：{title}"]
-    if cfg.get("machine") and not _is_local_machine(cfg["machine"]):
-        lines.append(f"远端：{cfg['machine']}:{cfg['cwd']}（经 ssh {cfg['machine']} 操作）")
-    return "\n".join(lines)
-
-
-def _thread_first_prompt(tid, cfg, th, prompt, note=""):
-    """新窗或 --resume 续接后的首条消息：极简头 + 任务正文。"""
-    parts = [_thread_header(tid, cfg, th.get("title", ""))]
-    if note:
-        parts.append(note)
-    task = (prompt or "").strip()
-    if task:
-        parts.append(task)
-    return "\n\n".join(parts)
+def _thread_run_prompt(tid, cfg, prompt):
+    """Prefix the original task and append execution details for remote projects."""
+    text = f"{tid}: {prompt}" if prompt else f"{tid}:"
+    machine = cfg.get("machine")
+    if machine and not _is_local_machine(machine):
+        text += f"\n\n远端：{machine}:{cfg['cwd']}（经 ssh {machine} 操作）"
+    return text
 
 
 def _thread_followup(tid, prompt):
-    """热窗不变直接追问：新指令原文投递。"""
-    text = (prompt or "").strip()
-    return text or f"继续推进 {tid}。"
-
-
-RESUME_LOST_NOTE = "（原会话续不上，这是新会话；之前的完整消息记录保存在该 Thread 历史 messages.json 中。）"
+    """Send the original text, with a default for an empty follow-up."""
+    return prompt if prompt and prompt.strip() else f"继续推进 {tid}。"
 
 
 SCREEN_TAIL = 15
@@ -1577,11 +1598,13 @@ def _needle(text):
     return ""
 
 
-def deliver_prompt(name, text, retries=1, raise_on_exit=False):
+def deliver_prompt(name, text, retries=1, raise_on_exit=False, expected_kind=None):
     """发 prompt 并确认对方真收到了（转为 working，或屏幕上出现回显）。没收到就再发一次。"""
     needle = _needle(text)
     for attempt in range(retries + 1):
         before = _agent_info(name) or {}
+        if expected_kind:
+            _require_pane_kind(name, before, expected_kind)
         seq0 = before.get("state_change_seq")
         screen0 = _visible(name, 40)
         count0 = screen0.count(needle) if needle else 0
@@ -1645,15 +1668,6 @@ def _find_pane_agent_proc(pane_id, kind):
             name == kind
             or cmd0 == kind
             or (kind == "claude" and cmd0.startswith("claude"))
-            or (
-                kind == "pi"
-                and cmd0 in ("node", "nodejs")
-                and len(argv) > 1
-                and (
-                    os.path.basename(str(argv[1])) == "pi"
-                    or "pi-coding-agent" in str(argv[1])
-                )
-            )
         ):
             return p
     return None
@@ -1808,12 +1822,79 @@ def _claude_session_from_pane(pane_id):
     return _session_id_from_argv(proc.get("argv"), ("--resume", "-r", "--session-id"))
 
 
-def _pi_session_from_pane(pane_id):
-    """从运行中 pi 进程读取 sessionId（优先 argv --session-id/--session）。"""
-    proc = _find_pane_agent_proc(pane_id, "pi")
+def _codex_session_from_pid(pid):
+    if not pid:
+        return None
+    for _, target in _proc_fd_targets(pid):
+        m = CODEX_ROLLOUT_RE.search(str(target or ""))
+        if m:
+            return m.group(1).lower()
+    return None
+
+
+def _codex_session_from_state_db(pid, cwd):
+    """Codex 交互会话不常驻打开 rollout：按进程启动时间 + cwd 在 $CODEX_HOME/state_5.sqlite 里找它新建的会话。"""
+    if not pid or not cwd:
+        return None
+    try:
+        started = os.stat(f"/proc/{int(pid)}").st_ctime
+    except (OSError, ValueError, TypeError):
+        return None
+    db = os.path.join(CODEX_HOME, "state_5.sqlite")
+    if not os.path.isfile(db):
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.0)
+        try:
+            row = conn.execute(
+                "SELECT id FROM threads WHERE cwd = ? AND source != 'exec' AND created_at >= ? "
+                "ORDER BY created_at DESC LIMIT 1",
+                (cwd, int(started) - 5),
+            ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    sid = str(row[0]).strip().lower() if row and row[0] else ""
+    return sid if UUID_RE.match(sid) else None
+
+
+def _codex_session_from_pane(pane_id, *, super_fallback=True):
+    """从运行中 codex 进程读取会话 ID：argv 里的 resume <sid> > 打开的 rollout 文件 > state 库里本进程新建的会话。"""
+    proc = _find_pane_agent_proc(pane_id, "codex")
     if not proc:
         return None
-    return _session_id_from_argv(proc.get("argv"), ("--session-id", "--session"))
+    sid = _session_id_from_argv(proc.get("argv"), ("resume",))
+    if sid:
+        return sid
+    pid = proc.get("pid")
+    sid = _codex_session_from_pid(pid)
+    if sid:
+        return sid
+    return _codex_session_from_state_db(pid, SUPER) if super_fallback else None
+
+
+def _unfinished_codex_session(meta, cwd):
+    """One lookup on early close. Never guess from the most recent thread in a shared project."""
+    digest = meta.get("codex_first_input")
+    started = _parse_time(meta.get("run_started"))
+    db = os.path.join(CODEX_HOME, "state_5.sqlite")
+    if not digest or not started or not os.path.isfile(db):
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1)
+        try:
+            rows = conn.execute(
+                "SELECT id, first_user_message FROM threads WHERE cwd=? AND source='cli' AND created_at>=?",
+                (cwd, int(started)),
+            )
+            matches = [sid for sid, first in rows if first and UUID_RE.match(sid)
+                       and codex_worker.prompt_digest(first) == digest]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    return matches[0] if len(matches) == 1 else None
 
 
 def _agy_known_ids():
@@ -2129,7 +2210,9 @@ def _capture_live_session(tid, agent, bmeta, wait_sec=0):
         )
     elif kind == "claude":
         sid = _claude_session_from_pane(pane_id)
-    if sid and kind in ("agy", "claude") and cwd:
+    elif kind == "codex" and bmeta.get("runner") == "codex-pty" and pane_id == bmeta.get("pane_id"):
+        sid = bmeta.get("session_id") or _unfinished_codex_session(bmeta, pane_cwd)
+    if sid and kind in SUPER_KINDS and cwd:
         return {"session_id": sid, "session_kind": kind, "session_cwd": cwd}
     return None
 
@@ -2159,19 +2242,14 @@ def _local_session_missing(kind, session_id):
         except OSError:
             return False
         return True
-    if kind == "pi":
-        sess_root = os.path.join(PI_HOME, "sessions")
+    if kind == "codex":
+        sess_root = os.path.join(CODEX_HOME, "sessions")
         if not os.path.isdir(sess_root):
             return False
-        suffix = f"_{session_id}.jsonl"
-        exact = f"{session_id}.jsonl"
         try:
-            for entry in os.listdir(sess_root):
-                sub = os.path.join(sess_root, entry)
-                if not os.path.isdir(sub):
-                    continue
-                for fn in os.listdir(sub):
-                    if fn == exact or fn.endswith(suffix):
+            for root, _dirs, files in os.walk(sess_root):
+                for fn in files:
+                    if fn.endswith(".jsonl") and session_id in fn:
                         return False
         except OSError:
             return False
@@ -2209,10 +2287,10 @@ def _verify_resumed_session(kind, name, pane_id, expected_sid):
         active = _claude_session_from_pane(pane_id)
         if active and active.lower() != expected_sid.lower():
             raise ResumeFailedError(f"claude 加载了其他会话 {active[:8]}")
-    elif kind == "pi":
-        active = _pi_session_from_pane(pane_id)
+    elif kind == "codex":
+        active = _codex_session_from_pane(pane_id, super_fallback=False)
         if active and active.lower() != expected_sid.lower():
-            raise ResumeFailedError(f"pi 加载了其他会话 {active[:8]}")
+            raise ResumeFailedError(f"codex 加载了其他会话 {active[:8]}")
 
 
 def close_pane_by_name(name):
@@ -2264,7 +2342,7 @@ def _launch_agy_headless_turn(
     model = cfg["model"]
     effort = cfg["effort"]
     cli_kind = str(cfg.get("kind") or "agy").strip().lower()
-    runner_name = "pi-headless" if cli_kind == "pi" else "agy-headless"
+    runner_name = agy_worker.runner_name_for(cli_kind)
 
     session_patch = (
         {"session_id": saved_sid, "session_kind": cli_kind, "session_cwd": cwd}
@@ -2318,7 +2396,8 @@ def _launch_agy_headless_turn(
         "model": model,
         "effort": effort or "",
         "agy_bin": agy_worker.agy_bin_path(),
-        "pi_bin": agy_worker.pi_bin_path(),
+        "use_acp": cli_kind == "agy",
+        "codex_bin": agy_worker.codex_bin_path(),
         "resume_sid": saved_sid if can_resume else "",
         "allow_resume_fallback": bool(can_resume),
         "prompt": prompt_to_send,
@@ -2355,17 +2434,111 @@ def _launch_agy_headless_turn(
     return pid, pid_token, init_st, sid, actually_resumed
 
 
+def _dispatch_codex(tid, name, pane_id, instance, text, *, launch=None, wire_prompt=None, action="say"):
+    """Serialize the single Herdr submission and its receipt against native notify."""
+    if not instance or not pane_id or name == SUPER_AGENT_NAME:
+        sys.exit(f"{tid} 没有受管的 Codex 工作窗口，未投递，请核对 team ls")
+    board = _panel().threads_file_path()
+    with thread_store.store_lock(board, exclusive=True):
+        store = thread_store.read_store_unlocked(board)
+        th = thread_store.find_thread(store, tid)
+        meta = _thread_meta(th)
+        if not th or (not launch and (
+                meta.get("runner") != "codex-pty" or meta.get("run_id") != instance
+                or meta.get("pane_id") != pane_id)):
+            sys.exit(f"{tid} 的 Codex 窗口已变化，未投递")
+        agent = _agent_info(name) or {}
+        _require_pane_kind(tid, agent, "codex")
+        if agent.get("pane_id") != pane_id:
+            sys.exit(f"{tid} 窗口已被替换，未投递")
+        if not launch:
+            proc = _find_pane_agent_proc(pane_id, "codex")
+            if proc and proc.get("argv") and not any(
+                arg.startswith("notify=") and instance in arg for arg in proc["argv"]
+            ):
+                sys.exit(f"{tid} Codex 进程已被替换，未投递")
+        if agent.get("agent_status") == "blocked":
+            sys.exit(f"{tid} 停在审批或提问框上，请先 team peek {tid}")
+        patch = dict(launch or {})
+        cfg = patch or meta
+        # Herdr can briefly report unknown during a tool call. The hook, not
+        # the terminal status, owns the transition back to idle.
+        busy = not launch and meta.get("run_state") == "working"
+        turn = (meta.get("turn_id") if busy else None) or uuid.uuid4().hex[:12]
+        sid = cfg.get("session_id") or ""
+        message = _build_dispatch_msg_meta(action, "codex", cfg.get("level"), cfg.get("model"),
+                                           cfg.get("effort"), cfg.get("cwd"), cfg.get("machine"),
+                                           session_id=sid, resume=bool(launch and sid))
+        message.update(turn_id=turn, delivery="steer" if busy else "prompt")
+        prompt = text if wire_prompt is None else wire_prompt
+        stamp = now_sec()
+        patch.update(run_state="working", turn_id=turn, last_active=stamp,
+                     codex_input=codex_worker.prompt_digest(prompt))
+        if launch:
+            patch["codex_first_input"] = None if sid else patch["codex_input"]
+        if not busy:
+            patch.update(turn_started=stamp, turn_output_msg_id=None, has_pending_bg=None, bg_tasks=None)
+        # Herdr uses bracketed paste + Enter. Never retry after an ambiguous send.
+        herdr("agent", "prompt", name, prompt)
+        thread_store.append_message_locked(store, th, board, role="super_to_thread", text=text,
+                                           msg_meta=message, threads_dir=THREADS_DIR)
+        thread_store.apply_meta(th, patch)
+        if action == "run" or th.get("done"):
+            th["updated_at"] = thread_store.now_iso()
+        th.update(working=True, done=False)
+        thread_store.write_store_atomic_unlocked(board, store)
+    if busy:
+        print(f"已向 {tid} 当前 Codex 会话提交 Steer，正在执行的工具可能继续完成")
+    else:
+        print(f"{tid} 已{'续接' if sid else '启动'}（codex/{cfg.get('level')} · {cfg.get('model')} · {pane_id}）")
+
+
+def _start_codex(tid, cfg, pane_cwd, label, run_patch, prompt, sid, followup):
+    if sid and (not UUID_RE.match(sid) or _local_session_missing("codex", sid)):
+        sys.stderr.write(f"{tid} 旧会话本地文件不存在，降级为新会话\n")
+        sid = ""
+    while True:
+        instance = uuid.uuid4().hex
+        args = codex_worker.notify_args(tid, instance, _panel().threads_file_path(), THREADS_DIR,
+                                        super_config.events_dir(SUPER))
+        if sid:
+            args += ["resume", sid]
+        out = None
+        try:
+            out = spawn("worker-codex", tid, pane_cwd, label, model=cfg["model"], effort=cfg["effort"],
+                        quiet=True, extra_args=args, resume_mode=bool(sid))
+            if not wait_interactive(tid, resume_mode=bool(sid)):
+                sys.exit(f"{tid} Codex 尚未就绪，未投递，请 team peek {tid} 核对")
+            if sid:
+                _verify_resumed_session("codex", tid, out["pane_id"], sid)
+            break
+        except ResumeFailedError as exc:
+            if not sid:
+                raise
+            _close_pane_safe(tid, out["pane_id"] if out else None)
+            sys.stderr.write(f"{tid} 续接失败（{exc}），降级为新会话\n")
+            sid = ""
+    text = _thread_followup(tid, prompt)
+    launch = {
+        **cfg, **run_patch, "runner": "codex-pty", "run_id": instance, "pane": tid,
+        "pane_id": out["pane_id"], "report_dir": _tdir(tid), "worker_pid": None, "worker_pid_token": None,
+        "session_id": sid or None, "session_kind": "codex", "session_cwd": cfg["cwd"],
+    }
+    wire_prompt = text if followup else _thread_run_prompt(tid, cfg, prompt)
+    _dispatch_codex(tid, tid, out["pane_id"], instance, text, launch=launch, wire_prompt=wire_prompt,
+                    action="say" if followup else "run")
+
+
 def thread_run(tid, cwd=None, machine=None, level=None, kind=None, model=None, effort=None,
-               prompt=None, replace=False, fresh=False):
+               prompt=None, replace=False, fresh=False, _followup=False):
     th = board_thread(tid)
     if th is None:
         sys.exit(f"看板里没有 {tid}（先 panel new 建 Thread）")
     bmeta = _thread_meta(th)
     raw_kind, raw_level, raw_model, raw_effort = kind, level, model, effort
-    prev_kind = bmeta.get("kind")
-    kind = raw_kind or prev_kind or DEFAULT_WORKER_KIND
-    if kind not in WORKER_KINDS:
-        sys.exit("kind 只能是 agy / claude / pi")
+    prev_kind = _worker_kind(bmeta)
+    kind = raw_kind or prev_kind or str(super_config.load_config(SUPER).get("default_worker_kind", "agy")).strip().lower()
+    _require_kind(kind, tid)
     prev_level_raw = bmeta.get("level")
     prev_level = LEVEL_ALIASES.get(str(prev_level_raw).lower(), str(prev_level_raw).lower()) if prev_level_raw else None
     req_level_raw = raw_level or prev_level_raw
@@ -2425,7 +2598,7 @@ def thread_run(tid, cwd=None, machine=None, level=None, kind=None, model=None, e
     changed = bool(changed_fields)
     pane_cwd = cwd if local else _tdir(tid)
 
-    # ------------------------------------------------------------ AGY / Pi headless worker
+    # ------------------------------------------------------------ headless worker
     if kind in HEADLESS_KINDS:
         live = _live_agents_safe()
         pane_name = _live_pane_name(tid, bmeta, live)
@@ -2453,7 +2626,6 @@ def thread_run(tid, cwd=None, machine=None, level=None, kind=None, model=None, e
             saved_cwd = os.path.abspath(os.path.expanduser(saved_cwd))
         saved_machine = prev_machine
 
-        note = ""
         can_resume = (
             not fresh
             and bool(saved_sid)
@@ -2464,11 +2636,9 @@ def thread_run(tid, cwd=None, machine=None, level=None, kind=None, model=None, e
         if can_resume and _local_session_missing(kind, saved_sid):
             sys.stderr.write(f"{tid} 旧会话 {saved_sid[:8]} 本地文件不存在，已自动降级为新会话\n")
             update_board_thread(tid, {"session_id": None, "session_kind": None, "session_cwd": None}, touch=False)
-            note = RESUME_LOST_NOTE
             can_resume = False
 
-        first_prompt = _thread_first_prompt(tid, cfg, th, prompt, note=note)
-        fallback_prompt = _thread_first_prompt(tid, cfg, th, prompt, note=RESUME_LOST_NOTE)
+        first_prompt = _thread_run_prompt(tid, cfg, prompt)
         dispatch_text = _thread_followup(tid, prompt)
 
         pid, _, _, sid, actually_resumed = _launch_agy_headless_turn(
@@ -2478,7 +2648,7 @@ def thread_run(tid, cwd=None, machine=None, level=None, kind=None, model=None, e
             cfg=cfg,
             pane_cwd=pane_cwd,
             prompt_to_send=first_prompt,
-            fallback_prompt=fallback_prompt,
+            fallback_prompt=first_prompt,
             dispatch_text=dispatch_text,
             can_resume=can_resume,
             saved_sid=saved_sid,
@@ -2494,16 +2664,19 @@ def thread_run(tid, cwd=None, machine=None, level=None, kind=None, model=None, e
             )
         return
 
-    # ------------------------------------------------------------ Claude PTY worker
+    # Claude/Codex PTY. Let workers started by the previous engine finish normally.
     if agy_worker.is_worker_alive(bmeta):
+        if prev_kind == kind == "codex" and not (replace or fresh):
+            sys.exit(f"{tid} 旧版 Codex exec 仍在执行，请等本轮完成后续聊")
         agy_worker.stop_worker(tid, bmeta, THREADS_DIR)
-        reason = "--fresh" if fresh else ("--replace" if replace else (f"{'/'.join(changed_fields)} 变了" if changed_fields else "切换 claude"))
+        reason = "--fresh" if fresh else ("--replace" if replace else (f"{'/'.join(changed_fields)} 变了" if changed_fields else f"切换 {kind}"))
         print(f"已替换旧进程（{reason}）")
 
     live = live_agents()
     pane_name = _live_pane_name(tid, bmeta, live)
     alive = pane_name is not None
     dispatch_text = _thread_followup(tid, prompt)
+    wire_prompt = dispatch_text if _followup else _thread_run_prompt(tid, cfg, prompt)
     turn_id = uuid.uuid4().hex[:12]
     claude_runner_patch = {
         "runner": "claude-pty",
@@ -2517,7 +2690,11 @@ def thread_run(tid, cwd=None, machine=None, level=None, kind=None, model=None, e
     }
 
     if alive and not replace and not fresh and not changed:
-        _say_pane(pane_name, dispatch_text)
+        _require_pane_kind(tid, live[pane_name], kind)
+        if kind == "codex":
+            return _dispatch_codex(tid, pane_name, live[pane_name]["pane_id"], bmeta.get("run_id"),
+                                   dispatch_text, wire_prompt=wire_prompt, action="say" if _followup else "run")
+        _say_pane(pane_name, wire_prompt, tid=tid, expected=kind)
         patch = {"pane": pane_name, "pane_id": live[pane_name]["pane_id"], **claude_runner_patch, **run_patch}
         if not bmeta.get("session_id"):
             cap = _capture_live_session(tid, live[pane_name], bmeta, wait_sec=0)
@@ -2537,7 +2714,8 @@ def thread_run(tid, cwd=None, machine=None, level=None, kind=None, model=None, e
         saved_cwd = os.path.abspath(os.path.expanduser(saved_cwd))
     saved_machine = prev_machine
     if alive:
-        if not fresh and (prev_kind or kind) == kind and prev_cwd == cwd and prev_machine == machine:
+        if (not fresh and live[pane_name].get("agent") == kind
+                and (prev_kind or kind) == kind and prev_cwd == cwd and prev_machine == machine):
             cap = _capture_live_session(tid, live[pane_name], bmeta, wait_sec=0)
             if cap and cap.get("session_id"):
                 saved_sid = str(cap["session_id"]).strip()
@@ -2549,10 +2727,14 @@ def thread_run(tid, cwd=None, machine=None, level=None, kind=None, model=None, e
         reason = "--fresh" if fresh else ("--replace" if replace else f"{'/'.join(changed_fields)} 变了")
         print(f"已替换旧 pane（{reason}）")
 
-    role = "worker-claude"
     label = f"{tid} {str(th.get('title', ''))[:20]}"
+    if kind == "codex":
+        resume = (not fresh and saved_kind == kind and saved_cwd == cwd and saved_machine == machine)
+        return _start_codex(tid, cfg, pane_cwd, label, run_patch, prompt,
+                            saved_sid if resume else "", _followup)
 
-    note = ""
+    role = "worker-claude"
+
     can_resume = (
         not fresh
         and bool(saved_sid)
@@ -2565,7 +2747,6 @@ def thread_run(tid, cwd=None, machine=None, level=None, kind=None, model=None, e
         if _local_session_missing("claude", saved_sid):
             sys.stderr.write(f"{tid} 旧会话 {saved_sid[:8]} 本地文件不存在，已自动降级为新会话\n")
             update_board_thread(tid, {"session_id": None, "session_kind": None, "session_cwd": None})
-            note = RESUME_LOST_NOTE
         else:
             out = None
             try:
@@ -2576,7 +2757,8 @@ def thread_run(tid, cwd=None, machine=None, level=None, kind=None, model=None, e
                         raise ResumeFailedError(f"{tid} 续接后进程已退出")
                     sys.stderr.write(f"{tid} 迟迟没就绪，仍然尝试派单（team peek {tid} 可看屏幕）\n")
                 _verify_resumed_session("claude", tid, out["pane_id"], saved_sid)
-                ok = deliver_prompt(tid, _thread_first_prompt(tid, cfg, th, prompt), raise_on_exit=True)
+                ok = deliver_prompt(tid, wire_prompt,
+                                    raise_on_exit=True, expected_kind=kind)
                 msg_meta = _build_dispatch_msg_meta("run", "claude", level, model, effort, cwd, machine, session_id=saved_sid, resume=True)
                 msg_meta["turn_id"] = turn_id
                 _record_dispatch_and_update(
@@ -2600,15 +2782,13 @@ def thread_run(tid, cwd=None, machine=None, level=None, kind=None, model=None, e
                 _close_pane_safe(tid, out["pane_id"] if out else None)
                 update_board_thread(tid, {"session_id": None, "session_kind": None, "session_cwd": None})
                 sys.stderr.write(f"{tid} 续接旧会话 {saved_sid[:8]} 失败（{e}），已自动降级为新会话\n")
-                note = RESUME_LOST_NOTE
 
     new_sid = str(uuid.uuid4())
     out = spawn(role, tid, pane_cwd, label, model=model, effort=effort, quiet=True,
                 extra_args=["--session-id", new_sid])
     if not wait_interactive(tid):
         sys.stderr.write(f"{tid} 迟迟没就绪，仍然尝试派单（team peek {tid} 可看屏幕）\n")
-    first_prompt = _thread_first_prompt(tid, cfg, th, prompt, note=note)
-    ok = deliver_prompt(tid, first_prompt)
+    ok = deliver_prompt(tid, wire_prompt, expected_kind=kind)
     msg_meta = _build_dispatch_msg_meta("run", "claude", level, model, effort, cwd, machine, session_id=new_sid, resume=False)
     msg_meta["turn_id"] = turn_id
     _record_dispatch_and_update(
@@ -2629,19 +2809,50 @@ def thread_run(tid, cwd=None, machine=None, level=None, kind=None, model=None, e
         sys.exit(4)
 
 
-def _say_pane(name, text):
+def _say_pane(name, text, *, tid=None, expected=None):
     if name == SUPER_AGENT_NAME:
+        if tid:
+            sys.exit(f"{tid} 的热窗指向 Super，未投递，请核对看板记录。")
         ok, reason = safe_prompt_super(text)
         if not ok:
             sys.exit(f"{SUPER_AGENT_NAME} 暂不可打断（{reason}），未投递")
         return "idle"
-    st = _agent_status(name)
+    if tid:
+        # Recheck the named agent immediately before delivery. A pane can be
+        # replaced between the agent list snapshot and this status query.
+        agent = _agent_info(name)
+        _require_pane_kind(tid, agent, expected)
+        st = agent.get("agent_status")
+    else:
+        st = _agent_status(name)
     if st is None:
         sys.exit(f"{name} 没有在跑")
     if st == "blocked":
         sys.exit(f"{name} 停在审批或提问框上，先看它的屏幕：team peek {name}")
     herdr("agent", "prompt", name, text)
     return st
+
+
+def _claude_send_now(name, before):
+    """Use Claude's chat:sendNow only for a newly queued message on the same busy pane."""
+    for delay in (0.08, 0.12, 0.2):
+        time.sleep(delay)
+        box = _input_box(_visible(name, 12)).strip()
+        if not re.fullmatch(r"[❯>]\s*Press up to edit queued messages", box, re.I):
+            continue
+        agent = _agent_info(name) or {}
+        if (agent.get("agent") != "claude" or agent.get("agent_status") != "working"
+                or not agent.get("interactive_ready") or not before.get("pane_id")
+                or agent.get("pane_id") != before["pane_id"]
+                or agent.get("state_change_seq") != before.get("state_change_seq")):
+            return False
+        try:
+            herdr("agent", "send-keys", name, "ctrl+x", "ctrl+s")
+        except HerdrError:
+            # The prompt was already submitted. Never resend or fall back to Esc.
+            return False
+        return True
+    return False
 
 
 def thread_say(tid, text):
@@ -2653,19 +2864,17 @@ def thread_say(tid, text):
         bmeta = _thread_meta(th)
     except (OSError, ValueError):
         pass
-    is_headless_hint = (
-        bmeta.get("kind") in HEADLESS_KINDS
-        or bmeta.get("runner") in HEADLESS_RUNNERS
-    )
+    stored_kind = _worker_kind(bmeta)
+    if stored_kind:
+        _require_kind(stored_kind, tid)
+    if stored_kind == "codex" and agy_worker.is_worker_alive(bmeta):
+        sys.exit(f"{tid} 旧版 Codex exec 仍在执行，请等本轮完成后续聊")
+    is_headless_hint = stored_kind in HEADLESS_KINDS
     live = _live_agents_safe() if is_headless_hint else live_agents()
     pane_name = _live_pane_name(tid, bmeta, live)
 
-    if is_headless_hint and not pane_name:
-        headless_kind = (
-            "pi"
-            if (bmeta.get("kind") == "pi" or bmeta.get("runner") == "pi-headless")
-            else "agy"
-        )
+    if is_headless_hint and (not pane_name or agy_worker.is_worker_alive(bmeta)):
+        headless_kind = stored_kind
         runner_name = f"{headless_kind}-headless"
         cwd = bmeta.get("cwd")
         if not cwd:
@@ -2677,6 +2886,15 @@ def thread_say(tid, text):
             if not os.path.isdir(cwd):
                 sys.exit(f"目录不存在：{cwd}")
         if agy_worker.is_worker_alive(bmeta):
+            if headless_kind == "agy":
+                state = agy_worker.read_worker_state(tid, THREADS_DIR) or {}
+                if state.get("steer_socket") and state.get("pid") == bmeta.get("worker_pid"):
+                    try:
+                        agy_acp.steer(state, bmeta.get("run_id"), _thread_followup(tid, text))
+                    except (OSError, ValueError) as exc:
+                        sys.exit(f"{tid} 未确认纠偏投递，请先 team peek {tid} 核对：{exc}")
+                    print(f"已向 {tid} 当前 AGY 会话提交纠偏（ACP，不重启）")
+                    return
             sys.exit(f"{tid} 正在执行中（pid={bmeta.get('worker_pid')}），请等本轮完成或 team close {tid} 取消")
 
         raw_level = bmeta.get("level") or DEFAULT_LEVEL
@@ -2703,7 +2921,6 @@ def thread_say(tid, text):
             can_resume = False
 
         followup = _thread_followup(tid, text)
-        fallback_prompt = _thread_first_prompt(tid, cfg, th or {"title": ""}, followup, note=RESUME_LOST_NOTE)
         started = now_sec()
         run_patch = {
             "run_state": "working",
@@ -2724,7 +2941,7 @@ def thread_say(tid, text):
             cfg=cfg,
             pane_cwd=pane_cwd,
             prompt_to_send=followup,
-            fallback_prompt=fallback_prompt,
+            fallback_prompt=followup,
             dispatch_text=followup,
             can_resume=can_resume,
             saved_sid=saved_sid,
@@ -2734,26 +2951,38 @@ def thread_say(tid, text):
         print(f"已投递给 {tid}（{runner_name} · pid={pid}）")
         return
 
+    if stored_kind == "codex" and not pane_name:
+        return thread_run(tid, kind="codex", prompt=text, _followup=True)
     if not pane_name:
         sys.exit(f"{tid} 没有在跑（先 team run {tid}）")
+    before = live[pane_name]
+    kind = _require_pane_kind(tid, before, stored_kind)
+    if kind == "codex":
+        return _dispatch_codex(tid, pane_name, before["pane_id"], bmeta.get("run_id"),
+                               _thread_followup(tid, text))
+    can_expedite = (
+        kind == "claude" and before.get("agent_status") == "working"
+        and not text.lstrip().startswith(("/", "!"))
+        and _input_box(_visible(pane_name, 12)).strip() in ("❯", ">")
+    )
     started = now_sec()  # 在投递之前采样，确保快速回复不会早于 turn_started 水位线
-    st = _say_pane(pane_name, text)
+    st = _say_pane(pane_name, text, tid=tid, expected=kind)
     try:  # 记录 super_to_thread、标为进行中并刷新隐藏 meta；未从 done 激活时看板时间和排序不动
-        kind = str(bmeta.get("kind") or (live.get(pane_name) or {}).get("agent") or "claude")
         level = str(bmeta.get("level") or DEFAULT_LEVEL)
         model = str(bmeta.get("model") or "")
         effort = str(bmeta.get("effort") or "")
         cwd = str(bmeta.get("cwd") or (live.get(pane_name) or {}).get("cwd") or "")
         machine = str(bmeta.get("machine") or LOCAL_MACHINE)
         sid = str(bmeta.get("session_id") or "")
-        turn_id = uuid.uuid4().hex[:12]
+        same_turn = st == "working" and bmeta.get("run_state") == "working" and bmeta.get("turn_id")
+        turn_id = same_turn or uuid.uuid4().hex[:12]
         msg_meta = _build_dispatch_msg_meta("say", kind, level, model, effort, cwd, machine, session_id=sid, resume=False)
         msg_meta["turn_id"] = turn_id
         _record_dispatch_and_update(
             tid,
             _thread_followup(tid, text),
             msg_meta,
-            meta_patch={
+            meta_patch={"last_active": started} if same_turn else {
                 "run_state": "working",
                 "turn_started": started,
                 "last_active": started,
@@ -2770,7 +2999,13 @@ def thread_say(tid, text):
         )
     except (OSError, ValueError):
         pass
-    print(f"已投递给 {tid}（它当时是 {st}）")
+    if st == "working" and kind == "claude":
+        if can_expedite and _claude_send_now(pane_name, before):
+            print(f"已投递给 {tid}，已请求 Claude 立即处理（Send Now）")
+        else:
+            print(f"已投递给 {tid}，由 Claude 处理队列，未确认即时纠偏")
+    else:
+        print(f"已投递给 {tid}（它当时是 {st}）")
 
 
 def thread_report(tid, kind, text):
@@ -2863,9 +3098,12 @@ def thread_close(tid):
     except (OSError, ValueError):
         th = None
     bmeta = _thread_meta(th)
-    stopped_agy = agy_worker.stop_worker(tid, bmeta, THREADS_DIR)
+    stopped_agy = bmeta.get("runner") != "codex-pty" and agy_worker.stop_worker(tid, bmeta, THREADS_DIR)
     pane_name = _live_pane_name(tid, bmeta, live) or tid
     agent = live.get(pane_name)
+    if agent and (pane_name == SUPER_AGENT_NAME or (bmeta.get("runner") == "codex-pty" and (
+            agent.get("agent") != "codex" or agent.get("pane_id") != bmeta.get("pane_id")))):
+        sys.exit(f"{tid} 窗口已变化，未关闭，请核对 team ls")
     captured = None
     if agent and th is not None:
         if not bmeta.get("session_id"):
@@ -2875,6 +3113,8 @@ def thread_close(tid):
         try:
             patch = {
                 "pane_id": None,
+                "codex_input": None,
+                "codex_first_input": None,
                 "worker_pid": None,
                 "worker_pid_token": None,
                 "run_id": None,
@@ -2892,10 +3132,11 @@ def thread_close(tid):
             update_board_thread(tid, patch)
         except (OSError, ValueError):
             pass
+    runner_label = str(bmeta.get("runner") or (f"{bmeta.get('kind')}-headless" if bmeta.get("kind") in HEADLESS_KINDS else "agy-headless"))
     if stopped_agy and closed_pane:
         print(f"已停止 {tid} 的后台进程并关闭 pane")
     elif stopped_agy:
-        print(f"已停止 {tid} 的 agy-headless 进程")
+        print(f"已停止 {tid} 的 {runner_label} 进程")
     elif closed_pane:
         print(f"已关闭 {tid} 的 pane")
     else:
@@ -2903,7 +3144,7 @@ def thread_close(tid):
 
 
 def open_threads():
-    """看板上仍在运行的 Thread（AGY 无头进程或 Claude PTY pane）：run_state 为 working / idle（旧的 open 算 working）；
+    """看板上仍在运行的 Thread（无头进程或 Claude/Codex PTY pane）：run_state 为 working / idle（旧的 open 算 working）；
     旧版派的（没有 run_state）看 pane_id 还在不在 meta 里。"""
     try:
         store = _read_board()
@@ -3035,6 +3276,19 @@ def _watch_one(rid, pane, rec, live, stale_min, started_at=None):
     if started_at and now_ts - started_at < WATCH_GRACE_SEC and pane not in live:
         return issues  # 刚起，pane 还没登记出来
     hot = rec.get("run_state") == "idle"  # 热窗：停着是在等人，关了也不用管
+    if rec.get("runner") == "codex-pty" and pane not in live:
+        # An external pane close has no agent-turn-complete notification.
+        # Reuse the normal watch snapshot and never retire a replacement pane.
+        meta = rec["meta"]
+        if not any(a.get("pane_id") == meta.get("pane_id") for a in live.values()):
+            sid = meta.get("session_id") or _unfinished_codex_session(meta, rec.get("cwd"))
+            def retire(current):
+                if current.get("run_id") != meta.get("run_id") or current.get("runner") != "codex-pty":
+                    return {}
+                return {"run_state": "ended", "pane_id": None, "run_id": None,
+                        "codex_input": None, "codex_first_input": None,
+                        "session_id": current.get("session_id") or sid}
+            update_board_thread(rid, retire, touch=False)
     if not pane:
         return [(f"{rid}：还没启动", None)]
     if pane not in live:
@@ -3135,6 +3389,9 @@ def peek(name, lines=None):
             else:
                 print(herdr("agent", "read", alt, "--source", "recent-unwrapped", "--lines", str(lines)))
             return
+        if bmeta.get("runner") == "codex-pty":
+            print(f"{tid} Codex 窗口已关闭，使用 team say 或 team run 续聊")
+            return
         print(agy_worker.format_peek_output(tid, THREADS_DIR, lines=lines, meta=bmeta))
         return
     if lines is None:
@@ -3181,7 +3438,7 @@ def ls():
         pid = meta.get("worker_pid") or wstate.get("pid") or "-"
         model = meta.get("model") or wstate.get("model") or ""
         cwd = meta.get("cwd") or wstate.get("cwd") or ""
-        runner_tag = "pi-p" if meta.get("runner") == "pi-headless" else "agy-p"
+        runner_tag = f"{_worker_kind(meta) or 'agy'}-p"
         agy_rows.append((tid, runner_tag, status, pid, model, cwd))
     for tid, runner_tag, status, pid, model, cwd in agy_rows:
         print(f"{tid:<14} {runner_tag:<7} {status:<8} {'pid=' + str(pid):<12} {model:<24} {cwd}")
@@ -3238,10 +3495,17 @@ def _read_prompt(a):
     return read_text(a.prompt) if a.prompt else None
 
 
-def _level_arg(p, default=None):
-    p.add_argument("--level", choices=[*LEVELS, *LEVEL_ALIASES], default=default,
+def _kind_arg(p, cfg):
+    choices = super_config.enabled_kinds(cfg)
+    p.add_argument("--kind", choices=choices, metavar=None if choices else "不可用",
+                   help=super_config.kind_summary(cfg))
+
+
+def _level_arg(p, cfg, default=None):
+    levels = LEVELS or super_config.DEFAULT_CONFIG["levels"]
+    p.add_argument("--level", choices=[*levels, *LEVEL_ALIASES], default=default,
                    help="deep（默认，复杂任务）/ fast（轻量）")
-    p.add_argument("--kind", choices=["agy", "claude", "pi"], default=None)
+    _kind_arg(p, cfg)
     p.add_argument("--model")
     p.add_argument("--effort")
 
@@ -3262,10 +3526,14 @@ def init_cmd(target_dir=None):
         print(f"  [create dir]  {d}/")
     for f in created_files:
         print(f"  [create file] {f}")
+    for f in res["updated_files"]:
+        print(f"  [update link] {f}")
     for d in skipped_dirs:
         print(f"  [skip dir]    {d}/")
     for f in skipped_files:
         print(f"  [skip file]   {f}")
+    for step in res["prompt_steps"]:
+        print(f"  {step}")
     print(
         f"完成：新建目录 {len(created_dirs)}，新建文件 {len(created_files)}，"
         f"跳过已有目录 {len(skipped_dirs)}，跳过已有文件 {len(skipped_files)}。"
@@ -3273,8 +3541,8 @@ def init_cmd(target_dir=None):
     return res
 
 
-def _add_super_up_args(p):
-    p.add_argument("--kind", choices=["agy", "claude", "pi"], default=None, help="Super 运行 CLI（agy / claude / pi）")
+def _add_super_up_args(p, cfg):
+    _kind_arg(p, cfg)
     p.add_argument("--model", default=None, help="Super 模型名")
     p.add_argument("--effort", default=None, help="Super 推理强度（传空字符串 \"\" 表示清除）")
     p.add_argument("--fresh", action="store_true", help="不续接上次的 Super 会话，直接新开")
@@ -3283,12 +3551,24 @@ def _add_super_up_args(p):
 
 
 def main():
-    ap = argparse.ArgumentParser(prog="team", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    cfg = super_config.load_config(SUPER)
+    if not isinstance(cfg.get("levels"), dict):
+        sys.stderr.write(f"配置错误：{LEVELS_ERROR}\n")
+    enabled = super_config.enabled_kinds(cfg)
+    job_help = (
+        "  team job <名字> <消息> [--cwd 目录] [--model 模型] [--effort 档位] [--schema JSON或文件] [--timeout 秒]\n"
+        "      用 agy 执行无头任务，默认模型取自 job_default_model，同名续聊。消息写成 @文件 从文件读。\n\n"
+        if "agy" in enabled else ""
+    )
+    description = super_config.kind_summary(cfg) + "\n\n" + __doc__.replace(
+        "{kinds}", "|".join(enabled) or "不可用"
+    ).replace("{job_help}", job_help)
+    ap = argparse.ArgumentParser(prog="team", description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True,
-                            metavar="{init,up,switch,run,say,report,close,ls,ask,job,peek,watch,down}")
+                            metavar="{init,up,switch,run,say,report,close,ls,ask," + ("job," if job_help else "") + "peek,watch,down}")
     ini = sub.add_parser(
         "init",
-        help="初始化 Workspace 目录、super.json、context/ 模板与 Super AGENTS.local.md 模板（不覆盖已有文件）",
+        help="初始化 Workspace 目录、super.json、context/ 模板与 Super 提示词 AGENTS.md（不覆盖已有文件）",
     )
     ini.add_argument(
         "dir",
@@ -3297,20 +3577,22 @@ def main():
         help="目标 Workspace 目录（默认 $SUPER_HOME / $SUPER_DIR / ~/super）",
     )
     upp = sub.add_parser("up")
-    _add_super_up_args(upp)
+    _add_super_up_args(upp, cfg)
     sw = sub.add_parser("switch", help="切换 Super 的 CLI/模型/effort（等价于 team up --replace）")
-    _add_super_up_args(sw)
+    _add_super_up_args(sw, cfg)
     rn = sub.add_parser("run")
     rn.add_argument("tid")
     rn.add_argument("--cwd")
     rn.add_argument("--machine")
-    _level_arg(rn)
+    _level_arg(rn, cfg)
     rn.add_argument("--prompt")
     rn.add_argument("--prompt-file")
     rn.add_argument("--stdin", action="store_true")
     rn.add_argument("--replace", action="store_true")
     rn.add_argument("--fresh", action="store_true", help="强制开启全新会话（不续接旧 session_id）")
-    sy = sub.add_parser("say"); sy.add_argument("tid"); sy.add_argument("text", nargs="?")
+    say_help = "空闲时续聊，执行中不自动重启。" + "".join(super_config.SAY_WHILE_BUSY[k] for k in enabled)
+    sy = sub.add_parser("say", description=say_help)
+    sy.add_argument("tid"); sy.add_argument("text", nargs="?")
     sy.add_argument("--stdin", action="store_true")
     rp = sub.add_parser("report"); rp.add_argument("tid"); rp.add_argument("kind"); rp.add_argument("text")
     cl = sub.add_parser("close"); cl.add_argument("tids", nargs="+")
@@ -3320,14 +3602,15 @@ def main():
     ak.add_argument("text")
     ak.add_argument("--timeout", type=int)
     ak.add_argument("--no-read", action="store_true")
-    jb = sub.add_parser("job")
-    jb.add_argument("name")
-    jb.add_argument("text")
-    jb.add_argument("--cwd")
-    jb.add_argument("--model")
-    jb.add_argument("--effort")
-    jb.add_argument("--schema")
-    jb.add_argument("--timeout", type=int, default=0)
+    if job_help:
+        jb = sub.add_parser("job")
+        jb.add_argument("name")
+        jb.add_argument("text")
+        jb.add_argument("--cwd")
+        jb.add_argument("--model")
+        jb.add_argument("--effort")
+        jb.add_argument("--schema")
+        jb.add_argument("--timeout", type=int, default=0)
     ad = sub.add_parser("_adopt", help=argparse.SUPPRESS); ad.add_argument("pane")
     ad.add_argument("legacy", nargs="?", help=argparse.SUPPRESS)  # 旧版 team up 传的 kind
     pk = sub.add_parser("peek"); pk.add_argument("name"); pk.add_argument("--lines", type=int, default=None)

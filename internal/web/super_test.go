@@ -562,6 +562,36 @@ func TestSuperBundlesShareCoreRendererAndStyles(t *testing.T) {
 	}
 }
 
+func TestSuperMermaidFrameIsLocalAndSandboxed(t *testing.T) {
+	env := newSuperTestEnv(t, func(cfg *Config) { cfg.BasePath = "/_super" })
+	url := testOrigin + "/_super/assets/mermaid-frame"
+	req := httptest.NewRequest(http.MethodGet, url, nil)
+	req.AddCookie(env.cookie)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	env.srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("Mermaid frame status=%d, encoding=%q", rec.Code, rec.Header().Get("Content-Encoding"))
+	}
+	csp := rec.Header().Get("Content-Security-Policy")
+	for _, directive := range []string{"sandbox allow-scripts", "default-src 'none'", "frame-ancestors 'self'", "script-src 'sha256-"} {
+		if !strings.Contains(csp, directive) {
+			t.Errorf("Mermaid frame CSP missing %q: %s", directive, csp)
+		}
+	}
+	if strings.Count(csp, "'sha256-") != 2 || rec.Header().Get("X-Frame-Options") != "SAMEORIGIN" {
+		t.Fatalf("unexpected Mermaid frame policy: %v", rec.Header())
+	}
+	check := httptest.NewRequest(http.MethodGet, url, nil)
+	check.AddCookie(env.cookie)
+	check.Header.Set("If-None-Match", rec.Header().Get("ETag"))
+	rec = httptest.NewRecorder()
+	env.srv.ServeHTTP(rec, check)
+	if rec.Code != http.StatusNotModified {
+		t.Fatalf("cached frame status=%d", rec.Code)
+	}
+}
+
 func TestSuperPageRefusesFraming(t *testing.T) {
 	env := newSuperTestEnv(t)
 	for _, tc := range []struct {
@@ -1470,4 +1500,40 @@ func TestNewSuperTestEnvDisablesDeliveryByDefault(t *testing.T) {
 		b, err := os.ReadFile(markerAllowed)
 		return err == nil && strings.TrimSpace(string(b)) == "t001/m-001"
 	})
+}
+
+func TestKindsReloadAndSavedSession(t *testing.T) {
+	cfg := Config{SuperHome: t.TempDir()}
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(cfg.SuperHome, path), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("super.json", `{"super":{"kind":"codex"},"disabled_kinds":[" AGY ","claude"]}`)
+	if kinds := cfg.PublicConfig().EnabledKinds; !reflect.DeepEqual(kinds, []string{"codex"}) {
+		t.Fatal(kinds)
+	}
+	if p := readSuperProfileSummary(cfg); p.Kind != "codex" || p.Disabled {
+		t.Fatal(p)
+	}
+	write("super.json", `{"super":{"kind":"codex"},"disabled_kinds":["codex"]}`)
+	if p := readSuperProfileSummary(cfg); p.Kind != "" || !p.Disabled {
+		t.Fatal(p)
+	}
+	if err := os.Mkdir(filepath.Join(cfg.SuperHome, "state"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write("state/super-session.json", `{"kind":"codex","model":"gpt-test"}`)
+	if p := readSuperProfileSummary(cfg); p.Kind != "codex" || !p.Disabled || p.Model != "gpt-test" {
+		t.Fatal(p)
+	}
+	write("super.json", `{"disabled_kinds":"agy"}`)
+	if kinds := cfg.PublicConfig().EnabledKinds; len(kinds) != 0 {
+		t.Fatal(kinds)
+	}
+	write("super.json", `{"disabled_kinds":[]}`)
+	if kinds := cfg.PublicConfig().EnabledKinds; len(kinds) != 3 {
+		t.Fatal(kinds)
+	}
 }

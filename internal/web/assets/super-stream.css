@@ -772,6 +772,28 @@
 }
 .sv-md hr { height: 1px; margin: 1em 0; border: 0; background: var(--sv-hairline-2); }
 .sv-code { position: relative; margin: .5em 0 .8em; }
+.sv-mermaid { min-width: 0; max-width: 100%; }
+.sv-mermaid > .sv-code[hidden] { display: none; }
+.sv-mermaid-viewport {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  margin: .5em 0 .8em;
+  padding: 8px;
+  border: 1px solid var(--sv-hairline);
+  border-radius: 9px;
+}
+.sv-mermaid-viewport img { display: block; max-width: 100%; height: auto; margin-inline: auto; }
+.sv-mermaid-renderer {
+  position: fixed;
+  left: -2000px;
+  top: 0;
+  width: 1200px;
+  height: 900px;
+  border: 0;
+  opacity: 0;
+  pointer-events: none;
+}
 .sv-code pre {
   margin: 0;
   padding: 11px 13px;

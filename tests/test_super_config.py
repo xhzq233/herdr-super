@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -157,37 +159,29 @@ class TestSuperConfig(unittest.TestCase):
         self.assertEqual(super_config.agy_home(), os.path.join(self.tmp.name, "agy"))
         self.assertEqual(super_config.claude_home(), os.path.join(self.tmp.name, "claude"))
 
-    def test_prepare_role_dir_two_layer_and_override(self):
-        eng = os.path.join(self.tmp.name, "engine")
-        ws = os.path.join(self.tmp.name, "ws")
-        os.makedirs(os.path.join(eng, "roles", "super"), exist_ok=True)
-        with open(os.path.join(eng, "roles", "super", "AGENTS.md"), "w", encoding="utf-8") as fh:
-            fh.write("# Engine Super\nBase rule.\n")
+    def test_super_prompt_refreshes_base_and_private_rules_without_duplication(self):
+        eng = Path(self.tmp.name) / "engine"
+        ws = Path(self.tmp.name) / "ws"
+        base = eng / "templates/super/AGENTS.md"
+        base.parent.mkdir(parents=True)
+        base.write_text("# Engine Super\n")
+        link = Path(super_config.ensure_super_prompt(str(ws), str(eng)))
+        self.assertEqual(link, ws / "AGENTS.md")
+        self.assertEqual(os.readlink(link), "jobs/rendered/AGENTS.md")
+        self.assertEqual(link.read_text(), "# Engine Super\n")
+        self.assertEqual(stat.S_IMODE(link.stat().st_mode), 0o600)
 
-        # 1) Engine only
-        out_dir = super_config.prepare_role_dir("super", super_home=ws, engine_dir=eng)
-        self.assertTrue(out_dir.endswith(os.path.join("jobs", "rendered", "roles", "super")))
-        with open(os.path.join(out_dir, "AGENTS.md"), encoding="utf-8") as fh:
-            self.assertEqual(fh.read(), "# Engine Super\nBase rule.\n")
-
-        # 2) Engine + workspace AGENTS.local.md
-        os.makedirs(os.path.join(ws, "roles", "super"), exist_ok=True)
-        with open(os.path.join(ws, "roles", "super", "AGENTS.local.md"), "w", encoding="utf-8") as fh:
-            fh.write("## Local Addon\nCustom rule.\n")
-        out_dir2 = super_config.prepare_role_dir("super", super_home=ws, engine_dir=eng)
-        self.assertEqual(out_dir2, out_dir)
-        with open(os.path.join(out_dir2, "AGENTS.md"), encoding="utf-8") as fh:
-            self.assertEqual(fh.read(), "# Engine Super\nBase rule.\n\n## Local Addon\nCustom rule.\n")
-
-        # 3) Workspace AGENTS.md overrides engine + still appends AGENTS.local.md
-        with open(os.path.join(ws, "roles", "super", "AGENTS.md"), "w", encoding="utf-8") as fh:
-            fh.write("# Workspace Override\n")
-        super_config.prepare_role_dir("super", super_home=ws, engine_dir=eng)
-        with open(os.path.join(out_dir2, "AGENTS.md"), encoding="utf-8") as fh:
-            self.assertEqual(fh.read(), "# Workspace Override\n\n## Local Addon\nCustom rule.\n")
-
-        with self.assertRaises(ValueError):
-            super_config.prepare_role_dir("../evil", super_home=ws, engine_dir=eng)
+        local = ws / "AGENTS.local.md"
+        local.write_text("# Local rule\n")
+        base.write_text("# Updated base\n")
+        for _ in range(2):
+            super_config.ensure_super_prompt(str(ws), str(eng))
+            self.assertEqual(link.read_text(), "# Updated base\n\n# Local rule\n")
+        local.unlink()
+        local.symlink_to("AGENTS.md")
+        for _ in range(2):
+            super_config.ensure_super_prompt(str(ws), str(eng))
+            self.assertEqual(link.read_text(), "# Updated base\n")
 
     def test_resolve_context_files_defaults_custom_and_opt_out(self):
         ws = os.path.join(self.tmp.name, "ctx-ws")
@@ -256,15 +250,14 @@ class TestSuperConfig(unittest.TestCase):
             json.dump({"context_files": []}, fh)
         self.assertEqual(super_config.resolve_context_files(ws), [])
 
-    def test_prepare_role_dir_injects_context_files_when_present(self):
+    def test_render_super_prompt_injects_context_files_when_present(self):
         eng = os.path.join(self.tmp.name, "engine")
         ws = os.path.join(self.tmp.name, "ws-ctx")
-        os.makedirs(os.path.join(eng, "roles", "super"), exist_ok=True)
-        os.makedirs(os.path.join(ws, "roles", "super"), exist_ok=True)
+        os.makedirs(os.path.join(eng, "templates", "super"), exist_ok=True)
         os.makedirs(os.path.join(ws, "context", "projects"), exist_ok=True)
-        with open(os.path.join(eng, "roles", "super", "AGENTS.md"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(eng, "templates", "super", "AGENTS.md"), "w", encoding="utf-8") as fh:
             fh.write("# Engine Super\nBase rule.\n")
-        with open(os.path.join(ws, "roles", "super", "AGENTS.local.md"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(ws, "AGENTS.local.md"), "w", encoding="utf-8") as fh:
             fh.write("## Local Addon\nPrivate rule.\n")
 
         p_readme = os.path.join(ws, "context", "README.md")
@@ -274,8 +267,8 @@ class TestSuperConfig(unittest.TestCase):
         with open(p_projects, "w", encoding="utf-8") as fh:
             fh.write("# Projects\n")
 
-        out_dir = super_config.prepare_role_dir("super", super_home=ws, engine_dir=eng)
-        with open(os.path.join(out_dir, "AGENTS.md"), encoding="utf-8") as fh:
+        out_file = super_config.render_super_prompt(super_home=ws, engine_dir=eng)
+        with open(out_file, encoding="utf-8") as fh:
             rendered = fh.read()
         expected = (
             "# Engine Super\nBase rule.\n\n"
@@ -288,8 +281,8 @@ class TestSuperConfig(unittest.TestCase):
         self.assertEqual(rendered, expected)
 
         # Opt-out via cfg={"context_files": []} omits the section cleanly
-        super_config.prepare_role_dir("super", super_home=ws, engine_dir=eng, cfg={"context_files": []})
-        with open(os.path.join(out_dir, "AGENTS.md"), encoding="utf-8") as fh:
+        super_config.render_super_prompt(super_home=ws, engine_dir=eng, cfg={"context_files": []})
+        with open(out_file, encoding="utf-8") as fh:
             rendered_opt_out = fh.read()
         self.assertEqual(rendered_opt_out, "# Engine Super\nBase rule.\n\n## Local Addon\nPrivate rule.\n")
         self.assertNotIn("Workspace Context 入口", rendered_opt_out)
@@ -303,22 +296,33 @@ class TestSuperConfig(unittest.TestCase):
 
         expected_files = [
             ".gitignore",
+            "AGENTS.local.md",
             "context/README.md",
             "context/infra/README.md",
             "context/projects/README.md",
-            "roles/super/AGENTS.local.md",
             "super.json",
+            "AGENTS.md",
         ]
         self.assertEqual(res1["created_files"], expected_files)
+        self.assertFalse(os.path.exists(os.path.join(ws, "roles")))
+        prompt_link = os.path.join(ws, "AGENTS.md")
+        self.assertTrue(os.path.islink(prompt_link))
+        self.assertEqual(os.readlink(prompt_link), os.path.join("jobs", "rendered", "AGENTS.md"))
+        with open(os.path.join(ws, "AGENTS.md"), encoding="utf-8") as fh:
+            prompt = fh.read()
+        self.assertIn("## Workspace Context 入口", prompt)
+        self.assertIn(f"- `{os.path.join(os.path.abspath(ws), 'context', 'infra', 'README.md')}`", prompt)
         self.assertEqual(res1["skipped_files"], [])
 
         for rel_dir in super_config.WORKSPACE_DIRS:
             self.assertTrue(os.path.isdir(os.path.join(ws, rel_dir)), rel_dir)
         for rel_file in expected_files:
+            if rel_file == "AGENTS.md":
+                continue  # symlink -> jobs/rendered/AGENTS.md
             dst = os.path.join(ws, rel_file)
             self.assertTrue(os.path.isfile(dst), rel_file)
             mode = stat.S_IMODE(os.stat(dst).st_mode)
-            want_mode = 0o600 if rel_file == "super.json" else 0o644
+            want_mode = 0o600 if rel_file in ("super.json", "AGENTS.local.md") else 0o644
             self.assertEqual(mode, want_mode, f"{rel_file}: got {oct(mode)}, want {oct(want_mode)}")
 
         # Modify user files, verify second run is idempotent and preserves edits
@@ -341,13 +345,13 @@ class TestSuperConfig(unittest.TestCase):
 
         # Partial workspace preserves existing files and fills only missing ones
         partial = os.path.join(self.tmp.name, "partial-ws")
-        os.makedirs(os.path.join(partial, "roles", "super"), exist_ok=True)
-        user_local = os.path.join(partial, "roles", "super", "AGENTS.local.md")
+        os.makedirs(partial, exist_ok=True)
+        user_local = os.path.join(partial, "AGENTS.md")
         with open(user_local, "w", encoding="utf-8") as fh:
             fh.write("# Keep My Private Rules\n")
         res3 = super_config.init_workspace(partial, engine_dir=REPO_ROOT)
-        self.assertIn("roles/super/AGENTS.local.md", res3["skipped_files"])
-        self.assertNotIn("roles/super/AGENTS.local.md", res3["created_files"])
+        self.assertIn("AGENTS.md", res3["skipped_files"])
+        self.assertNotIn("AGENTS.md", res3["created_files"])
         self.assertIn("super.json", res3["created_files"])
         self.assertIn("context/README.md", res3["created_files"])
         with open(user_local, encoding="utf-8") as fh:
@@ -408,27 +412,22 @@ class TestSuperConfig(unittest.TestCase):
         self.assertTrue(cmd_default.startswith("SUPER_HOOK_ROLE=super "))
         self.assertNotIn("SUPER_HOME=", cmd_default)
 
-    def test_prepare_role_dir_writes_agy_hooks_only_for_super_and_emits_valid_json(self):
-        import subprocess
-
-        eng = os.path.join(self.tmp.name, "engine")
+    def test_agy_super_hooks_merge_only_when_requested(self):
         ws = os.path.join(self.tmp.name, "ws-hooks")
-        for role in ("super", "worker"):
-            os.makedirs(os.path.join(eng, "roles", role), exist_ok=True)
-            with open(os.path.join(eng, "roles", role, "AGENTS.md"), "w", encoding="utf-8") as fh:
-                fh.write(f"# Engine {role}\n")
+        super_config.ensure_super_prompt(ws)
+        self.assertFalse(os.path.exists(os.path.join(ws, ".agents", "hooks.json")))
 
-        super_dir = super_config.prepare_role_dir("super", super_home=ws, engine_dir=eng)
-        worker_dir = super_config.prepare_role_dir("worker", super_home=ws, engine_dir=eng)
-
-        super_hooks = os.path.join(super_dir, ".agents", "hooks.json")
-        worker_hooks = os.path.join(worker_dir, ".agents", "hooks.json")
-        self.assertTrue(os.path.isfile(super_hooks))
-        self.assertFalse(os.path.exists(worker_hooks))
+        # AGY Super hooks live in $SUPER_HOME/.agents/hooks.json and merge with existing entries
+        super_hooks = os.path.join(ws, ".agents", "hooks.json")
+        os.makedirs(os.path.dirname(super_hooks), exist_ok=True)
+        with open(super_hooks, "w", encoding="utf-8") as fh:
+            json.dump({"user-hook": {"PostToolUse": []}}, fh)
+        self.assertEqual(super_config.prepare_agy_super_hooks(super_home=ws), super_hooks)
         self.assertEqual(stat.S_IMODE(os.stat(super_hooks).st_mode), 0o600)
 
         with open(super_hooks, encoding="utf-8") as fh:
             data = json.load(fh)
+        self.assertEqual(data["user-hook"], {"PostToolUse": []})
         rules = data["super-no-ask-question"]["PreToolUse"]
         self.assertEqual(len(rules), 1)
         self.assertEqual(rules[0]["matcher"], "ask_question")
@@ -615,31 +614,234 @@ class TestSuperConfig(unittest.TestCase):
         )
         self.assertEqual(got_explicit.get("HERDR_SOCKET_PATH"), explicit_sock)
 
-    def test_prepare_role_dir_ignores_symlink_pointing_to_rendered_output(self):
-        eng = os.path.join(self.tmp.name, "engine")
-        ws = os.path.join(self.tmp.name, "ws")
-        os.makedirs(os.path.join(eng, "roles", "super"), exist_ok=True)
-        os.makedirs(os.path.join(ws, "roles", "super"), exist_ok=True)
-        with open(os.path.join(eng, "roles", "super", "AGENTS.md"), "w", encoding="utf-8") as fh:
-            fh.write("# Engine Super\n")
-        with open(os.path.join(ws, "roles", "super", "AGENTS.local.md"), "w", encoding="utf-8") as fh:
-            fh.write("## Local Rule\n")
+    def test_init_adopts_legacy_local_before_templates_and_preserves_root_edits(self):
+        ws = Path(self.tmp.name) / "legacy"
+        legacy = ws / "roles/super/AGENTS.local.md"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text("PRIVATE LEGACY RULE")
+        old_base = legacy.with_name("AGENTS.md")
+        old_base.write_text("OBSOLETE OVERRIDE")
+        local = ws / "AGENTS.local.md"
+        link = ws / "AGENTS.md"
+        link.symlink_to("jobs/rendered/roles/super/AGENTS.md")
+        super_config.init_workspace(str(ws))
+        self.assertFalse(legacy.exists())
+        self.assertEqual(old_base.read_text(), "OBSOLETE OVERRIDE")
+        self.assertEqual(local.read_text(), "PRIVATE LEGACY RULE")
+        self.assertEqual(link.read_text().count("PRIVATE LEGACY RULE"), 1)
+        self.assertNotIn("OBSOLETE OVERRIDE", link.read_text())
+        local.write_text("NEW PRIVATE RULE")
+        legacy.write_text("SHADOWED")
+        super_config.init_workspace(str(ws))
+        self.assertEqual(legacy.read_text(), "SHADOWED")
+        self.assertIn("NEW PRIVATE RULE", link.read_text())
+        self.assertNotIn("SHADOWED", link.read_text())
 
-        out_dir = super_config.prepare_role_dir("super", super_home=ws, engine_dir=eng)
-        out_file = os.path.join(out_dir, "AGENTS.md")
-        os.symlink(out_file, os.path.join(ws, "roles", "super", "AGENTS.md"))
+    def test_launch_preserves_relative_legacy_local_symlink(self):
+        ws = Path(self.tmp.name) / "legacy"
+        legacy = ws / "roles/super/AGENTS.local.md"
+        legacy.parent.mkdir(parents=True)
+        (ws / "private.md").write_text("RELATIVE PRIVATE RULE")
+        legacy.symlink_to("../../private.md")
+        link = Path(super_config.ensure_super_prompt(str(ws)))
+        self.assertTrue(legacy.is_symlink())
+        self.assertEqual((ws / "AGENTS.local.md").resolve(), ws / "private.md")
+        self.assertIn("RELATIVE PRIVATE RULE", link.read_text())
 
-        # Re-rendering must not self-override or duplicate AGENTS.local.md.
-        super_config.prepare_role_dir("super", super_home=ws, engine_dir=eng)
-        super_config.prepare_role_dir("super", super_home=ws, engine_dir=eng)
-        with open(out_file, encoding="utf-8") as fh:
-            self.assertEqual(fh.read(), "# Engine Super\n\n## Local Rule\n")
+    def test_launch_copies_hard_linked_rules_to_private_inode(self):
+        ws = Path(self.tmp.name) / "open-workspace"
+        legacy = ws / "roles/super/AGENTS.local.md"
+        legacy.parent.mkdir(parents=True)
+        ws.chmod(0o755)
+        legacy.parent.chmod(0o700)
+        legacy.write_bytes(b"private rule\r\n")
+        legacy.chmod(0o644)
+        other = Path(self.tmp.name) / "other"
+        os.link(legacy, other)
+        local = ws / "AGENTS.local.md"
+        entry = Path(super_config.ensure_super_prompt(str(ws)))
+        self.assertTrue(legacy.samefile(other))
+        self.assertEqual(legacy.stat().st_nlink, 2)
+        self.assertFalse(local.is_symlink())
+        self.assertFalse(local.samefile(other))
+        self.assertEqual(local.read_bytes(), other.read_bytes())
+        self.assertEqual(stat.S_IMODE(local.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(entry.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(other.stat().st_mode), 0o644)
+        local.write_text("workspace edit")
+        super_config.ensure_super_prompt(str(ws))
+        self.assertIn("workspace edit", entry.read_text())
+        self.assertNotIn("private rule", entry.read_text())
+        self.assertEqual(other.read_bytes(), b"private rule\r\n")
 
-    def test_save_super_runtime_config_supports_pi(self):
-        ws = os.path.join(self.tmp.name, "ws-pi")
+    def test_legacy_migration_rolls_back_only_unmodified_hard_link_copies(self):
+        migrate = Path(REPO_ROOT) / "scripts/migrate-from-legacy.sh"
+        for change in ("none", "edit", "replace", "chmod", "source"):
+            with self.subTest(change=change):
+                root = Path(self.tmp.name) / change
+                ws = root / "ws"
+                legacy = ws / "roles/super/AGENTS.local.md"
+                legacy.parent.mkdir(parents=True)
+                legacy.parent.chmod(0o700)
+                ws.chmod(0o755)
+                legacy.write_text("LEGACY HARD LINK")
+                legacy.chmod(0o644)
+                other = root / "other"
+                os.link(legacy, other)
+                original = other.stat()
+                local = ws / "AGENTS.local.md"
+                args = [migrate, "--legacy-home", ws, "--service", "none"]
+                for mode in ("--dry-run", "--apply"):
+                    out = subprocess.check_output([*args, mode], text=True, stderr=subprocess.STDOUT)
+                    self.assertIn(f"Copy {legacy} -> {local} (0600, preserve hard links)", out)
+                    self.assertEqual(local.exists(), mode == "--apply")
+                    self.assertTrue(legacy.samefile(other))
+                    self.assertEqual(legacy.stat().st_ino, original.st_ino)
+                    self.assertEqual(legacy.stat().st_nlink, 2)
+                self.assertFalse(local.samefile(other))
+                self.assertEqual(stat.S_IMODE(local.stat().st_mode), 0o600)
+                self.assertEqual((ws / "AGENTS.md").read_text().count("LEGACY HARD LINK"), 1)
+                if change == "edit":
+                    local.write_text("LOCAL EDIT")
+                elif change == "replace":
+                    replacement = root / "replacement"
+                    replacement.write_bytes(local.read_bytes())
+                    replacement.chmod(0o600)
+                    replacement.replace(local)
+                elif change == "chmod":
+                    local.chmod(0o400)
+                elif change == "source":
+                    other.write_text("SOURCE EDIT")
+                backup = next(ws.glob(".migration-backup-*"))
+                subprocess.check_output([migrate, "--rollback", backup])
+                self.assertTrue(legacy.samefile(other))
+                self.assertEqual(legacy.stat().st_ino, original.st_ino)
+                self.assertEqual(legacy.stat().st_nlink, 2)
+                self.assertEqual(stat.S_IMODE(legacy.stat().st_mode), 0o644)
+                self.assertEqual(legacy.read_text(), "SOURCE EDIT" if change == "source" else "LEGACY HARD LINK")
+                if change in ("none", "source"):
+                    self.assertFalse(os.path.lexists(local))
+                else:
+                    self.assertEqual(local.read_text(), "LOCAL EDIT" if change == "edit" else "LEGACY HARD LINK")
+                    self.assertEqual(stat.S_IMODE(local.stat().st_mode), 0o400 if change == "chmod" else 0o600)
+
+    def test_shared_legacy_links_survive_launch_migration_and_rollback(self):
+        root = Path(self.tmp.name)
+        shared = root / "shared"
+        source = shared / "super/AGENTS.local.md"
+        source.parent.mkdir(parents=True)
+        source.write_text("SHARED RULE")
+        source.chmod(0o644)
+        inode = source.stat().st_ino
+        migrate = Path(REPO_ROOT) / "scripts/migrate-from-legacy.sh"
+        for level, target in (("roles", shared), ("roles/super", source.parent),
+                              ("roles/super/AGENTS.local.md", source)):
+            with self.subTest(level=level):
+                ws = root / level.replace("/", "-")
+                linked_path = ws / level
+                linked_path.parent.mkdir(parents=True)
+                linked_path.symlink_to(os.path.relpath(target, linked_path.parent))
+                local = ws / "AGENTS.local.md"
+                args = [migrate, "--legacy-home", ws, "--service", "none"]
+                for mode in ("--dry-run", "--apply"):
+                    out = subprocess.check_output([*args, mode], text=True, stderr=subprocess.STDOUT)
+                    self.assertIn(f"Link {local} -> roles/super/AGENTS.local.md", out)
+                    self.assertNotIn("Move ", out)
+                    self.assertEqual(os.path.lexists(local), mode == "--apply")
+                self.assertTrue(local.samefile(source))
+                self.assertIn("SHARED RULE", (ws / "AGENTS.md").read_text())
+                subprocess.check_output([migrate, "--rollback", next(ws.glob(".migration-backup-*"))])
+                self.assertFalse(os.path.lexists(local))
+                self.assertEqual(os.readlink(linked_path), os.path.relpath(target, linked_path.parent))
+                entry = Path(super_config.ensure_super_prompt(str(ws)))
+                self.assertIn("SHARED RULE", entry.read_text())
+                self.assertEqual(source.stat().st_ino, inode)
+                self.assertEqual(stat.S_IMODE(source.stat().st_mode), 0o644)
+                self.assertEqual(source.read_text(), "SHARED RULE")
+
+    def test_install_preview_and_apply_distinguish_custom_and_generated_links(self):
+        install = Path(REPO_ROOT) / "scripts/install.sh"
+        for target, managed in (("private.md", False), ("missing.md", False),
+                                ("jobs/rendered/roles/super/AGENTS.md", True)):
+            with self.subTest(target=target):
+                ws = Path(self.tmp.name) / target.replace("/", "-")
+                legacy = ws / "roles/super/AGENTS.local.md"
+                legacy.parent.mkdir(parents=True)
+                legacy.write_text("PRIVATE LOCAL")
+                local = ws / "AGENTS.local.md"
+                link = ws / "AGENTS.md"
+                (ws / "private.md").write_text("HANDWRITTEN")
+                link.symlink_to(target)
+                args = [install, "--service", "none", "--no-link-bin", "--super-home", ws]
+                expected = (f"Update link {link} -> jobs/rendered/AGENTS.md" if managed
+                            else f"Preserve existing {link} (user override)")
+                for flags in (["--dry-run"], []):
+                    out = subprocess.check_output([*args, *flags], text=True, stderr=subprocess.STDOUT)
+                    self.assertIn(expected, out)
+                    self.assertIn(f"Move {legacy} -> {local} (0600)", out)
+                    self.assertEqual(legacy.exists(), bool(flags))
+                    self.assertEqual(local.exists(), not flags)
+                    if flags:
+                        self.assertEqual(os.readlink(link), target)
+                self.assertEqual(stat.S_IMODE(local.stat().st_mode), 0o600)
+                super_config.ensure_super_prompt(str(ws))
+                self.assertEqual(os.readlink(link), "jobs/rendered/AGENTS.md" if managed else target)
+                self.assertIn("PRIVATE LOCAL", (ws / "jobs/rendered/AGENTS.md").read_text())
+                if target == "private.md":
+                    self.assertEqual(link.read_text(), "HANDWRITTEN")
+
+    def test_install_and_legacy_migration_preserve_manual_prompt(self):
+        ws = Path(self.tmp.name) / "old workspace"
+        scripts = Path(REPO_ROOT) / "scripts"
+        legacy = ws / "roles/super/AGENTS.local.md"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text("LEGACY PRIVATE RULE")
+        manual = ws / "AGENTS.md"
+        manual.write_text("Hand-written prompt")
+        local = ws / "AGENTS.local.md"
+        rendered = ws / "jobs/rendered/AGENTS.md"
+        rendered.parent.mkdir(parents=True)
+        rendered.write_text("Old render")
+        migrate = [scripts / "migrate-from-legacy.sh", "--service", "none", "--legacy-home", ws]
+        install = [scripts / "install.sh", "--service", "none", "--no-link-bin", "--super-home", ws]
+
+        def run(*args):
+            proc = subprocess.run(args, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        run(*install, "--dry-run")
+        run(*migrate)
+        self.assertFalse(local.exists())
+        self.assertEqual(rendered.read_text(), "Old render")
+        run(*migrate, "--apply")
+        self.assertEqual(manual.read_text(), "Hand-written prompt")
+        self.assertIn("LEGACY PRIVATE RULE", rendered.read_text())
+        run(migrate[0], "--rollback", next(ws.glob(".migration-backup-*")))
+        self.assertEqual(rendered.read_text(), "Old render")
+        self.assertFalse(local.exists())
+        self.assertEqual(legacy.read_text(), "LEGACY PRIVATE RULE")
+        run(*install)
+        self.assertEqual(manual.read_text(), "Hand-written prompt")
+        self.assertEqual(local.read_text(), "LEGACY PRIVATE RULE")
+        self.assertIn("LEGACY PRIVATE RULE", rendered.read_text())
+
+    def test_kind_policy_and_runtime_repair(self):
+        ws = self.tmp.name
+        for invalid in (None, "codex", ["typo"], [3]):
+            self.assertEqual(super_config.enabled_kinds({"disabled_kinds": invalid}), ())
+        with open(os.path.join(ws, "super.json"), "w") as f:
+            json.dump({"disabled_kinds": [" AGY ", "agy"], "super": {"kind": "agy"}}, f)
+        with self.assertRaises(ValueError):
+            super_config.save_super_runtime_config("agy", "model", super_home=ws)
+        saved = super_config.save_super_runtime_config("codex", "model", super_home=ws)
+        self.assertEqual(super_config.enabled_kinds(saved), ("claude", "codex"))
+        self.assertEqual(saved["super"]["kind"], "codex")
+
+    def test_save_super_runtime_config_supports_codex(self):
+        ws = os.path.join(self.tmp.name, "ws-codex")
         os.makedirs(ws, exist_ok=True)
-        res = super_config.save_super_runtime_config("pi", "provider/fast-model", "low", super_home=ws)
-        self.assertEqual(res["super"]["kind"], "pi")
+        res = super_config.save_super_runtime_config("codex", "provider/fast-model", "low", super_home=ws)
+        self.assertEqual(res["super"]["kind"], "codex")
         self.assertEqual(res["super"]["model"], "provider/fast-model")
         self.assertEqual(res["super"]["effort"], "low")
 

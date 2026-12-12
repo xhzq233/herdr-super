@@ -47,11 +47,11 @@ Usage: scripts/cutover-v2.sh [options]
 
 Atomically cut over a herdr-super workspace ($SUPER_HOME) from v1 embedded
 `state/threads.json` messages to v2 split `threads/<tid>.d/messages.json`
-storage, re-render role prompts, and verify health, with one-command rollback.
+storage, re-render the Super prompt, and verify health, with one-command rollback.
 
 Modes (mutually exclusive; default is --dry-run):
   --dry-run                Preview all steps without modifying any file or service (default)
-  --apply                  Execute backup, v2 migration, role re-render, and health checks
+  --apply                  Execute backup, v2 migration, Super prompt rendering, and health checks
   --rollback <backup_dir>  Restore state/, jobs/rendered/, and remove newly created messages.json
 
 Options:
@@ -415,20 +415,6 @@ raise SystemExit(1)
 PY
 }
 
-render_roles() {
-  "${PYTHON_BIN}" - "${ENGINE_DIR}" "${SUPER_HOME_DIR}" <<'PY'
-import os, sys
-
-engine_dir, super_home = sys.argv[1:3]
-sys.path.insert(0, engine_dir)
-from lib import super_config
-
-for role in ("super",):
-    out_dir = super_config.prepare_role_dir(role, super_home=super_home, engine_dir=engine_dir)
-    print(f"[cutover] Rendered role '{role}' -> {os.path.join(out_dir, 'AGENTS.md')}")
-PY
-}
-
 create_backup() {
   local backup_dir="$1"
   local ts="$2"
@@ -666,6 +652,8 @@ print(
 )
 PY
 
+  "${PYTHON_BIN}" "${SCRIPT_DIR}/migrate-super-prompt.py" rollback "${DEFAULT_ENGINE_DIR}" "${bdir}"
+
   # 3. Restart services
   if [[ "${#rollback_services[@]}" -gt 0 ]]; then
     start_services "${rollback_services[@]}"
@@ -808,16 +796,8 @@ if [[ "${MODE}" == "dry-run" ]]; then
   log_step "Migration preview (read-only):"
   "${PYTHON_BIN}" "${MIGRATE_SCRIPT}" --super-home "${SUPER_HOME_DIR}" --dry-run
   echo
-  log_step "Role re-render targets (via super_config.prepare_role_dir):"
-  for role in super; do
-    target_role="${SUPER_HOME_DIR}/jobs/rendered/roles/${role}/AGENTS.md"
-    local_overlay="${SUPER_HOME_DIR}/roles/${role}/AGENTS.local.md"
-    if [[ -f "${local_overlay}" ]]; then
-      printf '  [dry-run] %s (engine base + %s)\n' "${target_role}" "${local_overlay}"
-    else
-      printf '  [dry-run] %s (engine base)\n' "${target_role}"
-    fi
-  done
+  log_step "Super prompt re-render target:"
+  "${PYTHON_BIN}" -B "${SCRIPT_DIR}/migrate-super-prompt.py" preview "${ENGINE_DIR}" "${SUPER_HOME_DIR}"
   echo
   if [[ "${DO_BUILD}" -eq 1 ]]; then
     log_step "Web binary    : would run 'make -C ${ENGINE_DIR} build' -> ${WEB_BIN}"
@@ -870,9 +850,9 @@ BACKUP_CREATED=1
 log_step "Running v2 message migration + verification..."
 "${PYTHON_BIN}" "${MIGRATE_SCRIPT}" --super-home "${SUPER_HOME_DIR}" --apply --verify
 
-# 6. Re-render super role prompt
-log_step "Re-rendering role prompts into ${SUPER_HOME_DIR}/jobs/rendered/roles/..."
-render_roles
+# 6. Re-render Super prompt
+log_step "Re-rendering Super prompt into ${SUPER_HOME_DIR}/jobs/rendered/AGENTS.md..."
+"${PYTHON_BIN}" "${SCRIPT_DIR}/migrate-super-prompt.py" apply "${ENGINE_DIR}" "${BACKUP_DIR}"
 
 # 7. Ensure herdr-super-web binary exists
 if [[ "${DO_BUILD}" -eq 1 ]]; then

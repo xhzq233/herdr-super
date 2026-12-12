@@ -92,10 +92,10 @@
 所有与外部渠道相关的路由规则、回复格式、草稿策略都写在工作区的私有叠加文件中：
 
 ```text
-$SUPER_HOME/roles/super/AGENTS.local.md
+$SUPER_HOME/AGENTS.local.md
 ```
 
-Engine 仓库中的 `roles/super/AGENTS.md` 始终保持完全通用，不需要为任何渠道修改一行核心代码。
+Engine 仓库中的 `templates/super/AGENTS.md` 始终保持完全通用，不需要为任何渠道修改一行核心代码。
 
 ---
 
@@ -127,7 +127,7 @@ Engine 仓库中的 `roles/super/AGENTS.md` 始终保持完全通用，不需要
 - `board.extra_image_roots`：让 `super-web` 能够预览插件下载到 `$SUPER_HOME/state/media/feishu/` 的图片。
 - `inbox.legacy_dirs`：如果你从旧目录迁移，可按需保留只读兼容目录。
 
-#### (2) 在 `$SUPER_HOME/roles/super/AGENTS.local.md` 添加规则
+#### (2) 在 `$SUPER_HOME/AGENTS.local.md` 添加规则
 
 ```markdown
 ## 飞书外部渠道规则（本地叠加）

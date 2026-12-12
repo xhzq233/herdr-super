@@ -1,13 +1,15 @@
 # Herdr Super personal workspace ($SUPER_HOME) .gitignore
 #
 # Tracked in your private workspace repo:
-#   super.json, context/, roles/super/AGENTS.local.md, .gitignore
+#   super.json, context/, AGENTS.local.md, .gitignore
 # Ignored (runtime state, outputs, symlinks, backups, local noise):
 
 # Runtime state & outputs
 /state/
 /threads/
 /jobs/
+/AGENTS.md
+/.v2-backup-*/
 /team.jsonl
 
 # Symlinked CLI wrappers & migration backups

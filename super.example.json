@@ -1,5 +1,7 @@
 {
   "local_machine": "local",
+  "default_worker_kind": "agy",
+  "disabled_kinds": [],
   "herdr_session": "",
   "herdr_bin": "herdr",
   "super_agent_name": "super",
@@ -10,11 +12,13 @@
     "extra_args": ["--dangerously-skip-permissions"],
     "models": {
       "agy": ["gemini-2.5-pro"],
-      "claude": ["opus", "sonnet"]
+      "claude": ["opus", "sonnet"],
+      "codex": ["gpt-6.3-astra"]
     },
     "efforts": {
       "agy": ["", "low", "medium", "high", "xhigh", "max"],
-      "claude": ["", "low", "medium", "high", "xhigh", "max"]
+      "claude": ["", "low", "medium", "high", "xhigh", "max"],
+      "codex": ["", "low", "medium", "high", "xhigh"]
     },
     "model_filter": {
       "include_overflow": false,
@@ -26,11 +30,13 @@
   "levels": {
     "deep": {
       "agy": ["gemini-2.5-pro", null],
-      "claude": ["opus", "max"]
+      "claude": ["opus", "max"],
+      "codex": ["gpt-6.3-astra", "high"]
     },
     "fast": {
       "agy": ["gemini-2.5-flash", null],
-      "claude": ["sonnet", "high"]
+      "claude": ["sonnet", "high"],
+      "codex": ["gpt-6.3-astra", "low"]
     }
   },
   "job_default_model": "gemini-2.5-flash",

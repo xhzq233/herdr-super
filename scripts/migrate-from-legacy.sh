@@ -6,7 +6,7 @@
 # Safety guarantees:
 #   - Defaults to --dry-run (never mutates any file unless --apply is passed).
 #   - Never kills, restarts, or interferes with running herdr sessions/panes.
-#   - Keeps state/, threads/, context/, jobs/ completely untouched in place.
+#   - Keeps state/, threads/ and context/ untouched. Refreshes the generated Super prompt.
 #   - Backs up every replaced entrypoint & service file to
 #     $LEGACY_HOME/.migration-backup-<timestamp>/ with a manifest for
 #     one-command --rollback <backup_dir>.
@@ -46,7 +46,7 @@ active herdr panes, and private workspace data in place.
 
 Modes (mutually exclusive; default is --dry-run):
   --dry-run                Preview checks and planned actions without modifying files (default)
-  --apply                  Execute backup, wrapper installation, config init, and service rendering
+  --apply                  Execute backup, wrapper installation, config init, Super prompt and service rendering
   --rollback <backup_dir>  Restore files from a previous .migration-backup-<ts> directory
 
 Options:
@@ -271,9 +271,10 @@ if meta.get("created_super_json"):
         kept = os.path.join(bdir, "super.json.preserved-on-rollback")
         shutil.move(cfg, kept)
         print(f"[rollback] Moved generated super.json aside -> {kept}")
-
-print("[rollback] Rollback finished cleanly. Active herdr sessions were untouched.")
 PY
+
+  "${PYTHON_BIN}" "${SCRIPT_DIR}/migrate-super-prompt.py" rollback "${DEFAULT_ENGINE_DIR}" "${bdir}"
+  echo "[rollback] Rollback finished cleanly. Active herdr sessions were untouched."
 
   cat <<'EOF'
 
@@ -461,7 +462,7 @@ fi
 
 # Inspect untouched runtime assets
 log_info "In-place assets that will remain UNTOUCHED:"
-for keep in state/threads.json threads context jobs team.jsonl roles/super/AGENTS.local.md; do
+for keep in state/threads.json threads context team.jsonl; do
   if [[ -e "${LEGACY_HOME}/${keep}" ]]; then
     printf '  [keep]    %s/%s\n' "${LEGACY_HOME}" "${keep}"
   else
@@ -520,13 +521,12 @@ if [[ "${#SERVICE_SPECS[@]}" -gt 0 ]]; then
   done
 fi
 
-# Check legacy Super AGENTS.md prompt layering hint
-if [[ -f "${LEGACY_HOME}/roles/super/AGENTS.md" && ! -f "${LEGACY_HOME}/roles/super/AGENTS.local.md" ]]; then
-  log_warn "Found ${LEGACY_HOME}/roles/super/AGENTS.md without AGENTS.local.md."
-  log_warn "Keep your private rules in ${LEGACY_HOME}/roles/super/AGENTS.local.md so the Engine's generic roles/super/AGENTS.md overlays cleanly."
+if [[ -f "${LEGACY_HOME}/roles/super/AGENTS.md" ]]; then
+  log_warn "Review private rules in ${LEGACY_HOME}/roles/super/AGENTS.md and transfer them to ${LEGACY_HOME}/AGENTS.local.md."
 fi
 
 if [[ "${MODE}" == "dry-run" ]]; then
+  "${PYTHON_BIN}" -B "${SCRIPT_DIR}/migrate-super-prompt.py" preview "${ENGINE_DIR}" "${LEGACY_HOME}"
   cat <<EOF
 
 [dry-run] Dry-run complete. ZERO files were created, modified, or deleted.
@@ -565,8 +565,7 @@ mkdir -p \
   "${LEGACY_HOME}/state/inbox" \
   "${LEGACY_HOME}/state/media" \
   "${LEGACY_HOME}/threads/uploads" \
-  "${LEGACY_HOME}/jobs" \
-  "${LEGACY_HOME}/roles/super"
+  "${LEGACY_HOME}/jobs"
 
 # 3. Generate super.json if absent
 if [[ "${CREATED_SUPER_JSON}" -eq 1 ]]; then
@@ -629,6 +628,8 @@ with open(manifest_path, "w", encoding="utf-8") as f:
     f.write("\n")
 PY
 
+"${PYTHON_BIN}" "${SCRIPT_DIR}/migrate-super-prompt.py" apply "${ENGINE_DIR}" "${BACKUP_DIR}"
+
 cat <<EOF
 
 Migration applied cleanly!
@@ -640,8 +641,8 @@ Required review & manual activation steps:
   1. Edit ${TARGET_CFG} to match your machine name, herdr session, models, and
      any custom board/inbox keys (e.g. local_machine, herdr_session, super, levels,
      board.extra_context_keys, board.extra_image_roots, inbox.legacy_dirs).
-  2. Move any private Super prompt rules into:
-       ${LEGACY_HOME}/roles/super/AGENTS.local.md
+  2. Review your private Super rules (a symlink may refer to a shared file):
+       ${LEGACY_HOME}/AGENTS.local.md
   3. Verify CLI wrappers against your existing board (read-only):
        ${LEGACY_HOME}/bin/panel ls
        ${LEGACY_HOME}/bin/team ls

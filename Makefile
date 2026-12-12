@@ -26,6 +26,8 @@ test-go:
 test-js:
 	$(NODE) --check internal/web/assets/super-core.js
 	$(NODE) --check internal/web/assets/super.js
+	$(NODE) --check internal/web/assets/super-mermaid.js
+	$(NODE) --check internal/web/assets/mermaid-frame.js
 	$(NODE) --check internal/terminal/web/mobile.js
 	$(NODE) --check internal/terminal/web/files.js
 	$(NODE) --check internal/terminal/web/geometry.js

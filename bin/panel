@@ -26,9 +26,9 @@ super-trajectory-sync 把 Super 这一轮的回复写进来时，执行窗口不
   panel inbox add --stdin [--auto-append] # 外部渠道插件入库收件箱事件（可选自动归入匹配的 Thread）
   panel inbox ls [--limit 20]            # 查看最近的收件箱事件
 
-当前工作 Thread 记在 threads.json 旁边的 active-thread.json：panel-deliver 投递【看板回复】、自动汇报
-投递【tNNN·…】前会自动切过去。super-trajectory-sync 按「这一轮」认 Thread：本轮调过 panel use 的以它为准
-（--none 表示本轮只留终端），否则看触发本轮的那条输入是不是【看板回复】tNNN 或【tNNN·…】（兼容旧 th-NNN）。
+当前工作 Thread 记在 threads.json 旁边的 active-thread.json，供查看与选卡。
+回复按各自轮次回到来源 Thread（看板回复、Worker 汇报），终端直聊默认只留终端。
+本轮可用 panel use 改投（--none 只留终端），panel new --ingest 选中新建卡片。
 置顶只在 Thread 上记 "pinned": true，取消即去掉该字段；new / update / note 也可带 --pin / --unpin。
 已读水位 "read_msg_id" 只由看板推进（用户点开、回复、新建），本 CLI 不写它、所有命令原样保留；
 它之后不是用户自己发出的可见消息就是未读，ls / show 标出未读条数。
@@ -942,7 +942,7 @@ def build_parser():
         p_pin.add_argument("--json", action="store_true", help="输出整条 Thread JSON（默认只打一行回执）")
         p_pin.set_defaults(func=cmd_pin)
 
-    p_use = sub.add_parser("use", help="切换 / 清空 / 查看当前工作 Thread（本轮回复默认同步到它）")
+    p_use = sub.add_parser("use", help="切换、清空或查看当前工作 Thread（显式切换只影响本轮回复）")
     p_use.add_argument("id", nargs="?", default=None, help="Thread ID；不带参数只查看")
     p_use.add_argument("--none", action="store_true", help="清空：本轮回复只留终端，不上看板")
     p_use.add_argument("--ingest", nargs="?", const="__LATEST__", default=None, metavar="EV_ID",

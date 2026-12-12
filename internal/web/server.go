@@ -356,6 +356,11 @@ func (s *Server) serveBoardPageAndAssets(w http.ResponseWriter, r *http.Request,
 	case prefix + "/assets/super.css":
 		writeVersionedAsset(w, r, &superCSSAsset, "text/css; charset=utf-8")
 		return true
+	case prefix + "/assets/mermaid-frame":
+		w.Header().Set("Content-Security-Policy", mermaidFrameCSP)
+		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		writeAsset(w, r, &mermaidFrameAsset, "text/html; charset=utf-8")
+		return true
 	case prefix + "/assets/super.js":
 		writeVersionedAsset(w, r, &superJSAsset, "text/javascript; charset=utf-8")
 		return true

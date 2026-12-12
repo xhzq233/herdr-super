@@ -18,7 +18,9 @@ __pycache__/
 /context/
 /team.jsonl
 /super.json
-/roles/*/AGENTS.local.md
+/AGENTS.md
+AGENTS.local.md
+!/templates/workspace/AGENTS.local.md
 
 # OS / editor noise
 .DS_Store

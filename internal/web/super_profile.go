@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ var (
 	superProfileDefaultModels = map[string][]string{
 		"agy":    {"gemini-2.5-pro"},
 		"claude": {"opus", "sonnet"},
+		"codex":  {"gpt-6.3-astra"},
 	}
 	superProfileValidEfforts = map[string]bool{
 		"":       true,
@@ -34,9 +36,10 @@ var (
 )
 
 type superProfile struct {
-	Kind   string `json:"kind"`
-	Model  string `json:"model"`
-	Effort string `json:"effort"`
+	Disabled bool   `json:"disabled,omitempty"`
+	Kind     string `json:"kind"`
+	Model    string `json:"model"`
+	Effort   string `json:"effort"`
 }
 
 type superSessionSnapshot struct {
@@ -84,7 +87,30 @@ var (
 )
 
 func isValidSuperProfileKind(kind string) bool {
-	return kind == "agy" || kind == "claude" || kind == "pi"
+	_, ok := superProfileDefaultModels[kind]
+	return ok
+}
+
+// Keep in sync with super_config.enabled_kinds. Invalid policies block all new starts.
+func enabledKinds(doc map[string]any) []string {
+	enabled := []string{"agy", "claude", "codex"}
+	raw, exists := doc["disabled_kinds"]
+	if !exists {
+		return enabled
+	}
+	disabled, ok := raw.([]any)
+	if !ok {
+		return []string{}
+	}
+	for _, entry := range disabled {
+		value, ok := entry.(string)
+		kind := strings.ToLower(strings.TrimSpace(value))
+		if !ok || !isValidSuperProfileKind(kind) {
+			return []string{}
+		}
+		enabled = slices.DeleteFunc(enabled, func(k string) bool { return k == kind })
+	}
+	return enabled
 }
 
 func isValidSuperProfileEffort(effort string) bool {
@@ -200,17 +226,13 @@ func sortedProfileLevelKeys(levels map[string]any) []string {
 func readSuperConfiguredFromDoc(doc map[string]any) superProfile {
 	superObj, _ := doc["super"].(map[string]any)
 
-	kind := ""
-	if superObj != nil {
-		if rawKind, ok := superObj["kind"].(string); ok {
-			k := strings.ToLower(strings.TrimSpace(rawKind))
-			if isValidSuperProfileKind(k) {
-				kind = k
-			}
+	kind := "agy"
+	if raw, exists := superObj["kind"]; exists {
+		value, _ := raw.(string)
+		kind = strings.ToLower(strings.TrimSpace(value))
+		if !isValidSuperProfileKind(kind) {
+			return superProfile{}
 		}
-	}
-	if kind == "" {
-		kind = "agy"
 	}
 
 	model := ""
@@ -351,7 +373,7 @@ func readSuperSessionSnapshot(superHome string) superSessionSnapshot {
 	paneID := strings.TrimSpace(parsed.PaneID)
 	kind := strings.ToLower(strings.TrimSpace(parsed.Kind))
 	if kind != "" && !isValidSuperProfileKind(kind) {
-		kind = ""
+		return superSessionSnapshot{}
 	}
 	if kind == "" && (sid != "" || cid != "" || paneID != "") {
 		kind = "agy"
@@ -396,13 +418,16 @@ func readSuperProfileSummary(cfg Config) *superProfile {
 		return nil
 	}
 	superJSONPath := filepath.Join(cfg.SuperHome, "super.json")
-	doc, hasSuperJSON, _ := readSuperJSONRawExists(superJSONPath)
+	doc, hasSuperJSON, err := readSuperJSONRawExists(superJSONPath)
 	sess := readSuperSessionSnapshot(cfg.SuperHome)
-	if !hasSuperJSON && !sess.Exists {
+	if err == nil && !hasSuperJSON && !sess.Exists {
 		return nil
 	}
 
 	out := readSuperConfiguredFromDoc(doc)
+	if err != nil {
+		out = superProfile{}
+	}
 	if sess.Exists && sess.Kind != "" {
 		if sess.Kind != out.Kind {
 			out.Kind = sess.Kind
@@ -416,6 +441,11 @@ func readSuperProfileSummary(cfg Config) *superProfile {
 				out.Effort = sess.Effort
 			}
 		}
+	}
+	// A saved session is still real even if the next launch would be blocked.
+	out.Disabled = err != nil || !slices.Contains(enabledKinds(doc), out.Kind)
+	if out.Disabled && !sess.Exists {
+		return &superProfile{Disabled: true}
 	}
 	return &out
 }

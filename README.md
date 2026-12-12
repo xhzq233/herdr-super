@@ -20,8 +20,8 @@
 
 - **零外部依赖**：纯 Go 1.23 stdlib 单二进制 Web + 纯 Python 3 stdlib 编排守护，支持 Linux / macOS 交叉编译。
 - **亚秒级同步，零空闲轮询**：Hint-only SSE（`/api/events`）实时推送 + 断流自适应回退 + `?after=` 增量 + 快速 `304` / 池化 `gzip`。
-- **低内存双引擎 Worker**：`AGY` 无头 `stream-json` 完结自退（0 常驻内存、支持 `--resume`）；`Claude` 热窗 PTY + 异步 `Stop`/`StopFailure` 防抖 Hook。
-- **上下文与会话全落本地私有目录**：`~/super` 独立存放 Super 上下文（`AGENTS.md` / `context/`）与全部会话记录（`state/threads.json` + `threads/tNNN.d/messages.json` + `session_id` 断线续聊），与 MIT 开源引擎仓彻底解耦。
+- **Worker 执行方式**包括 AGY 无头后台进程和 Herdr 原生的 Claude、Codex 热窗。每轮回复自动写回看板并通知 Super。
+- **上下文与会话全落本地私有目录**：`~/super` 独立存放 Super 上下文（`AGENTS.local.md` / `context/`）与全部会话记录（`state/threads.json` + `threads/tNNN.d/messages.json` + `session_id` 断线续聊），与 MIT 开源引擎仓彻底解耦。
 - **看板 + 终端合一**：单二进制同时提供 `/` 看板与 `/terminal`（内置 `ttyd`），统一鉴权与 TLS 热载，零反代套娃。
 - **全端顺手交互**：桌面右键、触屏左滑、iPadOS/iOS 换行发送、安全沙盒 File Browser、服务端 `?w=` 缩略图与流式上传、MD/JSON 全量导出。
 - **可选飞书接单**：开启后接收他人私聊 / 群 `@` 消息直入 Super 大脑自动分派任务，回复草稿经你拍板再发（跨机对接 [`LarkAgentX`](https://github.com/xhzq233/LarkAgentX)）。
@@ -39,11 +39,59 @@ python3 ./scripts/super-trajectory-sync.py &
 ./bin/herdr-super-web --listen 127.0.0.1:7682 --auth local --terminal
 ```
 
-> 依赖：`herdr`、`python3`（3.9+）、`agy`（`claude` / `go 1.23+` / `ttyd` 按需）。常驻运行直接启用 `install.sh` 渲染的 `systemd --user` 或 `launchd` 模板。
+> 运行需要 `herdr`、`python3`（3.9+）和选用的 CLI（`agy`、`claude` 或 `codex`）。按需安装 Go 1.23+ 和 `ttyd`。常驻运行直接启用 `install.sh` 渲染的 `systemd --user` 或 `launchd` 模板。
+
+每次启动 Super 时，引擎依次合并 `templates/super/AGENTS.md`、`$SUPER_HOME/AGENTS.local.md` 和已配置的上下文入口，写入 `$SUPER_HOME/jobs/rendered/AGENTS.md`。各 CLI 从工作区根目录的 `AGENTS.md` 软链接加载。已有同名普通文件或自定义软链接会保留并优先使用。私有规则只写在工作区的 `AGENTS.local.md`，旧工作区请参考[迁移指南](docs/migration.md)。
+
+## Super 回复归属
+
+看板回复和 Worker 汇报会自动把 Super 的最终答复写回来源卡片。同步按完成事件对应的轮次读取输入和回复，即使下一轮已开始也按各自记录回流。终端直聊默认留在终端。本轮确需改投时可用 `panel use <Thread ID>`，用 `panel use --none` 可取消上板，`panel new --ingest` 会选中新建卡片。
+
+## 追问与纠偏
+
+用 `team say t001 "先停下改动，只汇报排查结果"` 向同一个 Worker 发送补充指令。空闲时续聊，执行中的行为取决于 CLI。
+
+- AGY 1.5.28 及以上优先用 ACP。在同一进程、同一会话内追加提示，正在执行的工具可能继续完成。旧版本或 ACP 初始化不兼容时使用 print 模式，忙时拒收。已发出任务后不会换通道重发。
+- Claude 热窗先正常入队。普通文本投递前输入框为空、投递后能确认同一工作窗口出现新队列时，发送默认的 Send Now 快捷键 `Ctrl+X Ctrl+S`。可后台运行的工具能继续工作，生成中的回复或只能在前台执行的工具可能被中断。自定义快捷键、界面差异或窗口状态变化时可能仍需等待队列。
+- Codex 使用 Herdr 原生 TUI。忙时 `team say` 通过 `herdr agent prompt` 提交 Steer，模型在可接收新输入时处理，已经启动的工具可能继续运行。空闲时直接复用窗口。发给 Super 的消息仍等空闲。
+
+Codex 每轮结束调用启动参数指定的 `notify`，由 `lib/codex_worker.py` 核对线程、窗口、启动标识、会话和输入，过滤标题生成通知，按原生 turn ID 去重。结果写入原卡片的内部消息后，由现有同步服务排队通知 Super。无需给每个窗口加监听进程，也不用改全局 Hook。
+
+- 关闭热窗用 `team close t001`。再次 `team say` 或 `team run` 会尝试按保存的会话 ID 恢复。需从头开始时用 `team run t001 --fresh`。旧版 `codex exec` 任务继续运行和回流，完工后再续聊即可迁到 TUI。
+- `team run` 首次派单和续接都投递 `tNNN: 原文`，远端任务在正文后附 SSH 提示。`team say` 直投原文。
+- 直接中断、异常退出或通知启动失败可能没有完工事件。`team watch` 会提示缺失的汇报并清理已消失的窗口状态，用 `team peek t001` 核实后再决定是否续聊。首次完工前关窗时，仅在本地索引能唯一匹配首条输入时恢复会话。
+- 更新旧部署时需让 `herdr-super-sync` 加载新版脚本以接收 `codex-pty` 事件，无需切换 Super。
+
+投递成功只说明已向 CLI 发送指令。用 `team peek t001` 核对执行情况。`team close` 取消任务，`team run --replace` 替换执行进程，纠偏不会自动执行这两项操作。
+
+## 配置 Super 和 Worker
+
+新工作区的 Super 和新 Worker 都默认使用 `agy`。修改 `$SUPER_HOME/super.json` 中对应字段即可调整，保留文件里的其他设置。下例以 Codex 为默认值，只禁用 Claude。
+
+```json
+{
+  "super": {"kind": "codex", "model": "gpt-6.3-astra", "effort": ""},
+  "default_worker_kind": "codex",
+  "disabled_kinds": ["claude"]
+}
+```
+
+- `disabled_kinds` 同时作用于 Super 和 Worker，可填 `agy`、`claude`、`codex`。省略或设为 `[]` 启用全部。别名、未知值、非数组或全部禁用都会阻止新启动和 Worker 续聊，直接修正文件即可恢复。`team job` 只使用 AGY，禁用后隐藏。
+- 保存后下次 `team` 调用即生效。`team run --help`、`team up --help` 和 `team switch --help` 列出可用项。已运行的进程继续工作并正常回报，Super 下次启动时重新渲染指令。
+- `levels` 必须是 JSON 对象，可参考 `super.example.json` 的 `deep` 和 `fast`。格式不正确时，帮助和 `team ls` 仍可用，依赖该配置的启动会停止。修正字段或删除它即可恢复默认档位。
+- 复用热窗前会核对实际 CLI。类型不符或无法确认时，正文不会投递。用 `team ls` 核对旧窗，确认可以关闭后再用 `team run t001 --kind claude --replace --prompt "本轮目标"`。
+- 需要用户决定的看板任务在原卡片提问，等待同卡片的文字回复。Codex Super 通过通用指令约束提问方式。不要依赖 `default_mode_request_user_input = false` 屏蔽异步提问工具。
+- 新 Worker 用 `default_worker_kind`，旧 Thread 优先沿用原 CLI。默认值或历史类型不可用时，命令会停止并提示修改配置或明确指定 `--kind`，不会自动改派。`team run t001 --kind codex --prompt "继续排查，背景如下……"` 可沿用卡片并开启独立会话。跨 CLI 不能恢复原 CLI 上下文。此前被禁用的 CLI 重新启用后，若原会话绑定和文件仍在，同 CLI 可继续续聊。
+- 可直接修正 `super.kind` 和模型。若确实要替换当前 Super，`team switch --kind codex` 会在成功启动后保存新选择。跨 CLI 必定新开会话。`team up` 在已有 Super 时不会自动替换。
+- 看板 `GET /api/config` 返回 `enabled_kinds`。顶栏显示 Super 会话信息，已禁用的现存会话会标注限制。额度和账号管理独立于派单开关，切换 AGY 账号不会切换 Super 的 CLI。
+
+## Super 状态栏
+
+折叠栏和展开面板的上下文显示登记的 Super 会话，展开面板还提供各 CLI 的账号额度。`team up` 启动 AGY 或 Claude 时会配置会话专用的采集器，保留已有的终端状态栏命令。Codex 的上下文、窗口大小和额度都来自当前 Super 在 Herdr 中可见的终端状态栏。缺少的项目显示 `--`。AGY 和 Claude 的较久读数保留时间标记并停用告警颜色。
 
 ## AGY 账号槽位与 Usage
 
-看板顶栏的额度胶囊弹出层内建了 AGY 账号槽位管理与实时额度采集，无需任何外部 `agy-switch` 脚本：
+顶栏展开面板的 AGY Switch 提供账号槽位管理和实时额度采集，独立于 `disabled_kinds`。
 
 - **槽位模型**：`<AGY_CLI_DIR>/accounts/<name>.token` 保存各槽位令牌，`<AGY_CLI_DIR>/antigravity-oauth-token` 是活动令牌，`accounts/.current` 标记当前槽位；切换时先把活动令牌回写当前槽位，再原子安装目标令牌（0600），并对 `accounts/.lock` 加锁。
 - **实时 Usage**：每个槽位用独立临时 `HOME` 复制令牌后执行 `agy -p /usage --output-format json`（不触碰活动令牌/会话），并发采集、失败自动重试一次，结果按既有 `state/quota-cache.json` 白名单格式落盘，看板 `/api/quota` 与弹出层即时展示；刷新失败的槽位保留上次指标。

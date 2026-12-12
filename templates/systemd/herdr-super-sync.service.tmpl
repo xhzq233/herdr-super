@@ -3,7 +3,7 @@
 # Responsibilities:
 #   1. Super -> Board: streams Super's final responses into the active Thread
 #      (with fallback handling for empty replies / errors).
-#   2. Thread -> Super: consumes AGY headless & Claude Stop/StopFailure spools,
+#   2. Thread -> Super: consumes AGY/Codex headless & Claude Stop/StopFailure spools,
 #      records thread_to_super in threads/tNNN.d/messages.json,
 #      marks meta.run_state=idle, and delivers non-blocking reports to Super.
 #

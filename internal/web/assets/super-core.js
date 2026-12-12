@@ -1004,9 +1004,12 @@
           buf.push(lines[i]);
           i += 1;
         }
-        if (i < lines.length) i += 1;
-        const lang = /^[\w+-]{1,20}$/.test(fence.info) ? ` data-lang="${fence.info.toLowerCase()}"` : "";
-        out.push(`<div class="sv-code"${lang}><pre><code>${escapeHTML(buf.join("\n"))}</code></pre></div>`);
+        const closed = i < lines.length;
+        if (closed) i += 1;
+        const language = /^[\w+-]{1,20}$/.test(fence.info) ? fence.info.toLowerCase() : "";
+        const lang = language ? ` data-lang="${language}"` : "";
+        const code = `<div class="sv-code"${lang}><pre><code>${escapeHTML(buf.join("\n"))}</code></pre></div>`;
+        out.push(closed && language === "mermaid" ? `<div class="sv-mermaid">${code}</div>` : code);
         continue;
       }
 
@@ -1971,11 +1974,18 @@
   function quotaBucket(rawPct, resetMs, now) {
     const pct = finiteInRange(rawPct, 0, 100);
     if (pct === null) return null;
+    const reset = formatResetCountdown(resetMs, now);
+    const expired = reset === "0m";
     return {
       pct: Math.round(pct),
-      reset: formatResetCountdown(resetMs, now),
-      level: quotaLevel(pct),
+      reset: expired ? "已过重置时间" : reset,
+      level: expired ? "normal" : quotaLevel(pct),
+      expired,
     };
+  }
+
+  function currentQuotaBucket(bucket) {
+    return bucket?.expired ? null : bucket;
   }
 
   function statuslineView(sl, now = Date.now()) {
@@ -1985,6 +1995,7 @@
     const rawCtx = finiteInRange(sl.ctx_pct, 0, 100);
     const ctxUsed = finiteInRange(sl.ctx_used, 0, 1e12);
     const ctxSize = finiteInRange(sl.ctx_size, 1, 1e12);
+    const ctxWindow = typeof sl.ctx_window === "string" && /^\d{1,9}(?:\.\d{1,3})?[KkMmBbTt]?$/.test(sl.ctx_window) ? sl.ctx_window : "";
     const ctx = rawCtx === null ? null : {
       pct: +rawCtx.toFixed(1),
       shortPct: Math.round(rawCtx),
@@ -1997,7 +2008,7 @@
     const q3p5h = quotaBucket(sl.quota_3p_5h_pct, sl.quota_3p_5h_reset_ms, now);
     const q3pWeek = quotaBucket(sl.quota_3p_week_pct, sl.quota_3p_week_reset_ms, now);
 
-    if (!model && !ctx && !q5h && !qWeek && !q3p5h && !q3pWeek) return null;
+    if (!model && !ctx && !ctxWindow && !q5h && !qWeek && !q3p5h && !q3pWeek) return null;
 
     const updatedAt = typeof sl.updated_at === "string" ? sl.updated_at.trim() : "";
     const updatedMs = updatedAt ? (parseTime(updatedAt)?.getTime() ?? NaN) : NaN;
@@ -2006,16 +2017,16 @@
     const updatedClock = Number.isFinite(updatedMs) ? formatClock(updatedAt) : "";
     const updatedFull = Number.isFinite(updatedMs) ? formatFullTime(updatedAt) : "";
 
-    const tone = worstTone([ctx?.level, q5h?.level, qWeek?.level]);
+    const tone = stale ? "normal" : worstTone([ctx?.level, q5h?.level, qWeek?.level]);
 
     const head = slot ? `AGY (${slot})${model ? ` · ${model}` : ""}` : (model ? `Super agy · ${model}` : "Super agy");
     const lines = [head];
     if (ctx) lines.push(`上下文: ${ctx.pct}%${ctx.tokens ? ` (${ctx.tokens})` : ""}`);
-    if (q5h) lines.push(`Gemini 5h: ${q5h.pct}%${q5h.reset ? ` (${q5h.reset} 后重置)` : ""}`);
-    if (qWeek) lines.push(`Gemini 周: ${qWeek.pct}%${qWeek.reset ? ` (${qWeek.reset} 后重置)` : ""}`);
-    if (q3p5h || q3pWeek) {
-      const p5 = q3p5h ? `5h ${q3p5h.pct}%` : "5h --";
-      const pw = q3pWeek ? `周 ${q3pWeek.pct}%` : "周 --";
+    if (currentQuotaBucket(q5h)) lines.push(`Gemini 5h: ${q5h.pct}%${q5h.reset ? ` (${q5h.reset} 后重置)` : ""}`);
+    if (currentQuotaBucket(qWeek)) lines.push(`Gemini 周: ${qWeek.pct}%${qWeek.reset ? ` (${qWeek.reset} 后重置)` : ""}`);
+    if (currentQuotaBucket(q3p5h) || currentQuotaBucket(q3pWeek)) {
+      const p5 = currentQuotaBucket(q3p5h) ? `5h ${q3p5h.pct}%` : "5h --";
+      const pw = currentQuotaBucket(q3pWeek) ? `周 ${q3pWeek.pct}%` : "周 --";
       lines.push(`3P (Claude/GPT): ${p5} / ${pw}`);
     }
     if (Number.isFinite(updatedMs)) {
@@ -2026,6 +2037,8 @@
       slot,
       model,
       ctx,
+      ctxSize,
+      ctxWindow,
       q5h,
       qWeek,
       q3p5h,
@@ -2052,7 +2065,7 @@
     const updatedRel = Number.isFinite(updatedMs) ? formatRelativeTime(updatedAt, now) : "";
     const updatedClock = Number.isFinite(updatedMs) ? formatClock(updatedAt) : "";
     const updatedFull = Number.isFinite(updatedMs) ? formatFullTime(updatedAt) : "";
-    const tone = worstTone([q5h?.level, q7d?.level]);
+    const tone = stale ? "normal" : worstTone([q5h?.level, q7d?.level]);
 
     return { q5h, q7d, updatedAt, updatedRel, updatedClock, updatedFull, stale, tone };
   }
@@ -2096,13 +2109,29 @@
     return { updatedAt, updatedRel, updatedClock, updatedFull, slots, otherSlots };
   }
 
+  function agySlotReadings(cache, sample) {
+    const readings = {};
+    let usedSample = false;
+    for (const [slotKey, sampleKey] of [["g5h", "q5h"], ["gWeek", "qWeek"], ["tp5h", "q3p5h"], ["tpWeek", "q3pWeek"]]) {
+      const cached = cache?.[slotKey];
+      const fallback = sample?.[sampleKey];
+      if (cached) {
+        readings[slotKey] = cached;
+      } else if (fallback) {
+        readings[slotKey] = sample.stale ? { ...fallback, level: "normal" } : fallback;
+        usedSample = true;
+      }
+    }
+    if (usedSample) readings.sample = { updatedFull: sample.updatedFull, stale: sample.stale };
+    return readings;
+  }
+
   // agyAccountsView merges the live slot directory (GET /api/agy/accounts) with
   // the normalized quota-cache metrics so the management section can render
   // every slot with its latest quotas and action state.
-  function agyAccountsView(raw, cacheView, now = Date.now()) {
-    if (!raw || typeof raw !== "object") return null;
+  function agyAccountsView(raw, cacheView, now = Date.now(), sample = null) {
+    if (!raw || typeof raw !== "object" || (!Array.isArray(raw.slots) && !raw.current)) return null;
     const rawSlots = Array.isArray(raw.slots) ? raw.slots : [];
-    if (!rawSlots.length && !raw.current) return null;
     const metricsByName = new Map();
     if (cacheView && Array.isArray(cacheView.slots)) {
       for (const s of cacheView.slots) {
@@ -2121,10 +2150,7 @@
       slots.push({
         name,
         active: Boolean(rawSlot.active) || name === current,
-        g5h: m?.g5h || null,
-        gWeek: m?.gWeek || null,
-        tp5h: m?.tp5h || null,
-        tpWeek: m?.tpWeek || null,
+        ...agySlotReadings(m, sample?.slot === name ? sample : null),
       });
     }
     const ui = raw.ui && typeof raw.ui === "object" ? raw.ui : null;
@@ -2141,12 +2167,36 @@
       ui,
       refresh,
       refreshedRel,
+      cacheUpdatedRel: cacheView?.updatedRel,
+      cacheUpdatedFull: cacheView?.updatedFull,
+    };
+  }
+
+  function currentAgyAccountsView(raw, cache, sample, now) {
+    const accounts = agyAccountsView(raw, cache, now, sample);
+    const slots = accounts?.slots || (cache?.slots || []).map((s) => ({
+      name: s.slot, active: s.active, ...agySlotReadings(s, sample?.slot === s.slot ? sample : null),
+    }));
+    // An old session can have readings without a saved account. Keep them
+    // read-only and avoid attributing unnamed readings to a different slot.
+    const sampleMatched = sample?.slot && slots.some((s) => s.name === sample.slot);
+    const active = slots.find((s) => s.active);
+    const activeHasReadings = active?.g5h || active?.gWeek || active?.tp5h || active?.tpWeek;
+    const showSample = sample && !sampleMatched && (sample.slot
+      ? !accounts || accounts.current === sample.slot || !slots.length
+      : !activeHasReadings);
+    if (showSample) {
+      const readings = agySlotReadings(null, sample);
+      if (readings.sample) slots.push({ name: sample.slot || "会话额度", manageable: false, ...readings });
+    }
+    return accounts || {
+      slots, readonly: true, cacheUpdatedRel: cache?.updatedRel, cacheUpdatedFull: cache?.updatedFull,
     };
   }
 
   function normalizeSuperKind(val) {
     const k = String(val ?? "").trim().toLowerCase();
-    return k === "agy" || k === "claude" ? k : "";
+    return k === "agy" || k === "claude" || k === "codex" ? k : "";
   }
 
   function normalizeSuperEffort(val) {
@@ -2166,6 +2216,7 @@
   function resolveSuperSummary(superProfile, agy) {
     const prof = superProfile && typeof superProfile === "object" ? superProfile : null;
     const profKind = normalizeSuperKind(prof?.kind);
+    if (prof && !profKind) return null;
     const kind = profKind || (agy ? "agy" : "");
     if (!kind) return null;
 
@@ -2187,6 +2238,7 @@
       shortModel: shortSuperModel(model, kind),
       effort,
       hasExplicitSuper: Boolean(profKind),
+      disabled: prof?.disabled === true,
     };
   }
 
@@ -2218,37 +2270,74 @@
     return { statusline: input, claude: null, cache: null, superProfile: null, agyAccounts: null };
   }
 
+  function currentSuperStatusView(input, now) {
+    const { profile, snapshot } = input.currentSuperStatus;
+    const sup = resolveSuperSummary(profile, null);
+    const kind = sup?.kind;
+    const raw = kind && snapshot?.kind === kind ? snapshot : null;
+    const status = kind === "codex"
+      ? raw?.source === "terminal" && statuslineView({ ctx_pct: raw.ctx_pct, ctx_window: raw.ctx_window,
+          quota_5h_pct: raw.quota_5h_pct, quota_week_pct: raw.quota_week_pct }, now)
+      : statuslineView(raw, now);
+    const ctxStale = Boolean(status?.ctx && status.stale);
+    const quotaStale = Boolean(status?.stale && (status.q5h || status.qWeek || status.q3p5h || status.q3pWeek));
+    const active = status ? {
+      ...status,
+      ctx: status.ctx && { ...status.ctx, level: ctxStale ? "normal" : status.ctx.level },
+      q5h: status.q5h && { ...status.q5h, level: quotaStale ? "normal" : status.q5h.level },
+      qWeek: status.qWeek && { ...status.qWeek, level: quotaStale ? "normal" : status.qWeek.level },
+    } : null;
+    const tone = worstTone([active?.ctx?.level, active?.q5h?.level, active?.qWeek?.level]);
+    const cache = quotaCacheView(input.cache, "", false, now);
+    const hasQuota = Boolean(active?.q5h || active?.qWeek);
+    const agy = kind === "agy" && (hasQuota || active?.q3p5h || active?.q3pWeek)
+      ? active : statuslineView(input.statusline, now);
+    const claude = kind === "claude" && hasQuota
+      ? { ...active, q7d: active.qWeek } : claudeQuotaView(input.claude, now);
+    const agyAccounts = currentAgyAccountsView(input.agyAccounts, cache, agy, now);
+    if (!sup && !claude && agyAccounts.readonly && !agyAccounts.slots.length) return null;
+    return {
+      current: true, super: sup, active, tone, ctxStale, quotaStale, claude, agyAccounts,
+      tooltip: `${ctxStale || quotaStale ? "部分读数超过 15 分钟未更新\n" : ""}点击查看 Super 上下文、账号额度与 AGY Switch`,
+    };
+  }
+
   function quotaBarView(input, now = Date.now()) {
+    if (input?.currentSuperStatus) return currentSuperStatusView(input, now);
     const bundle = normalizeQuotaBundle(input);
     const agy = statuslineView(bundle.statusline, now);
     const claude = claudeQuotaView(bundle.claude, now);
     const cache = quotaCacheView(bundle.cache, agy?.slot || "", Boolean(agy), now);
     const agyAccounts = agyAccountsView(bundle.agyAccounts, cache, now);
     const superInfo = resolveSuperSummary(bundle.superProfile, agy);
-    if (!agy && !claude && !cache && !agyAccounts?.slots?.length && !superInfo?.hasExplicitSuper) return null;
+    if (!agy && !claude && !cache && !agyAccounts && !superInfo?.hasExplicitSuper) return null;
 
-    const tone = worstTone([agy?.tone, claude?.tone]);
-    const liveSources = [agy, claude].filter(Boolean);
-    const activeLiveSources = superInfo?.kind === "claude" ? [claude].filter(Boolean) : liveSources;
-    const stale = activeLiveSources.length > 0 && activeLiveSources.every((s) => s.stale);
+    const active = { agy, claude }[superInfo?.kind] || null;
+    const tone = active?.tone || "normal";
+    const stale = Boolean(active?.stale);
 
     const tip = [];
     if (superInfo?.kind) {
-      const cliLabel = superInfo.kind === "claude" ? "Claude Code" : "AGY";
+      const cliLabel = { agy: "AGY", claude: "Claude Code", codex: "Codex" }[superInfo.kind];
       const metaParts = [cliLabel];
+      if (superInfo.disabled) metaParts.push("已禁用新启动");
       if (superInfo.model) metaParts.push(superInfo.model);
       if (superInfo.effort) metaParts.push(`effort: ${superInfo.effort}`);
       tip.push(`Super: ${metaParts.join(" · ")}`);
     }
-    if (agy) tip.push(agy.tooltip);
-    if (claude) {
-      const p5 = claude.q5h ? `5h ${claude.q5h.pct}%${claude.q5h.reset ? ` (${claude.q5h.reset})` : ""}` : "5h --";
-      const p7 = claude.q7d ? `7d ${claude.q7d.pct}%${claude.q7d.reset ? ` (${claude.q7d.reset})` : ""}` : "7d --";
-      tip.push(`Claude Code: ${p5} · ${p7}`);
+    if (stale) {
+      tip.push("数据超过 15 分钟未更新");
+    } else if (active && active === agy) {
+      tip.push(agy.tooltip);
+    } else if (active && active === claude) {
+      const q5h = currentQuotaBucket(claude.q5h);
+      const q7d = currentQuotaBucket(claude.q7d);
+      const format = (label, q) => q ? `${label} ${q.pct}%${q.reset ? ` (${q.reset})` : ""}` : `${label} --`;
+      if (q5h || q7d) tip.push(`Claude Code: ${format("5h", q5h)} · ${format("7d", q7d)}`);
     }
     tip.push("点击查看额度与 AGY 账号");
 
-    return { agy, claude, cache, agyAccounts, super: superInfo, tone, stale, tooltip: tip.join("\n") };
+    return { agy, claude, cache, agyAccounts, super: superInfo, active, tone, stale, tooltip: tip.join("\n") };
   }
 
   function pairHTML(prefix, a, b, cls) {
@@ -2262,59 +2351,58 @@
   function quotaBarHTML(view) {
     if (!view) return "";
     const parts = [];
-    const sup = view.super && typeof view.super === "object" ? view.super : null;
+    const sup = view.super;
+    const kind = sup?.kind;
+    const active = view.stale ? null : view.active;
 
-    if (sup?.kind === "claude") {
-      const clSegs = ['<span class="sv-agy-item sv-agy-head sv-agy-head-claude">Claude</span>'];
-      if (sup.shortModel) {
-        clSegs.push(`<span class="sv-agy-item sv-agy-model">${escapeHTML(sup.shortModel)}</span>`);
+    if (sup?.disabled) parts.push('<span class="sv-agy-item">已禁用新启动</span>');
+    const label = { agy: "AGY", claude: "Claude", codex: "Codex" }[kind];
+    if (label) {
+      const slot = kind === "agy" ? active?.slot : "";
+      const slotPart = slot ? `<span class="sv-agy-slot">(${escapeHTML(slot)})</span>` : "";
+      const profileSegs = [`<span class="sv-agy-item sv-agy-head sv-agy-head-${kind}">${label}${slotPart}</span>`];
+      if (sup.shortModel && !(kind === "agy" && active)) {
+        profileSegs.push(`<span class="sv-agy-item sv-agy-model">${escapeHTML(sup.shortModel)}</span>`);
       }
-      if (sup.effort) {
-        clSegs.push(`<span class="sv-agy-item sv-agy-effort">${escapeHTML(sup.effort)}</span>`);
+      if (sup.effort && !(kind === "agy" && active)) {
+        profileSegs.push(`<span class="sv-agy-item sv-agy-effort">${escapeHTML(sup.effort)}</span>`);
       }
-      parts.push(clSegs.join('<span class="sv-agy-sep" aria-hidden="true">·</span>'));
-      if (view.claude) {
-        parts.push(pairHTML("CC", view.claude.q5h, view.claude.q7d, "sv-agy-cc"));
-      }
-      if (view.agy && (view.agy.q5h || view.agy.qWeek)) {
-        const agyPrefix = view.agy.slot ? `AGY(${view.agy.slot})` : "AGY";
-        parts.push(
-          `<span class="sv-agy-item sv-agy-dim">${escapeHTML(agyPrefix)}</span>` +
-          '<span class="sv-agy-sep" aria-hidden="true">·</span>' +
-          pairHTML("G", view.agy.q5h, view.agy.qWeek, "sv-agy-g")
+      const q5h = currentQuotaBucket(active?.q5h);
+      if (view.current && kind === "codex") {
+        const reading = (label, value, level = "normal") => `<span class="sv-agy-item"><span class="sv-agy-k">${label}</span><span class="sv-agy-num" data-level="${level}">${value}</span></span>`;
+        const pct = (bucket) => bucket ? `${bucket.pct}%` : "--";
+        const ctx = active?.ctx;
+        profileSegs.push(
+          reading("ctx", ctx ? `${ctx.shortPct}%` : "--", ctx?.level),
+          reading("窗口", escapeHTML(active?.ctxWindow || "--")),
+          reading("5h", pct(q5h), q5h?.level),
+          reading("周", pct(active?.qWeek), active?.qWeek?.level),
         );
+      } else if (kind === "agy" || view.current) {
+        const ctx = active?.ctx;
+        if (ctx) {
+          profileSegs.push(`<span class="sv-agy-item sv-agy-ctx" data-level="${ctx.level}"><span class="sv-agy-k">ctx</span><span class="sv-agy-num">${ctx.shortPct}%</span></span>`);
+        }
+        const qWeek = currentQuotaBucket(active?.qWeek);
+        if (view.current) {
+          for (const [label, q] of [["5h", q5h], ["周", qWeek]]) {
+            if (q) profileSegs.push(`<span class="sv-agy-item"><span class="sv-agy-k">${label}</span><span class="sv-agy-num" data-level="${q.level}">${q.pct}%</span></span>`);
+          }
+          if (!ctx && !q5h && !qWeek) profileSegs.push('<span class="sv-agy-item sv-agy-dim">待读数</span>');
+        } else if (q5h || qWeek) {
+          profileSegs.push(pairHTML("G", q5h, qWeek, "sv-agy-g"));
+        }
+      }
+      parts.push(profileSegs.join('<span class="sv-agy-sep" aria-hidden="true">·</span>'));
+      if (kind === "claude" && !view.current) {
+        const q7d = currentQuotaBucket(active?.q7d);
+        if (q5h || q7d) parts.push(pairHTML("CC", q5h, q7d, "sv-agy-cc"));
       }
     } else {
-      if (view.agy) {
-        const agy = view.agy;
-        const slotPart = agy.slot ? `<span class="sv-agy-slot">(${escapeHTML(agy.slot)})</span>` : "";
-        const agySegs = [`<span class="sv-agy-item sv-agy-head">AGY${slotPart}</span>`];
-        if (agy.ctx) {
-          agySegs.push(
-            `<span class="sv-agy-item sv-agy-ctx" data-level="${agy.ctx.level}"><span class="sv-agy-k">ctx</span><span class="sv-agy-num">${agy.ctx.shortPct}%</span></span>`
-          );
-        }
-        if (agy.q5h || agy.qWeek) {
-          agySegs.push(pairHTML("G", agy.q5h, agy.qWeek, "sv-agy-g"));
-        }
-        parts.push(agySegs.join('<span class="sv-agy-sep" aria-hidden="true">·</span>'));
-      } else if (sup?.kind === "agy") {
-        const agySegs = ['<span class="sv-agy-item sv-agy-head">AGY</span>'];
-        if (sup.shortModel) {
-          agySegs.push(`<span class="sv-agy-item sv-agy-model">${escapeHTML(sup.shortModel)}</span>`);
-        }
-        if (sup.effort) {
-          agySegs.push(`<span class="sv-agy-item sv-agy-effort">${escapeHTML(sup.effort)}</span>`);
-        }
-        parts.push(agySegs.join('<span class="sv-agy-sep" aria-hidden="true">·</span>'));
-      }
-      if (view.claude) {
-        parts.push(pairHTML("CC", view.claude.q5h, view.claude.q7d, "sv-agy-cc"));
-      }
-      if (!parts.length && view.cache) {
-        parts.push(`<span class="sv-agy-item sv-agy-head">AGY</span><span class="sv-agy-sep" aria-hidden="true">·</span><span class="sv-agy-item sv-agy-dim">缓存 ${view.cache.slots.length} 槽位</span>`);
-      }
+      parts.push('<span class="sv-agy-item sv-agy-head">额度</span>');
     }
+    if (view.stale) parts.push('<span class="sv-agy-item sv-agy-dim">数据待更新</span>');
+    if (view.current && (view.ctxStale || view.quotaStale)) parts.push('<span class="sv-agy-item sv-agy-dim">较久</span>');
     return parts.join('<span class="sv-agy-pipe" aria-hidden="true">|</span>') +
       '<span class="sv-agy-chev" aria-hidden="true">▾</span>';
   }
@@ -2322,20 +2410,28 @@
   function statuslineHTML(view) {
     if (!view) return "";
     if ("agy" in view || "claude" in view || "cache" in view || "super" in view) return quotaBarHTML(view);
-    return quotaBarHTML({ agy: view, claude: null, cache: null, super: null, tone: view.tone, stale: view.stale, tooltip: view.tooltip });
+    return quotaBarHTML({ super: resolveSuperSummary(null, view), active: view, stale: view.stale });
   }
 
-  function popoverMetricHTML(label, bucket) {
+  function popoverMetricHTML(label, bucket, stale) {
     if (!bucket) {
       return `<span class="sv-qp-metric"><span class="sv-qp-k">${escapeHTML(label)}</span><span class="sv-qp-dim">--</span></span>`;
     }
     const reset = bucket.reset ? `<span class="sv-qp-reset">${escapeHTML(bucket.reset)}</span>` : "";
-    return `<span class="sv-qp-metric" data-level="${bucket.level}"><span class="sv-qp-k">${escapeHTML(label)}</span><strong>${bucket.pct}%</strong>${reset}</span>`;
+    return `<span class="sv-qp-metric" data-level="${stale ? "normal" : bucket.level}"><span class="sv-qp-k">${escapeHTML(label)}</span><strong>${bucket.pct}%</strong>${reset}</span>`;
   }
 
-  function agySlotMetricText(m) {
-    if (!m) return '<span class="sv-qp-dim">--</span>';
-    return `<strong class="sv-qp-val" data-level="${m.level}">${m.pct}%</strong>${m.reset ? `<span class="sv-qp-reset">${escapeHTML(m.reset)}</span>` : ""}`;
+  function agySlotMetricText(label, metric) {
+    const reading = metric
+      ? `<strong class="sv-qp-val" data-level="${metric.level}">${metric.pct}%</strong>${metric.reset ? `<span class="sv-qp-reset">${escapeHTML(metric.reset)}</span>` : ""}`
+      : '<span class="sv-qp-dim">--</span>';
+    return `<span class="sv-qp-agy-window"><span class="sv-qp-k">${label}</span>${reading}</span>`;
+  }
+
+  function agySlotQuotaHTML(slot) {
+    const group = (label, short, weekly) => `<span class="sv-qp-slot-group"><span class="sv-qp-k">${label}</span>${agySlotMetricText("5h", short)}${agySlotMetricText("周", weekly)}</span>`;
+    const thirdParty = slot.tp5h || slot.tpWeek ? group("3P", slot.tp5h, slot.tpWeek) : "";
+    return group("Gemini", slot.g5h, slot.gWeek) + thirdParty;
   }
 
   function agyAccountsSectionHTML(ac) {
@@ -2347,55 +2443,87 @@
       : "";
     const headTime = ac.refreshedRel
       ? `<span class="sv-qp-time" title="上次实时刷新">刷新 · ${escapeHTML(ac.refreshedRel)}</span>`
-      : '<span class="sv-qp-time">账号槽位</span>';
+      : ac.cacheUpdatedRel ? `<span class="sv-qp-time" title="${escapeHTML(ac.cacheUpdatedFull || "")}">缓存 · ${escapeHTML(ac.cacheUpdatedRel)}</span>` : "";
     const refreshAllBusy = busy === "refresh-all";
-    const refreshBtn = `<button type="button" class="sv-qp-agy-btn sv-qp-agy-refresh-btn" data-agy-refresh${refreshAllBusy ? " disabled" : ""} title="实时查询所有槽位的 AGY 额度">${refreshAllBusy ? "刷新中…" : "刷新额度"}</button>`;
+    const refreshBtn = ac.readonly ? "" : `<button type="button" class="sv-qp-agy-btn sv-qp-agy-refresh-btn" data-agy-refresh${refreshAllBusy ? " disabled" : ""} title="实时查询所有槽位的 AGY 额度">${refreshAllBusy ? "刷新中…" : "刷新额度"}</button>`;
 
     const rows = (ac.slots || []).map((s) => {
       const slotBusy = busy === `refresh:${s.name}` || busy === `switch:${s.name}` || busy === `remove:${s.name}`;
       const isActive = Boolean(s.active);
       const activeTag = isActive ? '<span class="sv-qp-badge is-soft">当前</span>' : "";
-      const gText = `<span class="sv-qp-slot-group"><span class="sv-qp-k">G</span>${agySlotMetricText(s.g5h)}<span class="sv-qp-slash">/</span>${agySlotMetricText(s.gWeek)}</span>`;
-      const tpText = (s.tp5h || s.tpWeek)
-        ? `<span class="sv-qp-slot-group"><span class="sv-qp-k">3P</span>${agySlotMetricText(s.tp5h)}<span class="sv-qp-slash">/</span>${agySlotMetricText(s.tpWeek)}</span>`
-        : "";
-
+      const manageable = !ac.readonly && s.manageable !== false;
       let actions = "";
-      if (isActive) {
-        actions += `<span class="sv-qp-agy-current-tag">活动</span>`;
-      } else if (ui.forceSlot === s.name) {
+      if (manageable && !isActive && ui.forceSlot === s.name) {
         actions += `<button type="button" class="sv-qp-agy-btn is-danger" data-agy-switch-force="${escapeHTML(s.name)}"${slotBusy ? " disabled" : ""}>强制切换</button>`;
         actions += `<button type="button" class="sv-qp-agy-btn" data-agy-switch-cancel${slotBusy ? " disabled" : ""}>取消</button>`;
-      } else if (ui.confirmRemove === s.name) {
+      } else if (manageable && !isActive && ui.confirmRemove === s.name) {
         actions += `<button type="button" class="sv-qp-agy-btn is-danger" data-agy-rm-confirm="${escapeHTML(s.name)}"${slotBusy ? " disabled" : ""}>确认移除</button>`;
         actions += `<button type="button" class="sv-qp-agy-btn" data-agy-rm-cancel${slotBusy ? " disabled" : ""}>取消</button>`;
-      } else {
+      } else if (manageable && !isActive) {
         actions += `<button type="button" class="sv-qp-agy-btn" data-agy-switch="${escapeHTML(s.name)}"${slotBusy && busy === `switch:${s.name}` ? " disabled" : ""}>${busy === `switch:${s.name}` ? "切换中…" : "切换"}</button>`;
         actions += `<button type="button" class="sv-qp-agy-icon-btn" data-agy-rm="${escapeHTML(s.name)}"${slotBusy ? " disabled" : ""} title="移除槽位" aria-label="移除槽位 ${escapeHTML(s.name)}">×</button>`;
       }
-      const refreshOne = `<button type="button" class="sv-qp-agy-icon-btn" data-agy-refresh-slot="${escapeHTML(s.name)}"${busy === `refresh:${s.name}` ? " disabled" : ""} title="刷新该槽位额度" aria-label="刷新 ${escapeHTML(s.name)} 额度">⟳</button>`;
+      const refreshOne = manageable ? `<button type="button" class="sv-qp-agy-icon-btn" data-agy-refresh-slot="${escapeHTML(s.name)}"${busy === `refresh:${s.name}` ? " disabled" : ""} title="刷新该槽位额度" aria-label="刷新 ${escapeHTML(s.name)} 额度">⟳</button>` : "";
+      const sample = s.sample
+        ? `<span class="sv-qp-time sv-qp-agy-source" title="${escapeHTML(s.sample.updatedFull)}"${s.sample.stale ? ' data-stale="true"' : ""}>会话记录${s.sample.stale ? " · 较久" : ""}</span>` : "";
       return `<div class="sv-qp-slot sv-qp-agy-row" data-agy-row="${escapeHTML(s.name)}">` +
-        `<div class="sv-qp-slot-name"><span class="sv-qp-agy-name">${escapeHTML(s.name)}</span>${activeTag}${refreshOne}<span class="sv-qp-agy-actions">${actions}</span></div>` +
-        `<div class="sv-qp-slot-vals">${gText}${tpText}</div>` +
+        `<div class="sv-qp-slot-name"><span class="sv-qp-agy-name" title="${escapeHTML(s.name)}">${escapeHTML(s.name)}</span>${activeTag}${refreshOne}${actions ? `<span class="sv-qp-agy-actions">${actions}</span>` : ""}</div>` +
+        `<div class="sv-qp-slot-vals">${agySlotQuotaHTML(s)}${sample}</div>` +
       `</div>`;
     }).join("");
 
     const saveBusy = busy === "save";
-    const saveRow = `<div class="sv-qp-agy-save">` +
+    const saveRow = ac.readonly ? "" : `<div class="sv-qp-agy-save">` +
       `<input type="text" class="sv-qp-agy-input" data-agy-save-name maxlength="64" spellcheck="false" autocomplete="off" placeholder="新槽位名，保存当前登录" value="${escapeHTML(ui.saveDraft || "")}">` +
       `<button type="button" class="sv-qp-agy-btn" data-agy-save${saveBusy ? " disabled" : ""}>${saveBusy ? "保存中…" : "保存当前"}</button>` +
     `</div>`;
     const runningNote = ac.running ? '<div class="sv-qp-agy-running" data-tone="warn">检测到 agy 正在运行；切换默认被拦截，可在确认后强制切换。</div>' : "";
 
     return `<section class="sv-qp-sec" data-section="agy-accounts">` +
-      `<div class="sv-qp-head"><span class="sv-qp-title">AGY 账号槽位</span>${headTime}${refreshBtn}</div>` +
-      (rows ? `<div class="sv-qp-slots">${rows}</div>` : '<div class="sv-qp-empty">未发现已保存的账号槽位</div>') +
+      `<div class="sv-qp-head"><span class="sv-qp-title">AGY Switch</span>${headTime}${refreshBtn}</div>` +
+      (rows ? `<div class="sv-qp-slots">${rows}</div>` : `<div class="sv-qp-empty">${ac.readonly ? "暂无槽位额度" : "未发现已保存的账号槽位"}</div>`) +
       saveRow + runningNote + feedback +
     `</section>`;
   }
 
+  function quotaReadingTime(fullTime, stale) {
+    return fullTime
+      ? `<span class="sv-qp-time"${stale ? ' data-stale="true"' : ""}>${escapeHTML(fullTime)}${stale ? " · 较久" : ""}</span>`
+      : "";
+  }
+
+  function accountQuotaPairHTML(a, b, stale, weekLabel = "周") {
+    return `<span class="sv-qp-pair">${popoverMetricHTML("5h", a, stale)}${popoverMetricHTML(weekLabel, b, stale)}</span>`;
+  }
+
+  function currentSuperPopoverHTML(view) {
+    const { super: sup, active, ctxStale, claude } = view;
+    const kind = sup?.kind;
+    const label = { agy: "AGY", claude: "Claude Code", codex: "Codex" }[kind];
+    const ctx = active?.ctx;
+    const size = active?.ctxSize ? `${formatTokenCount(active.ctxSize)} 窗口` : "";
+    const ctxReading = ctx
+      ? `<span class="sv-qp-ctx" data-level="${ctx.level}"><strong>${ctx.pct}%</strong>${kind !== "codex" && size ? ` <span class="sv-qp-dim">(${escapeHTML(ctx.tokens || size)})</span>` : ""}</span>`
+      : `<span class="sv-qp-dim">${kind === "codex" ? "--" : "暂无读数"}</span>`;
+    const contextWindow = kind === "codex"
+      ? `<div class="sv-qp-row"><span class="sv-qp-label">窗口</span><span class="sv-qp-ctx">${escapeHTML(active?.ctxWindow || "--")}</span></div>` : "";
+    const current = kind ? `<section class="sv-qp-sec" data-section="current-super" data-kind="${kind}">` +
+      `<div class="sv-qp-head"><span class="sv-qp-title">当前 ${label}</span></div>` +
+      `<div class="sv-qp-row"><span class="sv-qp-label">上下文 ${quotaReadingTime(active?.updatedFull, ctxStale)}</span>${ctxReading}</div>` +
+      contextWindow + "</section>" : "";
+
+    const codexQuota = `<section class="sv-qp-sec" data-section="codex">` +
+      `<div class="sv-qp-head"><span class="sv-qp-title">Codex 额度</span>${kind === "codex" ? '<span class="sv-qp-time">终端状态栏</span>' : ""}</div>` +
+      `<div class="sv-qp-row"><span class="sv-qp-label">订阅池</span>${accountQuotaPairHTML(kind === "codex" ? active?.q5h : null, kind === "codex" ? active?.qWeek : null, false)}</div></section>`;
+    const claudeQuota = `<section class="sv-qp-sec" data-section="claude">` +
+      `<div class="sv-qp-head"><span class="sv-qp-title">个人 Claude Code</span>${quotaReadingTime(claude?.updatedFull, claude?.stale)}</div>` +
+      `<div class="sv-qp-row"><span class="sv-qp-label">订阅池</span>${accountQuotaPairHTML(claude?.q5h, claude?.q7d, claude?.stale, "7d")}</div></section>`;
+    return current + codexQuota + claudeQuota + agyAccountsSectionHTML(view.agyAccounts);
+  }
+
   function quotaPopoverHTML(view) {
     if (!view) return "";
+    if (view.current) return currentSuperPopoverHTML(view);
     const sections = [];
 
     // 1. Current AGY
@@ -2406,18 +2534,19 @@
       : "";
     let agyBody = '<div class="sv-qp-empty">待 Super 会话活跃后同步</div>';
     if (agy) {
+      const ctxLevel = agy.stale ? "normal" : agy.ctx?.level;
       const ctxPart = agy.ctx
-        ? `<span class="sv-qp-ctx" data-level="${agy.ctx.level}"><span class="sv-qp-k">ctx</span><strong>${agy.ctx.pct}%</strong>${agy.ctx.tokens ? `<span class="sv-qp-dim"> (${escapeHTML(agy.ctx.tokens)})</span>` : ""}</span>`
+        ? `<span class="sv-qp-ctx" data-level="${ctxLevel}"><span class="sv-qp-k">ctx</span><strong>${agy.ctx.pct}%</strong>${agy.ctx.tokens ? `<span class="sv-qp-dim"> (${escapeHTML(agy.ctx.tokens)})</span>` : ""}</span>`
         : "";
       const modelRow = (agy.model || ctxPart)
         ? `<div class="sv-qp-model-row"><span class="sv-qp-model">${escapeHTML(agy.model || "AGY")}</span>${ctxPart}</div>`
         : "";
       const barRow = agy.ctx
-        ? `<div class="sv-qp-bar" aria-hidden="true"><i class="sv-qp-bar-fill" data-level="${agy.ctx.level}" style="width:${Math.min(100, Math.max(0, agy.ctx.pct))}%"></i></div>`
+        ? `<div class="sv-qp-bar" aria-hidden="true"><i class="sv-qp-bar-fill" data-level="${ctxLevel}" style="width:${Math.min(100, Math.max(0, agy.ctx.pct))}%"></i></div>`
         : "";
-      const gemRow = `<div class="sv-qp-row"><span class="sv-qp-label">Gemini</span><span class="sv-qp-pair">${popoverMetricHTML("5h", agy.q5h)}${popoverMetricHTML("周", agy.qWeek)}</span></div>`;
+      const gemRow = `<div class="sv-qp-row"><span class="sv-qp-label">Gemini</span><span class="sv-qp-pair">${popoverMetricHTML("5h", agy.q5h, agy.stale)}${popoverMetricHTML("周", agy.qWeek, agy.stale)}</span></div>`;
       const tpPair = (agy.q3p5h || agy.q3pWeek)
-        ? `${popoverMetricHTML("5h", agy.q3p5h)}${popoverMetricHTML("周", agy.q3pWeek)}`
+        ? `${popoverMetricHTML("5h", agy.q3p5h, agy.stale)}${popoverMetricHTML("周", agy.q3pWeek, agy.stale)}`
         : '<span class="sv-qp-dim">暂无 3P 数据</span>';
       const tpRow = `<div class="sv-qp-row"><span class="sv-qp-label">3P <span class="sv-qp-dim">(Claude/GPT)</span></span><span class="sv-qp-pair">${tpPair}</span></div>`;
       agyBody = `${modelRow}${barRow}<div class="sv-qp-grid">${gemRow}${tpRow}</div>`;
@@ -2435,7 +2564,7 @@
       ? `<span class="sv-qp-time"${cl.updatedFull ? ` title="${escapeHTML(cl.updatedFull)}"` : ""}${cl.stale ? ' data-stale="true"' : ""}>${escapeHTML(cl.updatedRel)}${cl.stale ? " · 较久" : ""}</span>`
       : "";
     const clBody = cl
-      ? `<div class="sv-qp-grid"><div class="sv-qp-row"><span class="sv-qp-label">订阅池</span><span class="sv-qp-pair">${popoverMetricHTML("5h", cl.q5h)}${popoverMetricHTML("7d", cl.q7d)}</span></div></div>`
+      ? `<div class="sv-qp-grid"><div class="sv-qp-row"><span class="sv-qp-label">订阅池</span><span class="sv-qp-pair">${popoverMetricHTML("5h", cl.q5h, cl.stale)}${popoverMetricHTML("7d", cl.q7d, cl.stale)}</span></div></div>`
       : '<div class="sv-qp-empty">待 Claude 窗口活跃后同步</div>';
     sections.push(
       `<section class="sv-qp-sec" data-section="claude">` +
@@ -2444,6 +2573,12 @@
       "</section>"
     );
 
+    sections.push(agySlotSectionHTML(view));
+    return sections.join("");
+  }
+
+  function agySlotSectionHTML(view) {
+    if (view.agyAccounts) return agyAccountsSectionHTML(view.agyAccounts);
     // 3. Other AGY slots (from scheduled patrol cache)
     const qc = view.cache;
     const qcTime = qc?.updatedRel
@@ -2455,7 +2590,7 @@
         qcBody = '<div class="sv-qp-empty">巡检缓存仅含当前槽位</div>';
       } else {
         const rows = qc.otherSlots.map((s) => {
-          const activeTag = !agy && s.active ? '<span class="sv-qp-badge is-soft">当前</span>' : "";
+          const activeTag = s.active ? '<span class="sv-qp-badge is-soft">当前</span>' : "";
           const fmtVal = (m) => (m
             ? `<strong class="sv-qp-val" data-level="${m.level}">${m.pct}%</strong>${m.reset ? `<span class="sv-qp-reset">${escapeHTML(m.reset)}</span>` : ""}`
             : '<span class="sv-qp-dim">--</span>');
@@ -2471,21 +2606,9 @@
         qcBody = `<div class="sv-qp-slots">${rows}</div>`;
       }
     }
-    // 3. AGY account slots: interactive management when the native
-    // /api/agy/accounts snapshot is available; otherwise the read-only
-    // patrol-cache fallback (older servers / unit fixtures).
-    if (view.agyAccounts) {
-      sections.push(agyAccountsSectionHTML(view.agyAccounts));
-    } else {
-      sections.push(
-        `<section class="sv-qp-sec" data-section="other-agy">` +
-          `<div class="sv-qp-head"><span class="sv-qp-title">其他 AGY 槽位</span>${qcTime}</div>` +
-          qcBody +
-        "</section>"
-      );
-    }
-
-    return sections.join("");
+    return `<section class="sv-qp-sec" data-section="other-agy">` +
+      `<div class="sv-qp-head"><span class="sv-qp-title">其他 AGY 槽位</span>${qcTime}</div>` +
+      qcBody + "</section>";
   }
 
   // ---------------------------------------------------------------------------
@@ -2931,6 +3054,7 @@
   // (a message or a report). Idempotent per block, and the button is part of
   // the block's node, so polling never re-adds or moves it.
   function hydrateCode(scope) {
+    if (typeof window !== "undefined" && scope?.querySelectorAll) window.HerdrSuperMermaid?.hydrate(scope);
     if (typeof scope?.querySelectorAll !== "function") return;
     for (const block of scope.querySelectorAll(".sv-code")) {
       if (block.dataset.svCopy) continue;
@@ -4650,7 +4774,7 @@
   function openQuotaPopover(anchor, data, now = Date.now(), opts = null) {
     if (!anchor || !document.body) return false;
     const boundOpts = opts || quotaPopoverOpts.get(anchor) || null;
-    const view = data && typeof data === "object" && "agy" in data && "tone" in data ? data : quotaBarView(data, now);
+    const view = data && typeof data === "object" && ("agy" in data || data.current === true) && "tone" in data ? data : quotaBarView(data, now);
     if (!view) return false;
     const st = ensureQuotaPopover();
     if (st.anchor && st.anchor !== anchor) st.anchor.setAttribute?.("aria-expanded", "false");

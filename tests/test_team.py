@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -341,7 +342,7 @@ class TeamTestBase(unittest.TestCase):
         return base
 
     def header(self, tid="t001", title="修个 bug", machine="local", cwd=None):
-        lines = [f"{tid}：{title}"]
+        lines = [f"{tid}:"]
         if machine and machine != "local":
             lines.append(f"远端：{machine}:{cwd or self.proj}（经 ssh {machine} 操作）")
         return "\n".join(lines)
@@ -371,6 +372,27 @@ class TestThreadIds(TeamTestBase):
 
 
 class TestLevels(TeamTestBase):
+    def test_malformed_levels_preserve_help_and_status_without_dispatch(self):
+        self.seed([self.thread(meta={"cwd": self.proj, "kind": "claude"})])
+        for value in ("deep", ["fast"], 42, None):
+            with self.subTest(levels=value):
+                with open(os.path.join(self.super, "super.json"), "w") as f:
+                    json.dump({"levels": value}, f)
+                # Import the CLI again to exercise the startup path.
+                self.team = load_team()
+                self.team.herdr = self.fake
+                for args, expected in [(("--help",), "team run"), (("run", "--help"), "--level"),
+                                       (("ls",), "super")]:
+                    code, out, err = TestThreadAutoResume._run_main(self, *args)
+                    self.assertEqual(code, 0, err)
+                    self.assertIn(expected, out)
+                    self.assertIn("super.json 的 levels 必须是 JSON 对象", err)
+                with self.assertRaisesRegex(SystemExit, "levels"):
+                    self.team.thread_run("t001", prompt="blocked")
+                self.assertFalse(self.fake.prompts)
+                self.assertFalse(self.fake.started)
+                self.assertEqual(len(self.messages()), 1)
+
     def test_two_levels_and_overrides(self):
         r = self.team.resolve_level
         self.assertEqual(r("agy"), ("deep", "gemini-2.5-pro", None))
@@ -414,6 +436,35 @@ class TestLevels(TeamTestBase):
 
 
 class TestThreadRun(TeamTestBase):
+    def test_wrong_or_unidentified_pane_never_receives_thread_text(self):
+        self.seed([self.thread(meta={"kind": "claude", "level": "deep", "cwd": self.proj})])
+        original = self.store()
+        messages = self.messages()
+        for actual in ("agy", "codex", ""):
+            with self.subTest(actual=actual):
+                self.fake.add_agent("t001", kind=actual)
+                with self.assertRaisesRegex(SystemExit, "未投递.*--replace"):
+                    self.team.thread_run("t001", kind="claude", prompt="private")
+                with self.assertRaisesRegex(SystemExit, "未投递"):
+                    self.team.thread_say("t001", "private")
+                with self.assertRaisesRegex(SystemExit, "未投递"):
+                    self.team.ask("t001", "private", no_read=True)
+                self.assertEqual(self.store(), original)
+                self.assertEqual(self.messages(), messages)
+                self.assertFalse(self.fake.prompts or self.fake.closed or self.fake.started)
+
+        # A stale agent list must not override the actual agent at delivery.
+        self.fake.add_agent("t001", kind="codex")
+        with mock.patch.object(self.team, "live_agents", return_value={"t001": {"agent": "claude"}}):
+            with self.assertRaisesRegex(SystemExit, "未投递"):
+                self.team.thread_run("t001", kind="claude", prompt="private")
+        self.assertFalse(self.fake.prompts)
+        self.fake.on_prompt = lambda n, t, f: f.agents[n].update(agent_status="working")
+        self.quiet(self.team.thread_run, "t001", kind="claude", replace=True, prompt="new pane")
+        self.assertEqual(self.fake.started[-1][1], "claude")
+        self.assertEqual(len(self.fake.prompts), 1)
+        self.assertEqual(self.messages()[-1]["meta"]["kind"], "claude")
+
     def test_run_agy_headless_starts_without_pty_records_super_to_thread_and_writes_meta(self):
         os.makedirs(self.team.AGY_HOME, exist_ok=True)
         settings_path = os.path.join(self.team.AGY_HOME, "settings.json")
@@ -441,14 +492,8 @@ class TestThreadRun(TeamTestBase):
         self.assertNotIn("role_dir", spec)
         self.assertNotIn("super_home", spec)
         self.assertFalse(os.path.exists(os.path.join(self.super, "jobs", "rendered", "roles", "worker")))
-        self.assertEqual(spec["prompt"], "\n\n".join([
-            self.header(),
-            "按日志定位根因\n验收：复现并修复",
-        ]))
-        self.assertEqual(spec["fallback_prompt"], "\n\n".join([
-            self.header(), self.team.RESUME_LOST_NOTE,
-            "按日志定位根因\n验收：复现并修复",
-        ]))
+        self.assertEqual(spec["prompt"], "t001: 按日志定位根因\n验收：复现并修复")
+        self.assertEqual(spec["fallback_prompt"], "t001: 按日志定位根因\n验收：复现并修复")
         for forbidden in ("t001.md", "th-001.md", "【Super】", "项目：", "## 看板上下文", "## 任务", "run_workflow"):
             self.assertNotIn(forbidden, spec["prompt"])
 
@@ -521,7 +566,7 @@ class TestThreadRun(TeamTestBase):
         self.assertEqual(spec2["resume_sid"], sid1)
         self.assertTrue(spec2["allow_resume_fallback"])
         self.assertEqual(spec2["model"], "gemini-2.5-flash")
-        self.assertEqual(spec2["prompt"], "\n\n".join([self.header(), "切 fast 档"]))
+        self.assertEqual(spec2["prompt"], "t001: 切 fast 档")
         self.assertNotIn("workflow", spec2["prompt"])
         s2t2 = self.messages("t001")[-1]
         self.assertEqual((s2t2["role"], s2t2["meta"]["resume"], s2t2["meta"]["session_id"]), ("super_to_thread", True, sid1))
@@ -579,10 +624,7 @@ class TestThreadRun(TeamTestBase):
         self.assertEqual(len(th_prompts), 2, err)
         self.assertIn("重发", err)
         self.assertEqual(th_prompts[0][1], th_prompts[1][1])
-        self.assertEqual(th_prompts[0][1], "\n\n".join([
-            self.header(),
-            "按日志定位根因\n验收：复现并修复",
-        ]))
+        self.assertEqual(th_prompts[0][1], "t001: 按日志定位根因\n验收：复现并修复")
         for forbidden in ("t001.md", "th-001.md", "【Super】", "项目：", "## 看板上下文", "## 任务"):
             self.assertNotIn(forbidden, th_prompts[0][1])
         first_prompt_idx = next(i for i, c in enumerate(self.fake.calls) if c[:2] == ("agent", "prompt"))
@@ -695,13 +737,13 @@ class TestThreadRun(TeamTestBase):
         self.fake.agents["t001"]["agent_status"] = "idle"
         out, _ = self.quiet(self.team.thread_run, "t001", prompt="  再补一个单测\n")
         self.assertEqual(len(self.fake.started), 1)
-        self.assertEqual(self.fake.prompts[-1], ("t001", "再补一个单测"))
+        self.assertEqual(self.fake.prompts[-1], ("t001", "t001:   再补一个单测\n"))
         self.assertIn("已在跑", out)
         self.assertNotIn("task_file", self.store()["t001"]["meta"])
-        self.assertEqual(self.messages("t001")[-1]["text"], "再补一个单测")
+        self.assertEqual(self.messages("t001")[-1]["text"], "  再补一个单测\n")
         self.fake.agents["t001"]["agent_status"] = "idle"
         self.quiet(self.team.thread_run, "t001")
-        self.assertEqual(self.fake.prompts[-1], ("t001", "继续推进 t001。"))
+        self.assertEqual(self.fake.prompts[-1], ("t001", "t001:"))
         self.assertEqual(self.store()["t001"]["meta"]["run_state"], "working")
         out, _ = self.quiet(self.team.thread_run, "t001", level="fast")
         self.assertEqual(len(self.fake.started), 2)
@@ -726,41 +768,18 @@ class TestThreadRun(TeamTestBase):
             self.quiet(self.team.thread_run, "t001", cwd=os.path.join(self.proj, "nope"))
         self.assertEqual(self.fake.started, [])
 
-    def test_first_message_per_kind_and_level(self):
-        th = self.thread()
-        expected_head = "t001：修个 bug"
-        for kind in ("agy", "claude"):
-            for level in ("deep", "fast"):
-                cfg = {"cwd": self.proj, "machine": "local", "kind": kind, "level": level, "model": "m", "effort": None}
-                msg = self.team._thread_first_prompt("t001", cfg, th, "  修掉它\n")
-                with self.subTest(kind=kind, level=level):
-                    self.assertEqual(msg, f"{expected_head}\n\n修掉它")
-                    self.assertNotIn("workflow", msg)
-                    for word in ("【Super】", "项目：", "## 看板上下文", "## 任务", "Alice", "线上报错了",
-                                 "子代理", "team job", "t001.md", "th-001.md", "任务文件", "deep", "fast", "产出目录"):
-                        self.assertNotIn(word, msg)
-        cfg_remote = {"cwd": "/Users/alice/dev/x", "machine": "buildbox", "kind": "claude", "level": "fast", "model": "m", "effort": "high"}
-        msg_remote_empty = self.team._thread_first_prompt("t001", cfg_remote, self.thread(title="多行\n标题  x", messages=[]), "")
-        self.assertEqual(
-            msg_remote_empty,
-            "t001：多行 标题 x\n远端：buildbox:/Users/alice/dev/x（经 ssh buildbox 操作）",
-        )
-        cfg_remote_agy = {"cwd": "/Users/alice/dev/x", "machine": "buildbox", "kind": "agy", "level": "deep", "model": "m", "effort": None}
-        msg_remote_task = self.team._thread_first_prompt("t001", cfg_remote_agy, self.thread(title="多行\n标题  x"), "在远端跑单测")
-        self.assertEqual(
-            msg_remote_task,
-            "\n\n".join([
-                "t001：多行 标题 x\n远端：buildbox:/Users/alice/dev/x（经 ssh buildbox 操作）",
-                "在远端跑单测",
-            ]),
-        )
-        msgs = [{"id": f"m-{i:03d}", "role": "super", "text": f"第{i}条"} for i in range(1, 5)]
-        msg_notitle = self.team._thread_first_prompt("t001", cfg_remote, self.thread(title="", messages=msgs), "x")
-        self.assertTrue(msg_notitle.startswith("t001：（无标题）\n"))
-        self.assertNotIn("第1条", msg_notitle)
-        self.assertEqual(self.team._thread_followup("t001", "  原样指令\n第二行  "), "原样指令\n第二行")
+    def test_run_prompt_per_kind_preserves_text_and_remote_instructions(self):
+        task = "  修掉它\n\n第二行\n"
+        for kind in ("agy", "claude", "codex"):
+            with self.subTest(kind=kind):
+                cfg = {"cwd": self.proj, "machine": "local", "kind": kind}
+                self.assertEqual(self.team._thread_run_prompt("t001", cfg, task), f"t001: {task}")
+                cfg.update(machine="buildbox", cwd="/Users/alice/dev/x")
+                remote = "远端：buildbox:/Users/alice/dev/x（经 ssh buildbox 操作）"
+                self.assertEqual(self.team._thread_run_prompt("t001", cfg, task), f"t001: {task}\n\n{remote}")
+                self.assertEqual(self.team._thread_run_prompt("t001", cfg, ""), f"t001:\n\n{remote}")
+        self.assertEqual(self.team._thread_followup("t001", task), task)
         self.assertEqual(self.team._thread_followup("t001", ""), "继续推进 t001。")
-        self.assertEqual(self.team._thread_followup("t001", None), "继续推进 t001。")
 
     def test_session_match_trusts_header_over_mentions(self):
         t = self.team
@@ -845,6 +864,34 @@ class TestThreadSayReportClose(TeamTestBase):
         self.fake.on_prompt = lambda n, t, f: f.agents[n].update(agent_status="working") if n != "super" else None
         self.quiet(self.team.thread_run, "t001", cwd=self.proj, kind="claude")
         self.fake.prompts.clear()
+
+    def test_claude_send_now_only_for_new_queue_on_same_busy_pane(self):
+        def screen(content):
+            return "─" * 40 + "\n❯ " + content + "\n" + "─" * 40
+        queue = "Press up to edit queued messages"
+        agent = self.fake.agents["t001"]
+        turn = self.store()["t001"]["meta"]["turn_id"]
+        for before, after, changed, text, immediate in (
+            ("", queue, False, "纠偏", True),
+            (queue, queue, False, "已有队列", False),
+            ("draft", queue, False, "已有草稿", False),
+            ("", queue, True, "窗口变化", False),
+            ("", queue, False, "/status", False),
+            ("", "", False, "没有队列提示", False),
+        ):
+            with self.subTest(text=text):
+                agent.update(screen=screen(before), agent_status="working", state_change_seq=1)
+                self.fake.on_prompt = lambda n, t, f: agent.update(
+                    screen=screen(after), state_change_seq=2 if changed else 1)
+                self.fake.calls.clear()
+                self.fake.prompts.clear()
+                out, _ = self.quiet(self.team.thread_say, "t001", text)
+                self.assertEqual(self.fake.prompts, [("t001", text)])
+                keys = [c for c in self.fake.calls if c[:2] == ("agent", "send-keys")]
+                expected = [("agent", "send-keys", "t001", "ctrl+x", "ctrl+s")] if immediate else []
+                self.assertEqual(keys, expected)
+                self.assertIn("Send Now" if immediate else "队列", out)
+                self.assertEqual(self.store()["t001"]["meta"]["turn_id"], turn)
 
     def test_agy_headless_say_resumes_pure_followup_and_rejects_while_running(self):
         self.seed([
@@ -1175,7 +1222,7 @@ class TestMigratedPaneCompat(TeamTestBase):
         out_run, _ = self.quiet(self.team.thread_run, "t028", prompt="继续修剩下一半")
         self.assertIn("已在跑", out_run)
         self.assertEqual(self.fake.started, [])
-        self.assertEqual(self.fake.prompts[-1], ("th-028", "继续修剩下一半"))
+        self.assertEqual(self.fake.prompts[-1], ("th-028", "t028: 继续修剩下一半"))
         meta = self.store()["t028"]["meta"]
         self.assertEqual((meta["pane"], meta["pane_id"], meta["run_state"]), ("th-028", p28, "working"))
 
@@ -1603,7 +1650,7 @@ class TestThreadAutoResume(TeamTestBase):
         self.assertNotIn("--resume", args1)
         sid = args1[args1.index("--session-id") + 1]
         uuid.UUID(sid)
-        self.assertEqual(self.fake.prompts[-1], ("t001", f"{self.header()}\n\n排查报错"))
+        self.assertEqual(self.fake.prompts[-1], ("t001", "t001: 排查报错"))
         self.assertNotIn("workflow", self.fake.prompts[-1][1])
         meta1 = self.store()["t001"]["meta"]
         self.assertEqual((meta1["session_id"], meta1["session_kind"], meta1["session_cwd"]),
@@ -1626,7 +1673,7 @@ class TestThreadAutoResume(TeamTestBase):
         self.assertEqual(args2[args2.index("--resume") + 1], sid)
         self.assertNotIn("--session-id", args2)
         self.assertEqual(args2[args2.index("--model") + 1], "sonnet")
-        self.assertEqual(self.fake.prompts[-1], ("t001", "\n\n".join([self.header(), "补一个边界单测\n带第二行"])))
+        self.assertEqual(self.fake.prompts[-1], ("t001", "t001: 补一个边界单测\n带第二行"))
 
         self.quiet(self.team.thread_close, "t001")
         out3, _ = self.quiet(self.team.thread_run, "t001")
@@ -1668,7 +1715,7 @@ class TestThreadAutoResume(TeamTestBase):
         self.assertTrue(spec2["allow_resume_fallback"])
         self.assertEqual(
             spec2["prompt"],
-            "\n\n".join([self.header(), "顺便看下内存曲线"]),
+            "t001: 顺便看下内存曲线",
         )
 
     def test_close_backfills_missing_session_id_for_claude_pty(self):
@@ -1700,9 +1747,7 @@ class TestThreadAutoResume(TeamTestBase):
         spec = self.fake_agy.launched[-1]
         self.assertEqual(spec["resume_sid"], "")
         self.assertFalse(spec["allow_resume_fallback"])
-        self.assertEqual(spec["prompt"], "\n\n".join([
-            self.header(), self.team.RESUME_LOST_NOTE, "继续排查",
-        ]))
+        self.assertEqual(spec["prompt"], "t001: 继续排查")
         new_cid = self.store()["t001"]["meta"]["session_id"]
         self.assertNotEqual(new_cid, stale_cid)
         s2t = self.messages("t001")[-1]
@@ -1733,7 +1778,7 @@ class TestThreadAutoResume(TeamTestBase):
         out_r, _ = self.quiet(self.team.thread_run, "t001", replace=True, prompt="replace 续接")
         self.assertIn("已续接", out_r)
         self.assertEqual(self.fake.started[-1][2][self.fake.started[-1][2].index("--resume") + 1], sid_fresh)
-        self.assertEqual(self.fake.prompts[-1][1], "\n\n".join([self.header(), "replace 续接"]))
+        self.assertEqual(self.fake.prompts[-1][1], "t001: replace 续接")
         sid_rep = self.store()["t001"]["meta"]["session_id"]
         self.assertEqual(sid_rep, sid_fresh)
         self.quiet(self.team.thread_close, "t001")
@@ -1784,9 +1829,7 @@ class TestThreadAutoResume(TeamTestBase):
         self.assertNotEqual(new_sid, stale_sid)
         self.assertEqual(len(self.fake.closed), 1)
         th_prompts = [p[1] for p in self.fake.prompts if p[0] == "t001"]
-        self.assertEqual(th_prompts, ["\n\n".join([
-            self.header(), self.team.RESUME_LOST_NOTE, "继续上次修改",
-        ])])
+        self.assertEqual(th_prompts, ["t001: 继续上次修改"])
         self.assertEqual(self.store()["t001"]["meta"]["session_id"], new_sid)
 
         self.quiet(self.team.thread_close, "t001")
@@ -1798,9 +1841,7 @@ class TestThreadAutoResume(TeamTestBase):
         self.assertEqual(len(self.fake.started), 1)
         self.assertIn("--session-id", self.fake.started[0][2])
         self.assertNotIn("--resume", self.fake.started[0][2])
-        self.assertEqual(self.fake.prompts[-1][1], "\n\n".join([
-            self.header(), self.team.RESUME_LOST_NOTE, "再追问",
-        ]))
+        self.assertEqual(self.fake.prompts[-1][1], "t001: 再追问")
 
     def test_agy_headless_level_upgrade_downgrade_and_say_resume(self):
         agy_cid = str(uuid.uuid4())
@@ -1817,10 +1858,10 @@ class TestThreadAutoResume(TeamTestBase):
         spec_deep = self.fake_agy.launched[-1]
         self.assertEqual(spec_deep["resume_sid"], agy_cid)
         self.assertEqual(spec_deep["model"], "gemini-2.5-pro")
-        head_t002 = "t002：修个 bug"
+        head_t002 = "t002:"
         self.assertEqual(
             spec_deep["prompt"],
-            "\n\n".join([head_t002, "agy 升档 deep"]),
+            f"{head_t002} agy 升档 deep",
         )
         self.assertNotIn("run_workflow", spec_deep["prompt"])
 
@@ -1834,7 +1875,7 @@ class TestThreadAutoResume(TeamTestBase):
         out_agy_fast, _ = self.quiet(self.team.thread_run, "t002", level="fast", prompt="agy 降档 fast")
         self.assertIn("已替换旧进程（level/model 变了）", out_agy_fast)
         self.assertIn("已续接", out_agy_fast)
-        self.assertEqual(self.fake_agy.launched[-1]["prompt"], "\n\n".join([head_t002, "agy 降档 fast"]))
+        self.assertEqual(self.fake_agy.launched[-1]["prompt"], f"{head_t002} agy 降档 fast")
         self.assertNotIn("run_workflow", self.fake_agy.launched[-1]["prompt"])
 
     def test_live_pane_replace_and_model_effort_level_change_resume_same_cli(self):
@@ -1868,7 +1909,7 @@ class TestThreadAutoResume(TeamTestBase):
         self.assertEqual(args_m[args_m.index("--resume") + 1], live_sid)
         self.assertEqual(args_m[args_m.index("--model") + 1], "custom-model")
         self.assertEqual(args_m[args_m.index("--effort") + 1], "low")
-        self.assertEqual(self.fake.prompts[-1][1], "\n\n".join([self.header(), "切模型和档位"]))
+        self.assertEqual(self.fake.prompts[-1][1], "t001: 切模型和档位")
         meta_m = self.store()["t001"]["meta"]
         self.assertEqual((meta_m["model"], meta_m["effort"], meta_m["session_id"]),
                          ("custom-model", "low", live_sid))
@@ -1880,7 +1921,7 @@ class TestThreadAutoResume(TeamTestBase):
         self.assertIn("已在跑", out_keep)
         self.assertEqual(len(self.fake.started), started_before)
         self.assertEqual(len(self.fake.closed), 1)
-        self.assertEqual(self.fake.prompts[-1][1], "普通追问")
+        self.assertEqual(self.fake.prompts[-1][1], "t001: 普通追问")
 
         # 3) --effort "" 清空 effort：检测 effort 变化 -> 关旧窗 -> 以 --resume 重启且不传 --effort，按新 cfg 拼头部
         out_clr, _ = self.quiet(self.team.thread_run, "t001", effort="", prompt="清空 effort")
@@ -1890,14 +1931,14 @@ class TestThreadAutoResume(TeamTestBase):
         self.assertEqual(args_clr[args_clr.index("--resume") + 1], live_sid)
         self.assertEqual(args_clr[args_clr.index("--model") + 1], "custom-model")
         self.assertNotIn("--effort", args_clr)
-        self.assertEqual(self.fake.prompts[-1][1], "\n\n".join([self.header(), "清空 effort"]))
+        self.assertEqual(self.fake.prompts[-1][1], "t001: 清空 effort")
         self.assertNotIn("effort", self.store()["t001"]["meta"])
 
         # 4) 热窗 --replace 与 --level fast 切换：同 CLI 同目录都走 --resume 且按新 cfg 拼前缀
         out_rep, _ = self.quiet(self.team.thread_run, "t001", replace=True, prompt="热窗 replace")
         self.assertIn("已替换旧 pane（--replace）", out_rep)
         self.assertIn("已续接", out_rep)
-        self.assertEqual(self.fake.prompts[-1][1], "\n\n".join([self.header(), "热窗 replace"]))
+        self.assertEqual(self.fake.prompts[-1][1], "t001: 热窗 replace")
 
         out_lvl, _ = self.quiet(self.team.thread_run, "t001", level="fast", prompt="降档 fast")
         self.assertIn("已替换旧 pane（level/model/effort 变了）", out_lvl)
@@ -1906,7 +1947,7 @@ class TestThreadAutoResume(TeamTestBase):
         self.assertEqual(args_lvl[args_lvl.index("--resume") + 1], live_sid)
         self.assertEqual(args_lvl[args_lvl.index("--model") + 1], "sonnet")
         self.assertEqual(args_lvl[args_lvl.index("--effort") + 1], "high")
-        self.assertEqual(self.fake.prompts[-1][1], "\n\n".join([self.header(), "降档 fast"]))
+        self.assertEqual(self.fake.prompts[-1][1], "t001: 降档 fast")
 
     def test_live_pane_cross_cli_cwd_machine_and_fresh_force_new_session(self):
         proj2 = os.path.join(self.tmp.name, "proj2")
@@ -2066,12 +2107,17 @@ class TestSuperUp(TeamTestBase):
 
     def test_super_profiles_support_agy_and_claude_and_reject_invalid_kind(self):
         t = self.team
-        rendered_super = os.path.join(self.super, "jobs", "rendered", "roles", "super")
-        self.assertEqual(t._profile("super"), ("agy", "gemini-2.5-pro", [
-            "--dangerously-skip-permissions", "--add-dir", rendered_super]))
-        self.assertTrue(os.path.isfile(os.path.join(rendered_super, ".agents", "hooks.json")))
-        self.assertEqual(t._profile("super-agy"), ("agy", "gemini-2.5-pro", [
-            "--dangerously-skip-permissions", "--add-dir", rendered_super]))
+        kind, model, agy_args = t._profile("super")
+        self.assertEqual((kind, model), ("agy", "gemini-2.5-pro"))
+        self.assertEqual(agy_args[0], "--dangerously-skip-permissions")
+        with open(agy_args[agy_args.index("--settings") + 1], encoding="utf-8") as fh:
+            statusline = json.load(fh)["statusLine"]
+        self.assertTrue(statusline["enabled"])
+        self.assertIn("scripts/super-statusline.py", statusline["command"])
+        self.assertTrue(os.path.isfile(os.path.join(self.super, "AGENTS.md")))
+        with open(os.path.join(self.super, ".agents", "hooks.json"), encoding="utf-8") as fh:
+            self.assertIn("super-no-ask-question", json.load(fh))
+        self.assertEqual(t._profile("super-agy"), (kind, model, agy_args))
         ckind, cmodel, cargs = t._profile("super-claude")
         self.assertEqual((ckind, cmodel), ("claude", "opus"))
         self.assertIn("--permission-mode", cargs)
@@ -2080,12 +2126,14 @@ class TestSuperUp(TeamTestBase):
         dis_idx = cargs.index("--disallowedTools")
         self.assertEqual(cargs[dis_idx + 1], "AskUserQuestion,EnterPlanMode")
         self.assertTrue(cargs[dis_idx + 2].startswith("-"))
-        self.assertEqual(cargs[cargs.index("--append-system-prompt-file") + 1],
-                         os.path.join(rendered_super, "AGENTS.md"))
+        self.assertNotIn("--append-system-prompt-file", cargs)
         hooks_path = cargs[cargs.index("--settings") + 1]
-        self.assertTrue(hooks_path.endswith(os.path.join("jobs", "claude-super-hooks.json")))
-        self.assertTrue(os.path.isfile(hooks_path))
-        self.assertEqual(cargs[cargs.index("--add-dir") + 1], self.super)
+        self.assertTrue(hooks_path.endswith(os.path.join("jobs", "claude-super-status-settings.json")))
+        with open(hooks_path, encoding="utf-8") as fh:
+            settings = json.load(fh)
+        self.assertIn("Stop", settings["hooks"])
+        self.assertIn("scripts/super-statusline.py", settings["statusLine"]["command"])
+        self.assertNotIn("--add-dir", cargs)
         self.assertEqual(t._profile("super", kind="claude"), (ckind, cmodel, cargs))
         wkind, _, wargs = t._profile("worker-claude")
         self.assertEqual(wkind, "claude")
@@ -2101,6 +2149,24 @@ class TestSuperUp(TeamTestBase):
         self.assertEqual(code, 2)
         self.assertIn("--kind", err)
         self.assertEqual(self.fake.started, [])
+
+    def test_switch_repairs_disabled_default_and_never_resumes_foreign_cli(self):
+        with open(os.path.join(self.super, "super.json"), "w") as f:
+            json.dump({"disabled_kinds": ["agy"], "super": {"kind": "agy"}, "keep": 42}, f)
+        os.makedirs(os.path.dirname(self.team._super_session_path()), exist_ok=True)
+        with open(self.team._super_session_path(), "w") as f:
+            json.dump({"kind": "retired", "session_id": str(uuid.uuid4())}, f)
+        code, out, err = self.main("switch", "--kind", "claude", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["forced_fresh"])
+        self.assertNotIn("--resume", self.fake.started[-1][-1])
+        with open(os.path.join(self.super, "super.json")) as f:
+            cfg = json.load(f)
+        self.assertEqual(cfg["super"]["kind"], "claude")
+        self.assertEqual(cfg["disabled_kinds"], ["agy"])
+        self.assertEqual(cfg["keep"], 42)
+        with open(os.path.join(self.super, "AGENTS.md")) as f:
+            self.assertIn("Super 默认 claude", f.read())
 
     def test_up_claude_launches_with_super_hooks_model_effort_and_saves_session(self):
         code, out, err = self.main("up", "--kind", "claude", "--model", "opus", "--effort", "max", "--json")
@@ -2122,11 +2188,11 @@ class TestSuperUp(TeamTestBase):
         self.assertEqual(args[args.index("--effort") + 1], "max")
         self.assertEqual(args[args.index("--permission-mode") + 1], "bypassPermissions")
         self.assertEqual(args[args.index("--disallowedTools") + 1], "AskUserQuestion,EnterPlanMode")
-        self.assertIn("--append-system-prompt-file", args)
-        self.assertTrue(args[args.index("--append-system-prompt-file") + 1].endswith(
-            os.path.join("jobs", "rendered", "roles", "super", "AGENTS.md")))
+        self.assertNotIn("--append-system-prompt-file", args)
+        self.assertNotIn("--add-dir", args)
+        self.assertTrue(os.path.isfile(os.path.join(self.super, "AGENTS.md")))
         self.assertTrue(args[args.index("--settings") + 1].endswith(
-            os.path.join("jobs", "claude-super-hooks.json")))
+            os.path.join("jobs", "claude-super-status-settings.json")))
         self.assertNotIn("--resume", args)
 
         rec = self.record()
@@ -2344,9 +2410,9 @@ class TestSuperUp(TeamTestBase):
         self.assertIn(f"Super 已续回上次会话 {sid[:8]}", out, err)
         name, kind, args = self.fake.started[-1]
         self.assertEqual((name, kind), ("super", "agy"))
-        rendered_super = os.path.join(self.super, "jobs", "rendered", "roles", "super")
         self.assertEqual(args, ["--model", "gemini-2.5-pro", "--dangerously-skip-permissions",
-                                "--add-dir", rendered_super, "--resume", sid])
+                                "--settings", os.path.join(self.super, "jobs", "agy-super-status-settings.json"),
+                                "--resume", sid])
         self.assertEqual(self.fake.agents["super"]["pane_id"], self.pane)
         self.assertEqual(self.fake.closed, [])
         self.assertEqual((self.record()["conversation_id"], self.record()["via"]), (sid, "up"))
@@ -2513,9 +2579,9 @@ class TestSuperUp(TeamTestBase):
         finally:
             os.environ.pop("HERDR_PANE_ID", None)
         chdir.assert_called_once_with(self.super)
-        rendered_super = os.path.join(self.super, "jobs", "rendered", "roles", "super")
         execvp.assert_called_once_with("agy", ["agy", "--model", "gemini-2.5-pro", "--dangerously-skip-permissions",
-                                               "--add-dir", rendered_super, "--resume", sid])
+                                               "--settings", os.path.join(self.super, "jobs", "agy-super-status-settings.json"),
+                                               "--resume", sid])
         self.assertEqual(popen.call_args[0][0][-2:], ["_adopt", self.pane])
         self.fake.agents[self.pane] = {"name": "", "agent": "agy", "agent_status": "idle", "pane_id": self.pane,
                                        "interactive_ready": True, "state_change_seq": 1, "screen": IDLE_EMPTY}
@@ -2582,7 +2648,11 @@ class TestTeamInitAndContext(TeamTestBase):
         self.assertIn("[create file] context/README.md", out)
         self.assertIn("[create file] context/projects/README.md", out)
         self.assertIn("[create file] context/infra/README.md", out)
-        self.assertIn("[create file] roles/super/AGENTS.local.md", out)
+        self.assertIn("[create file] AGENTS.md", out)
+        self.assertIn("[create file] AGENTS.local.md", out)
+        self.assertTrue(os.path.islink(os.path.join(target, "AGENTS.md")))
+        self.assertNotIn("roles/super/AGENTS.local.md", out)
+        self.assertFalse(os.path.exists(os.path.join(target, "roles")))
         self.assertNotIn("roles/worker/AGENTS.local.md", out)
         self.assertIn("完成：", out)
 
@@ -2594,6 +2664,7 @@ class TestTeamInitAndContext(TeamTestBase):
         self.assertEqual(code2, 0, err2)
         self.assertIn("[skip file]   context/projects/README.md", out2)
         self.assertIn("[skip file]   super.json", out2)
+        self.assertIn("[skip file]   AGENTS.md", out2)
         self.assertNotIn("[create file]", out2)
         self.assertEqual(read(custom_doc), "# Custom Projects Kept\n")
 
@@ -2624,8 +2695,12 @@ class TestTeamInitAndContext(TeamTestBase):
 
         # 1) super profile
         _, _, super_args = self.team._profile("super")
-        super_dir = super_args[super_args.index("--add-dir") + 1]
-        super_md = read(os.path.join(super_dir, "AGENTS.md"))
+        self.assertNotIn("--add-dir", super_args)
+        super_prompt = os.path.join(self.super, "AGENTS.md")
+        self.assertTrue(os.path.islink(super_prompt))
+        self.assertEqual(os.path.realpath(super_prompt),
+                         os.path.realpath(os.path.join(self.super, "jobs", "rendered", "AGENTS.md")))
+        super_md = read(super_prompt)
         self.assertIn("## Workspace Context 入口", super_md)
         for p in (ctx_readme, ctx_projects, ctx_infra):
             self.assertIn(f"- `{p}`", super_md)
@@ -2642,9 +2717,10 @@ class TestTeamInitAndContext(TeamTestBase):
         with open(os.path.join(self.super, "super.json"), "w", encoding="utf-8") as fh:
             json.dump({"context_files": ["context/custom-guide.md"]}, fh)
 
+        # Every launch re-renders: new context_files take effect immediately
         _, _, claude_args = self.team._profile("super", kind="claude")
-        claude_prompt_file = claude_args[claude_args.index("--append-system-prompt-file") + 1]
-        claude_md = read(claude_prompt_file)
+        self.assertNotIn("--append-system-prompt-file", claude_args)
+        claude_md = read(super_prompt)
         self.assertIn("## Workspace Context 入口", claude_md)
         self.assertIn(f"- `{extra_ctx}`", claude_md)
         self.assertNotIn(f"- `{ctx_infra}`", claude_md)
@@ -2656,35 +2732,224 @@ class TestTeamInitAndContext(TeamTestBase):
         # 4) Explicit empty context_files removes the section
         with open(os.path.join(self.super, "super.json"), "w", encoding="utf-8") as fh:
             json.dump({"context_files": []}, fh)
-        _, _, claude_args2 = self.team._profile("super", kind="claude")
-        claude_md2 = read(claude_args2[claude_args2.index("--append-system-prompt-file") + 1])
+        self.team._profile("super", kind="claude")
+        claude_md2 = read(super_prompt)
         self.assertNotIn("## Workspace Context 入口", claude_md2)
 
-    def test_super_pi_profile_and_session_lookup(self):
-        kind, _model, pi_args = self.team._profile("super", kind="pi")
-        self.assertEqual(kind, "pi")
-        self.assertIn("--approve", pi_args)
-        self.assertIn("--append-system-prompt", pi_args)
-        prompt_path = pi_args[pi_args.index("--append-system-prompt") + 1]
-        self.assertTrue(os.path.isfile(prompt_path))
-        self.assertIn("-e", pi_args)
-        ext_path = pi_args[pi_args.index("-e") + 1]
-        self.assertTrue(ext_path.endswith(os.path.join("scripts", "pi-super-hook.ts")))
+        # AGENTS.local.md private rules are layered into the render
+        with open(os.path.join(self.super, "AGENTS.local.md"), "w", encoding="utf-8") as fh:
+            fh.write("# My Private Rule XYZ\n")
+        kind, _, codex_args = self.team._profile("super-codex")
+        self.assertEqual(kind, "codex")
+        self.assertNotIn("--add-dir", codex_args)
+        self.assertNotIn("--append-system-prompt-file", codex_args)
+        self.assertIn("# My Private Rule XYZ", read(super_prompt))
+        base = read(os.path.join(REPO_ROOT, "templates", "super", "AGENTS.md")).strip()
+        self.assertTrue(read(super_prompt).startswith(base.split("<!-- runtime-kinds -->")[0]))
 
-        # _local_session_missing for pi locates *_<uuid>.jsonl under PI_HOME/sessions
-        pi_home = os.path.join(self.tmp.name, "pi-home")
-        sess_dir = os.path.join(pi_home, "sessions", "--tmp-ws--")
-        os.makedirs(sess_dir, exist_ok=True)
-        sid = "11111111-2222-3333-4444-555555555555"
-        orig_pi_home = self.team.PI_HOME
-        self.team.PI_HOME = pi_home
-        try:
-            self.assertTrue(self.team._local_session_missing("pi", sid))
-            with open(os.path.join(sess_dir, f"2026-12-10T00-00-00-000Z_{sid}.jsonl"), "w", encoding="utf-8") as fh:
-                fh.write('{"type":"session","id":"' + sid + '"}\n')
-            self.assertFalse(self.team._local_session_missing("pi", sid))
-        finally:
-            self.team.PI_HOME = orig_pi_home
+        # A regular-file AGENTS.md is a user override and is never replaced
+        os.remove(super_prompt)
+        with open(super_prompt, "w", encoding="utf-8") as fh:
+            fh.write("# Hand-written override\n")
+        self.team._profile("super")
+        self.assertFalse(os.path.islink(super_prompt))
+        self.assertEqual(read(super_prompt), "# Hand-written override\n")
+
+    def policy(self, blocked, default="agy"):
+        with open(os.path.join(self.super, "super.json"), "w") as f:
+            json.dump({"disabled_kinds": blocked, "default_worker_kind": default,
+                       "super": {"kind": default, "model": "model"}}, f)
+
+    def test_disabled_defaults_help_render_and_repair(self):
+        self.policy(["agy", "claude"])
+        self.seed([self.thread()])
+        for cmd in ("run", "up", "switch"):
+            code, out, _ = self.main(cmd, "--help")
+            self.assertEqual(code, 0)
+            self.assertIn("--kind {codex}", out)
+            self.assertNotIn("claude", out)
+            self.assertEqual(self.main(cmd, "--kind", "agy", *(["t001"] if cmd == "run" else []))[0], 2)
+        with self.assertRaisesRegex(SystemExit, "disabled_kinds"):
+            self.team.up(replace=True)
+        self.assertIn("super", self.team.live_agents())
+        with self.assertRaisesRegex(SystemExit, "disabled_kinds"):
+            self.team.thread_run("t001", cwd=self.proj)
+        self.assertEqual(self.fake_agy.launched, [])
+        self.team._profile("super-codex")
+        with open(os.path.join(self.super, "AGENTS.md")) as f:
+            prompt = f.read()
+        self.assertIn("可用 CLI 为 codex", prompt)
+        self.assertNotIn("claude", prompt)
+        self.assertIn("Ask User", prompt)
+        self.policy(["agy", "claude", "codex"])
+        self.assertIn("没有可用 CLI", self.main("--help")[1])
+        self.policy([], "codex")
+        self.quiet(self.team.thread_run, "t001", cwd=self.proj, prompt="start")
+        self.assertEqual(self.fake.started[-1][1], "codex")
+        self.policy(["codex"])
+        with self.assertRaisesRegex(SystemExit, "disabled_kinds"):
+            self.team.thread_say("t001", "more")
+        with self.assertRaisesRegex(SystemExit, "disabled_kinds"):
+            self.team.thread_run("t001", replace=True)
+        self.assertEqual(self.fake_agy.stopped, [])
+
+    def test_codex_tui_steer_notify_replay_and_reopen(self):
+        self.policy(["agy"], "codex")
+        self.seed([self.thread()])
+        t = self.team
+        t.CODEX_HOME = os.path.join(self.tmp.name, "codex")
+        self.quiet(t.thread_run, "t001", cwd=self.proj, prompt="initial", model="custom", effort="high")
+        self.assertEqual(self.fake.prompts[-1], ("t001", "t001: initial"))
+        meta = self.store()["t001"]["meta"]
+        args = self.fake.started[-1][2]
+        self.assertEqual(self.fake_agy.launched, [])
+        self.assertEqual(meta["runner"], "codex-pty")
+        self.assertEqual(args[:2], ["--model", "custom"])
+        self.assertIn("model_reasoning_effort=high", args)
+        self.assertNotIn("--add-dir", args)
+        self.assertNotIn("exec", args)
+        command = json.loads(next(x.split("=", 1)[1] for x in args if x.startswith("notify=")))
+        agent = self.fake.agents["t001"]
+        agent["agent_status"] = "working"
+        self.quiet(t.thread_say, "t001", "corrected")
+        self.assertEqual(len(self.fake.started), 1)
+        self.assertEqual(self.fake.prompts[-1], ("t001", "corrected"))
+        self.assertEqual(self.store()["t001"]["meta"]["turn_id"], meta["turn_id"])
+        self.assertEqual(self.messages()[-1]["meta"]["delivery"], "steer")
+        self.assertFalse(any(c[:2] == ("agent", "send-keys") for c in self.fake.calls))
+        sid = str(uuid.uuid4())
+        payload = {"type": "agent-turn-complete", "thread-id": sid, "turn-id": str(uuid.uuid4()),
+                   "input-messages": [self.fake.prompts[0][1], "corrected"], "last-assistant-message": "final"}
+
+        def notify(data, pane=meta["pane_id"]):
+            subprocess.run([*command, json.dumps(data)], env=dict(os.environ, HERDR_PANE_ID=pane),
+                           check=True, timeout=5)
+
+        notify(dict(payload, **{"input-messages": ["generate a title"]}))
+        notify(payload, "wrong-pane")
+        self.assertEqual(self.store()["t001"]["meta"]["run_state"], "working")
+        notify(payload)
+        notify(payload)
+        self.assertEqual(self.store()["t001"]["meta"]["session_id"], sid)
+        self.assertEqual(self.store()["t001"]["meta"]["run_state"], "idle")
+        agent["agent_status"] = "done"
+        self.quiet(t.thread_say, "t001", "corrected")
+        self.assertEqual(self.messages()[-1]["meta"]["delivery"], "prompt")
+        self.assertNotEqual(self.store()["t001"]["meta"]["turn_id"], meta["turn_id"])
+        notify(payload)  # same prompt, old native turn
+        notify(dict(payload, **{"thread-id": str(uuid.uuid4()), "turn-id": str(uuid.uuid4())}))
+        self.assertEqual(self.store()["t001"]["meta"]["run_state"], "working")
+        notify(dict(payload, **{"turn-id": str(uuid.uuid4())}))
+        outputs = [x for x in self.messages() if x["role"] == "thread_to_super"]
+        self.assertEqual([m["text"] for m in outputs], ["final", "final"])
+        self.assertEqual(len(os.listdir(command[-1])), 2)
+        self.quiet(t.thread_close, "t001")
+        closed = self.store()["t001"]["meta"]
+        self.assertEqual(closed["run_state"], "ended")
+        self.assertEqual(closed["session_id"], sid)
+        self.assertNotIn("pane_id", closed)
+        self.quiet(t.thread_say, "t001", "next")
+        self.assertEqual(self.fake.started[-1][2][-2:], ["resume", sid])
+        self.assertEqual(self.fake.prompts[-1][1], "next")
+        notify(dict(payload, **{"input-messages": ["next"], "turn-id": str(uuid.uuid4())}))
+        self.assertEqual(self.store()["t001"]["meta"]["run_state"], "working")
+        self.quiet(t.thread_run, "t001", fresh=True, prompt="fresh")
+        self.assertNotIn("resume", self.fake.started[-1][2])
+        self.assertNotIn("session_id", self.store()["t001"]["meta"])
+
+    def test_remote_codex_run_and_resume_send_same_ssh_details_but_say_is_verbatim(self):
+        self.policy([], "codex")
+        self.seed([self.thread(title="标题留在看板")])
+        t = self.team
+        t.CODEX_HOME = os.path.join(self.tmp.name, "codex")
+        task = "继续做对照图\n\n带第二行"
+        cwd = "/opt/remote-project"
+        expected = f"t001: {task}\n\n远端：buildbox:{cwd}（经 ssh buildbox 操作）"
+        self.quiet(t.thread_run, "t001", cwd=cwd, machine="buildbox", prompt=task)
+        self.assertEqual(self.fake.prompts[-1], ("t001", expected))
+        sid = str(uuid.uuid4())
+        root = os.path.join(t.CODEX_HOME, "sessions", "2026", "12", "01")
+        os.makedirs(root, exist_ok=True)
+        with open(os.path.join(root, f"rollout-{sid}.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write("{}\n")
+        t.update_board_thread("t001", {"session_id": sid, "session_kind": "codex", "session_cwd": cwd})
+        self.quiet(t.thread_run, "t001", prompt=task)
+        self.assertEqual(self.fake.prompts[-1], ("t001", expected))
+        self.quiet(t.thread_close, "t001")
+        self.quiet(t.thread_run, "t001", prompt=task)
+        self.assertEqual(self.fake.started[-1][2][-2:], ["resume", sid])
+        self.assertEqual(self.fake.prompts[-1], ("t001", expected))
+        self.quiet(t.thread_say, "t001", "  原样追问\n")
+        self.assertEqual(self.fake.prompts[-1], ("t001", "  原样追问\n"))
+        self.assertEqual(self.store()["t001"]["title"], "标题留在看板")
+
+    def test_busy_exec_is_never_replaced_by_implicit_codex_upgrade(self):
+        self.policy([], "codex")
+        self.seed([self.thread(meta={"kind": "codex", "runner": "codex-headless", "worker_pid": 1234,
+                                   "run_state": "working", "cwd": self.proj})])
+        self.fake_agy.alive_pids[1234] = "t001"
+        with self.assertRaisesRegex(SystemExit, "exec"):
+            self.team.thread_run("t001", prompt="next")
+        with self.assertRaisesRegex(SystemExit, "exec"):
+            self.team.thread_say("t001", "next")
+        self.assertEqual(self.fake_agy.stopped, [])
+        self.assertEqual(self.fake.started, [])
+
+    def test_codex_external_close_and_stale_agent(self):
+        self.seed([self.thread()])
+        t = self.team
+        t.CODEX_HOME = os.path.join(self.tmp.name, "codex")
+        self.quiet(t.thread_run, "t001", cwd=self.proj, kind="codex", prompt="initial")
+        agent = self.fake.agents["t001"]
+        agent.update(agent_status="blocked")
+        with self.assertRaisesRegex(SystemExit, "审批"):
+            t.thread_say("t001", "not allowed")
+        agent.update(agent_status="idle")
+        self.fake.pane_procs[agent["pane_id"]] = [{"argv": ["codex", "-c", "notify=[]"]}]
+        with self.assertRaisesRegex(SystemExit, "进程已被替换"):
+            t.thread_say("t001", "not allowed")
+        self.assertEqual(len(self.fake.prompts), 1)
+        old = t.open_threads()[0]
+        self.fake.agents.pop("t001")
+        issues = t._watch_one("t001", "t001", old, self.fake.agents, 45)
+        self.assertTrue(issues)
+        self.assertEqual(self.store()["t001"]["meta"]["run_state"], "ended")
+        self.assertNotIn("run_id", self.store()["t001"]["meta"])
+        self.quiet(t.thread_run, "t001", kind="codex", prompt="next")
+        t._watch_one("t001", "t001", old, {}, 45)
+        self.assertEqual(self.store()["t001"]["meta"]["run_state"], "working")
+
+    def test_codex_default_model_effort_and_reenabled_followup(self):
+        with open(os.path.join(self.super, "super.json"), "w") as f:
+            json.dump({"super": {"kind": "codex"}, "default_worker_kind": "codex"}, f)
+        t = self.team
+        t.CODEX_HOME = os.path.join(self.tmp.name, "codex")
+        self.assertEqual(t._profile("super")[1], t.LEVELS["deep"]["codex"][0])
+        self.assertEqual(t._effort_from_argv(t._effort_args("codex", "high")), "high")
+        sid = str(uuid.uuid4())
+        self.seed([self.thread(meta={"kind": "codex", "session_kind": "codex", "cwd": self.proj,
+                                    "session_id": sid, "session_cwd": self.proj, "runner": "codex-headless"})])
+        self.policy(["codex"])
+        with self.assertRaisesRegex(SystemExit, "disabled_kinds"):
+            t.thread_say("t001", "continue")
+        self.policy([])
+        self.quiet(t.thread_say, "t001", "continue")
+        self.assertEqual(self.fake.started[-1][1], "codex")
+        self.assertEqual(self.fake.started[-1][2][-2:], ["resume", sid])
+        self.assertEqual(self.fake.prompts[-1][1], "continue")
+
+    def test_legacy_thread_requires_explicit_kind_without_cross_resume(self):
+        self.policy([], "codex")
+        self.seed([self.thread(meta={"runner": "retired-headless", "model": "legacy-model",
+                                    "session_id": str(uuid.uuid4()), "cwd": self.proj})])
+        for fn, args in [(self.team.thread_say, ("t001", "more")), (self.team.thread_run, ("t001",))]:
+            with self.assertRaisesRegex(SystemExit, "team run t001 --kind"):
+                fn(*args)
+        self.assertEqual(self.fake_agy.launched, [])
+        self.quiet(self.team.thread_run, "t001", kind="codex", prompt="continue")
+        self.assertNotIn("resume", self.fake.started[-1][2])
+        self.assertNotIn("legacy-model", self.fake.started[-1][2])
+        self.assertEqual(self.messages()[0]["text"], "线上报错了")
 
 
 if __name__ == "__main__":

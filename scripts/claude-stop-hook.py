@@ -47,6 +47,21 @@ def resolve_events_dir(events_dir=None, env=None, role=None):
     return os.path.join(os.path.abspath(os.path.expanduser("~/super")), "jobs", subdir)
 
 
+def _super_transcript_path(session_id, env):
+    if not session_id or not all(ch in "0123456789abcdef-" for ch in session_id):
+        return ""
+    home = env.get("CLAUDE_CONFIG_DIR") or env.get("CLAUDE_HOME") or "~/.claude"
+    projects = os.path.join(os.path.expanduser(home), "projects")
+    try:
+        for entry in sorted(os.listdir(projects)):
+            path = os.path.join(projects, entry, f"{session_id}.jsonl")
+            if os.path.isfile(path):
+                return path
+    except OSError:
+        pass
+    return ""
+
+
 def _transcript_anchor(transcript_path):
     """用 transcript 文件大小 + 尾部最近一条记录的 uuid 构造锚点，防止相邻两轮相同短回复被误去重。"""
     if not transcript_path:
@@ -61,7 +76,7 @@ def _transcript_anchor(transcript_path):
             if st.st_size > 32768:
                 f.seek(st.st_size - 32768)
                 f.readline()
-            lines = f.read().splitlines()
+            lines = f.read(max(0, st.st_size - f.tell())).splitlines()
         for raw in reversed(lines):
             if not raw.strip():
                 continue
@@ -147,6 +162,8 @@ def build_event(payload, env=None, now=None):
     raw_msg = payload.get("last_assistant_message")
     text = raw_msg if isinstance(raw_msg, str) else ""
     transcript_path = str(payload.get("transcript_path") or "").strip()
+    if role == "super" and not transcript_path:
+        transcript_path = _super_transcript_path(session_id, env)
     bg_tasks = _summarize_background_tasks(payload.get("background_tasks")) if event_name == "Stop" else []
     crons = _summarize_session_crons(payload.get("session_crons")) if event_name == "Stop" else []
     if event_name == "StopFailure":

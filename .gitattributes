@@ -1,0 +1,2 @@
+# Keep the published Mermaid bundle byte-for-byte and review its version in THIRD_PARTY.md.
+internal/web/assets/vendor/mermaid-12.4.1.min.js -diff -whitespace
