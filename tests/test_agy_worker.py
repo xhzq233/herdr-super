@@ -953,6 +953,23 @@ pending = None
 resumed = False
 def emit(**msg):
     print(json.dumps({"jsonrpc":"2.0", **msg}), flush=True)
+def stop(text, body):
+    import socket
+    from pathlib import Path
+    path = Path(os.environ["AGY_HOME"], "brain", sid, ".system_generated", "logs", "transcript_full.jsonl")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as out:
+        for index, value in enumerate(inputs):
+            print(json.dumps(dict(step_index=index, type="USER_INPUT", source="USER_EXPLICIT",
+                                  status="DONE", content=value)), file=out)
+        print(json.dumps(dict(step_index=len(inputs), type="PLANNER_RESPONSE", source="MODEL",
+                              status="DONE", content=body)), file=out)
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.connect(os.environ["HERDR_AGY_STOP"])
+        sock.sendall((json.dumps(dict(stop=sid, idle=True, text=text))+"\n").encode())
+        sock.recv(1)
+
+inputs = []
 for line in sys.stdin:
     req = json.loads(line)
     method, params = req["method"], req["params"]
@@ -967,6 +984,44 @@ for line in sys.stdin:
     elif method == "session/prompt":
         assert params["sessionId"] == sid
         text = params["prompt"][0]["text"]
+        inputs.append(text)
+        if text == "end-only":
+            emit(id=req["id"], result={"stopReason":"end_turn"})
+            continue
+        if text == "long-stream":
+            for chunk in ("首", "长" * 80000, "尾"):
+                emit(method="session/update", params={"sessionId":sid, "update":{
+                    "sessionUpdate":"agent_message_chunk", "content":{"type":"text","text":chunk}}})
+            stop(text, "首" + "长"*80000 + "尾")
+            for _ in range(2):
+                emit(id=req["id"], result={"stopReason":"end_turn"})
+            continue
+        if text.startswith("silent-"):
+            from pathlib import Path
+            path = Path(os.environ["AGY_HOME"], "brain", sid, ".system_generated", "logs",
+                        "transcript_full.jsonl")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            step = 764 if pending else 605
+            with path.open("a") as out:
+                print(json.dumps(dict(step_index=step, type="USER_INPUT", source="USER_EXPLICIT",
+                                      status="DONE", content="<USER_REQUEST>\n" + text + "\n</USER_REQUEST>")), file=out)
+                print(json.dumps(dict(step_index=765 if pending else 763, type="PLANNER_RESPONSE",
+                                      source="MODEL", status="DONE", content=text * 10000,
+                                      tool_calls=[{}] if text == "silent-tool" else [])), file=out)
+            if pending:
+                emit(id=pending, result={"stopReason":"end_turn"})
+                emit(id=pending, result={"stopReason":"end_turn"})
+            pending = req["id"]
+            import socket
+            if text not in ("silent-cancel", "silent-old"):
+                for _ in range(2):
+                    with socket.socket(socket.AF_UNIX) as sock:
+                        sock.connect(os.environ["HERDR_AGY_STOP"])
+                        sock.sendall((json.dumps(dict(stop=sid, idle=text != "silent-background", text=text))+"\n").encode())
+            if text == "silent-tool":
+                sys.exit(1)
+            emit(method="session/update", params={"sessionId":sid, "update":{"sessionUpdate":"usage_update"}})
+            continue
         if text == "disconnect":
             sys.exit(1)
         if not resumed and not pending:
@@ -974,12 +1029,119 @@ for line in sys.stdin:
             continue
         result = {"stopReason": "end_turn"}
         if not resumed:
+            stale = {"sessionUpdate":"agent_message_chunk", "content":{"type":"text","text":"stale"}}
+            emit(method="session/update", params={"sessionId": sid, "update": stale})
             emit(id=pending, result=result)
+            emit(id=pending, result=result)
+            emit(method="session/update", params={"sessionId": "foreign", "update": stale})
         update = {"sessionUpdate": "agent_message_chunk",
                   "content": {"type": "text", "text": ("resume " if resumed else "steer ") + text}}
         emit(method="session/update", params={"sessionId": sid, "update": update})
+        stop(text, update["content"]["text"])
     emit(id=req["id"], result=result)
 ''')
+
+    def start_test_acp(self, text):
+        self.install_acp()
+        self.seed_working_thread()
+        self.write_scenario(self.make_spec(use_acp=True, prompt=text))
+        code = ("import sys; from lib import agy_worker as w; "
+                "sys.exit(w.run_worker_from_spec(sys.argv[1]))")
+        proc = subprocess.Popen([sys.executable, "-c", code, self.scenario_path], cwd=REPO_ROOT)
+
+        def cleanup():
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        self.addCleanup(cleanup)
+        return proc
+
+    def test_end_turn_alone_cannot_complete(self):
+        proc = self.start_test_acp("end-only")
+        self.assertEqual(proc.wait(timeout=5), 1)
+        self.assertEqual(self.read_thread()["meta"]["last_output_status"], "error")
+
+    def test_acp_stream_long_chunks_duplicate_end(self):
+        proc = self.start_test_acp("long-stream")
+        self.assertEqual(proc.wait(timeout=5), 0)
+        self.assertEqual(len(self.read_spool_events()), 1)
+        msgs = thread_store.read_thread_messages("t001", data_path=self.threads_file,
+                                                 threads_dir=self.threads_dir, scope="all")
+        self.assertEqual([m["text"] for m in msgs], ["首" + "长" * 80000 + "尾"])
+
+    def test_acp_silent_long_answer(self):
+        proc = self.start_test_acp("silent-正文")
+        self.assertEqual(proc.wait(timeout=5), 0)
+        self.assertEqual(self.read_thread()["meta"]["run_state"], "idle")
+        self.assertEqual(len(self.read_spool_events()), 1)
+        msgs = thread_store.read_thread_messages("t001", data_path=self.threads_file,
+                                                 threads_dir=self.threads_dir, scope="all")
+        self.assertEqual([m["text"] for m in msgs], ["silent-正文" * 10000])
+
+    def test_acp_silent_steer_only_latest_once(self):
+        proc = self.start_test_acp("silent-old")
+        self.assertTrue(wait_until(lambda: (agy_worker.read_worker_state("t001", self.threads_dir)
+                                            or {}).get("steer_socket")))
+        state = agy_worker.read_worker_state("t001", self.threads_dir)
+        agy_worker.agy_acp.steer(state, state["run_id"], "silent-new")
+        self.assertEqual(proc.wait(timeout=5), 0)
+        self.assertEqual(len(self.read_spool_events()), 1)
+        msgs = thread_store.read_thread_messages("t001", data_path=self.threads_file,
+                                                 threads_dir=self.threads_dir, scope="all")
+        self.assertEqual([m["text"] for m in msgs], ["silent-new", "silent-new" * 10000])
+
+    def test_acp_silent_unfinished_fails_once(self):
+        proc = self.start_test_acp("silent-tool")
+        self.assertEqual(proc.wait(timeout=5), 1)
+        self.assertEqual(self.read_thread()["meta"]["run_state"], "idle")
+        self.assertEqual(self.read_thread()["meta"]["last_output_status"], "error")
+        self.assertEqual(len(self.read_spool_events()), 1)
+        self.assertEqual([args[0] for args in self.read_invocations()], ["acp"])
+
+    def test_background_stop_is_progress_only(self):
+        proc = self.start_test_acp("silent-background")
+        self.assertTrue(wait_until(lambda: len(self.read_spool_events()) == 1))
+        self.assertEqual(self.read_thread()["meta"]["run_state"], "working")
+        self.assertIsNone(proc.poll())
+        self.assertEqual(self.read_spool_events()[0]["kind"], "partial")
+        proc.terminate()
+        self.assertEqual(proc.wait(timeout=5), 0)
+        self.assertEqual(len(self.read_spool_events()), 1)
+
+    def test_acp_cancel_before_recovery(self):
+        proc = self.start_test_acp("silent-cancel")
+        path = agy_worker.agy_acp._Transcript("5aa48210-b51b-46ec-bb76-236a622f6305").path
+        self.assertTrue(wait_until(lambda: path.exists() and path.stat().st_size > 0))
+        proc.terminate()
+        self.assertEqual(proc.wait(timeout=5), 0)
+        self.assertEqual(self.read_thread()["meta"]["run_state"], "ended")
+        self.assertEqual(self.read_spool_events(), [])
+
+    def test_acp_recovery_requires_new_matching_input_and_complete_tail(self):
+        acp = agy_worker.agy_acp
+        path = acp._Transcript("local").path
+        path.parent.mkdir(parents=True)
+        user = dict(type="USER_INPUT", source="USER_EXPLICIT", status="DONE", content="same")
+        answer = dict(type="PLANNER_RESPONSE", source="MODEL", status="DONE", content="answer")
+
+        def append(index, row):
+            with path.open("a") as out:
+                print(json.dumps(dict(row, step_index=index)), file=out)
+
+        append(1, user)
+        append(2, answer)
+        transcript = acp._Transcript("local")
+        append(3, answer)
+        self.assertIsNone(transcript.answer(["same"]))
+        append(4, user)
+        append(5, answer)
+        self.assertIsNone(transcript.answer(["other"]))
+        self.assertIsNone(transcript.answer(["same", "same"]))
+        self.assertEqual(transcript.answer(["same"]), (5, "answer"))
+        with path.open("a") as out:
+            out.write("{")
+        self.assertIsNone(transcript.answer(["same"]))
 
     def test_acp_disconnect_after_resume_prompt_never_replays_task(self):
         self.install_acp()

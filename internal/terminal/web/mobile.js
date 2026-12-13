@@ -23,6 +23,8 @@
   let layoutWidth = 0;
   let layoutHeight = 0;
   let fontRefreshPending = false;
+  let restoreEdge = false;
+  let deeperEdge = false;
   function terminalGeometry() {
     const container = document.querySelector("#terminal-container");
     return container
@@ -52,6 +54,12 @@
         layoutHeight = Math.round(window.innerHeight + offsetTop);
       }
       root.style.setProperty("--herdr-tty-terminal-height", `${layoutHeight}px`);
+    }
+    // Re-layout the invisible edge once after the existing iPad settle delay.
+    if (restoreEdge) {
+      restoreEdge = false;
+      deeperEdge = !deeperEdge;
+      root.style.setProperty("--pwa-edge-depth", deeperEdge ? "13px" : "12px");
     }
     let fontRefreshed = false;
     if (fontRefreshPending && window.term?.options) {
@@ -98,7 +106,7 @@
   viewport?.addEventListener("resize", scheduleViewportUpdate, { passive: true });
   viewport?.addEventListener("scroll", scheduleViewportUpdate, { passive: true });
   window.addEventListener("resize", scheduleViewportUpdate, { passive: true });
-  window.addEventListener("orientationchange", scheduleViewportUpdate, { passive: true });
+  window.addEventListener("orientationchange", restoreTerminalGeometry, { passive: true });
   window.addEventListener("resize", (event) => {
     if (isIOS || document.hidden) {
       // ttyd otherwise fits synchronously, before our stable CSS is committed.
@@ -106,9 +114,10 @@
       event.stopImmediatePropagation();
     }
   }, { capture: true });
-  function restoreTerminalGeometry() {
-    if (document.hidden) cancelViewportUpdate();
-    else scheduleViewportUpdate();
+  function restoreTerminalGeometry(event) {
+    if (document.hidden) return cancelViewportUpdate();
+    if (isIOS && navigator.standalone && (event?.type !== "pageshow" || event.persisted)) restoreEdge = true;
+    scheduleViewportUpdate();
   }
   window.addEventListener("pageshow", restoreTerminalGeometry);
   window.addEventListener("pagehide", cancelViewportUpdate);

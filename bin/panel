@@ -19,6 +19,7 @@ super-trajectory-sync 把 Super 这一轮的回复写进来时，执行窗口不
   {"text": "...", "draft": "...", "quote": "...", "reports": ["/abs/report.md"], "meta": {"thread_key": "tk_x"}}
   JSON
   panel working t001 on|off              # 手动标上 / 去掉「进行中」：不动更新时间、不投递
+  panel done t001 / panel reopen t001    # 归档并回收空闲热窗 / 重新打开卡片
   panel pin t012 / panel unpin t012      # 置顶 / 取消置顶：只改看板摆放，不动更新时间、不投递
   panel use t012 / panel use --none      # 切换 / 清空当前工作 Thread；panel use 不带参数只查看
   panel show t012 [--all] [--output [m-NNN]] [--json]
@@ -168,7 +169,7 @@ def unread_count(th):
 
 def public_thread(th):
     """--json 输出的轻量 Thread 索引：done 是用户自己的归档开关，pending_msgs 供看板内部用，不给 Super。"""
-    return {k: v for k, v in th.items() if k not in ("done", "pending_msgs", "messages")}
+    return {k: v for k, v in th.items() if k not in ("done", "done_pane_id", "done_worker_panes", "pending_msgs", "messages")}
 
 
 def working_tag(th):
@@ -508,6 +509,20 @@ def cmd_note(args):
         th = find_thread(store, args.id)
         if th is None:
             sys.exit(f"错误：未找到 Thread {args.id}")
+        msg_meta = None
+        if args.codex_turn:
+            session, turn = args.codex_turn
+            msg_meta = {"source": "codex", "session_id": session, "codex_turn": turn}
+            # Repeated Stop hooks for one turn must reuse the original message.
+            messages = thread_store.read_thread_messages(th["id"], data_path=data_path)
+            for existing in reversed(messages):
+                meta = existing.get("meta") or {}
+                if (existing.get("role") == "super" and meta.get("session_id") == session
+                        and meta.get("codex_turn") == turn):
+                    thread_store.refresh_thread_index_stats(th, messages)
+                    write_store_atomic_unlocked(data_path, store)
+                    emit(args, th, "已记录", existing["id"])
+                    return
         ts = now_iso()
         reports = normalize_reports(args.report)
         msg = thread_store.append_message_locked(
@@ -516,6 +531,7 @@ def cmd_note(args):
             data_path,
             role=args.role,
             text=text,
+            msg_meta=msg_meta,
             ts=ts,
             sender=args.sender or "",
             quote=args.quote or "",
@@ -526,8 +542,7 @@ def cmd_note(args):
             apply_meta(th, args.meta_patch)
         # --hand-back：Super 这一轮说完了，执行窗口又不在跑，就不再「进行中」。
         # 在同一把锁里按当时的 run_state 判断，刚 team run 起来的不会被清掉。
-        meta = th.get("meta") if isinstance(th.get("meta"), dict) else {}
-        if args.hand_back and meta.get("run_state") not in ("working", "open"):
+        if args.hand_back and not thread_store.any_worker_running(th):
             th["working"] = False
         # 新外部消息（incoming/user）进来时把已 Done 的 Thread 自动拉回活跃；Super 收尾/内部记录不动 done。
         if args.role in ("incoming", "user") and th.get("done") is True:
@@ -560,6 +575,30 @@ def cmd_working(args):
         if changed:
             write_store_atomic_unlocked(data_path, store)
     emit(args, th, f"已标为{WORKING_LABEL}" if want else f"已去掉{WORKING_LABEL}")
+
+
+def cmd_done(args):
+    done = args.cmd == "done"
+    data_path = threads_file_path()
+    with store_lock(data_path, exclusive=True):
+        store = read_store_unlocked(data_path)
+        th = find_thread(store, args.id)
+        if th is None:
+            sys.exit(f"错误：未找到 Thread {args.id}")
+        if done and (th["working"] or thread_store.any_worker_running(th)):
+            sys.exit(f"错误：{th['id']} 进行中，暂不能标为 Done")
+        if th["done"] != done:
+            th["done"] = done
+            meta = th.get("meta")
+            pane_id = meta.get("pane_id") if isinstance(meta, dict) else None
+            named = {name: m["pane_id"] for name, m in thread_store.worker_items(th)
+                     if name and isinstance(m.get("pane_id"), str) and m["pane_id"]}
+            if done and named:
+                th["done_worker_panes"] = named
+            if done and isinstance(pane_id, str) and pane_id:
+                th["done_pane_id"] = pane_id
+            write_store_atomic_unlocked(data_path, store)
+    print(f"{th['id']} {'已标为 Done' if done else '已重新打开'}")
 
 
 def cmd_pin(args):
@@ -751,6 +790,8 @@ def cmd_show(args):
             meta_tag = ""
             m_meta = m.get("meta")
             if isinstance(m_meta, dict) and m_meta:
+                if m_meta.get("worker_name"):
+                    role += f" · {m_meta['worker_name']}"
                 meta_inline = thread_store._format_meta_inline(m_meta) or json.dumps(m_meta, ensure_ascii=False)
                 meta_tag = f" [{meta_inline}]"
             print(f"  [{m.get('ts', '')}] {role} ({m.get('id', '')}){state}{meta_tag}: {m.get('text', '')}")
@@ -919,6 +960,7 @@ def build_parser():
     p_note.add_argument("--role", choices=VALID_NOTE_ROLES, default="super",
                         help="消息角色（super / incoming / super_to_thread / thread_to_super，默认 super）")
     p_note.add_argument("--sender", default=None, help="发送人（role=incoming 时使用）")
+    p_note.add_argument("--codex-turn", nargs=2, metavar=("SESSION", "TURN"), help=argparse.SUPPRESS)
     p_note.add_argument("--quote", default=None, help="引用原消息（可选）")
     p_note.add_argument("--draft", default=None, help="该条附带的拟回复文案（保留在时间线中，不被后续覆盖）")
     p_note.add_argument("--report", action="append", default=[], help="该条附带的 Markdown 报告路径（可重复）")
@@ -934,6 +976,12 @@ def build_parser():
     p_work.add_argument("state", choices=("on", "off"), help="on 标为进行中，off 去掉")
     p_work.add_argument("--json", action="store_true", help="输出整条 Thread JSON（默认只打一行回执）")
     p_work.set_defaults(func=cmd_working)
+
+    for name, help_text in (("done", "进行中不能标为 Done，归档后空闲热窗由同步服务关闭"),
+                            ("reopen", "重新打开已归档的 Thread")):
+        p_done = sub.add_parser(name, help=help_text)
+        p_done.add_argument("id", help="Thread ID")
+        p_done.set_defaults(func=cmd_done)
 
     for name, help_text in (("pin", "置顶 Thread（只改看板摆放：不动更新时间、不投递）"),
                             ("unpin", "取消置顶 Thread")):

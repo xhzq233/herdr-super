@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-base-path="__BASE_PATH__" data-theme="dark">
+<html lang="zh-CN" data-base-path="__BASE_PATH__" data-board-build="__BOARD_BUILD__" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
@@ -17,10 +17,11 @@
 </head>
 <body class="sv sv-page" data-mobile-view="list">
   <div class="sv-edge" aria-hidden="true"></div>
+  <div id="edge-feedback" role="status" aria-live="polite" hidden></div>
   <div id="super-shell" class="sv-shell">
   <header class="sv-topbar">
     <div class="sv-brand">
-      <span class="sv-brand-mark" aria-hidden="true">S</span>
+      <span id="brand-mark" class="sv-brand-mark" aria-hidden="true">S</span>
       <h1 id="brand-name" class="sv-brand-name">Super <span>Agent</span></h1>
     </div>
     <span id="sync-status" class="sv-sync" data-state="idle" role="status" aria-live="polite" title="连接中…">
@@ -95,6 +96,17 @@
               <button id="detail-id" class="sv-id-chip" type="button" title="复制 Thread ID"></button>
               <span id="detail-runtime" class="sv-rt" hidden></span>
             </div>
+          </div>
+          <div id="worker-menu" hidden>
+            <button id="worker-toggle" class="sv-icon-btn sv-worker-toggle" type="button" aria-expanded="false" aria-controls="detail-workers">
+              <svg class="sv-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2 20v-1a6 5 0 0 1 6-5h2a6 5 0 0 1 6 5v1M16 5a3 3 0 0 1 0 6m2 3a5 5 0 0 1 4 5v1"/></svg>
+              <span id="worker-count"></span>
+              <svg class="sv-ico sv-worker-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <section id="detail-workers" class="sv-workers" aria-label="Worker 进度" tabindex="0" hidden>
+              <div class="sv-worker-head"><strong>Worker</strong><span id="worker-summary"></span></div>
+              <div id="worker-rows"></div>
+            </section>
           </div>
           <button id="detail-files-btn" class="sv-icon-btn sv-files-btn" type="button" aria-pressed="false" aria-controls="files-pane" aria-label="文件浏览器" title="文件浏览器"><svg class="sv-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5A2 2 0 0 1 5.5 4.5h4.2l2 2h6.8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2Z"/></svg><span class="sv-files-label">文件</span></button>
         </header>

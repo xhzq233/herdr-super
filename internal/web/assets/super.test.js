@@ -1110,6 +1110,56 @@ test("thread cards show thread ID pill instead of source tag and add quiet dir l
   assert.notEqual(core.listSignature(threads, {}), core.listSignature(closed, {}));
 });
 
+test("multi-worker summary counts running and failed routes without repeating the detail tag", () => {
+  const { core, document } = loadCoreWithDOM();
+  const host = document.createElement("span");
+  const workers = [
+    { name: "audio", kind: "codex", level: "fast", state: "working", status: "error" },
+    { name: "movement", kind: "claude", level: "deep", state: "idle", status: "empty", output: "m-003" },
+  ];
+  assert.equal(core.workerSummary({ workers: workers.slice(0, 1) }), null);
+  const runtime = { workers, cwd: "/project", active: true };
+  const summary = core.workerSummary(runtime);
+  assert.equal(summary.count, "1/2");
+  assert.equal(summary.state, "error");
+  assert.equal(summary.label, "1/2 运行中 · 1 异常");
+  assert.equal(core.runtimeView(runtime).exec, summary.label);
+  core.renderRuntimeTags(host, runtime);
+  assert.equal(host.children.length, 1);
+  assert.equal(host.children[0].className, "sv-tag sv-tag-dir");
+  const rows = document.createElement("div");
+  core.renderWorkers(rows, runtime);
+  assert.equal(rows.children[0].dataset.state, "working");
+  assert.equal(rows.children[1].dataset.state, "error");
+  assert.match(rows.textContent, /m-003/);
+  workers[1].status = "auto";
+  assert.equal(core.workerSummary(runtime).state, "working");
+  workers[0].state = "ended";
+  workers[0].status = "error";
+  assert.equal(core.workerSummary(runtime).state, "idle");
+  assert.equal(core.workerSummary(runtime).count, "");
+  assert.equal(core.workerSummary(runtime).label, "已完成");
+  core.renderWorkers(rows, runtime);
+  assert.equal(rows.hidden, false);
+  assert.equal(rows.children.length, 1);
+  assert.match(rows.textContent, /movement/);
+  assert.doesNotMatch(rows.textContent, /audio|异常/);
+  workers[1].state = "ended";
+  assert.equal(core.workerSummary(runtime), null);
+  core.renderWorkers(rows, runtime);
+  assert.equal(rows.hidden, true);
+  assert.equal(rows.textContent, "");
+  assert.equal(core.runtimeView(runtime).exec, "");
+  assert.equal(core.runtimeView({ workers, kind: "codex" }), null);
+  assert.equal(core.runtimeView({ workers: workers.slice(0, 1), kind: "codex" }), null);
+  workers[1].state = "working";
+  assert.equal(core.workerSummary(runtime).count, "");
+  assert.equal(core.runtimeView(runtime).exec, "运行中");
+  core.renderWorkers(rows, runtime);
+  assert.match(rows.textContent, /movement.*m-003/);
+  assert.equal(workers[0].status, "error");
+});
+
 test("renderRuntimeTags fills the detail header slot, keeps nodes across polls, and hides when empty", () => {
   const { core, document } = loadCoreWithDOM();
   const host = document.createElement("span");
@@ -2118,7 +2168,7 @@ function fakeBoard(seed) {
 
 // Runs super-core.js plus the page script against the parsing DOM.
 const ORIGIN = "https://board.example.test";
-function loadSuperApp(script, { html = "", bodyData = {}, narrow = false, touch = false, fetch, storage = memoryStorage(), local = memoryStorage(), standalone = false, innerHeight = 844, visualViewport = null, config = null, platform = "Linux x86_64", userAgent = "Mozilla/5.0 (X11; Linux x86_64)", maxTouchPoints = 0, colorScheme = null, historyLength = 1, historyState = null, abortController = null, eventSource = null } = {}) {
+function loadSuperApp(script, { boardBuild, html = "", bodyData = {}, narrow = false, touch = false, fetch, storage = memoryStorage(), local = memoryStorage(), standalone = false, innerHeight = 844, visualViewport = null, config = null, platform = "Linux x86_64", userAgent = "Mozilla/5.0 (X11; Linux x86_64)", maxTouchPoints = 0, colorScheme = null, historyLength = 1, historyState = null, abortController = null, eventSource = null } = {}) {
   const document = makeParsingDocument();
   document.body.innerHTML = html;
   Object.assign(document.body.dataset, bodyData);
@@ -2131,7 +2181,7 @@ function loadSuperApp(script, { html = "", bodyData = {}, narrow = false, touch 
   document.hasFocus = () => focused;
   const rootProps = {};
   const rootAttrs = {};
-  const rootDataset = {};
+  const rootDataset = boardBuild ? { boardBuild } : {};
   document.documentElement = {
     dataset: rootDataset,
     attributes: rootAttrs,
@@ -2621,6 +2671,53 @@ test("new-thread composer submit: trims, sends the title only when given, clears
   assert.equal(storage.getItem(DRAFT_KEY), null);
 });
 
+test("page: worker count tracks visible workers and the last named worker remains accessible", async () => {
+  const board = fakeBoard();
+  const workers = [{ name: "default", kind: "codex", state: "working", has_pane: true }];
+  board.threads[0].runtime = { workers };
+  const app = loadSuperApp("super.js", { html: pageBodyHTML(), bodyData: { mobileView: "list" }, fetch: board.fetch });
+  await flush();
+  const menu = app.$("worker-menu");
+  const toggle = app.$("worker-toggle");
+  const count = app.$("worker-count");
+  const detail = app.$("detail-workers");
+  const rows = app.$("worker-rows");
+  assert.equal(menu.hidden, true);
+  assert.equal(count.textContent, "");
+
+  workers.push(
+    { name: "review", kind: "agy", state: "working", has_pane: false },
+    { name: "archived", kind: "agy", state: "idle", has_pane: false },
+  );
+  await app.poll();
+  assert.equal(menu.hidden, false);
+  assert.equal(count.hidden, false);
+  assert.equal(count.textContent, "2/2");
+  toggle.click();
+  assert.equal(detail.hidden, false);
+  assert.equal(rows.children.length, 2);
+  assert.doesNotMatch(rows.textContent, /archived/);
+
+  workers[0].state = "ended";
+  await app.poll();
+  assert.equal(count.hidden, true);
+  assert.equal(count.textContent, "");
+  assert.equal(toggle.attributes["aria-label"], "Worker · 运行中");
+  assert.equal(rows.children.length, 1);
+  assert.match(rows.textContent, /review/);
+  assert.doesNotMatch(rows.textContent, /default/);
+  toggle.click();
+  assert.equal(detail.hidden, true);
+  toggle.click();
+  assert.equal(detail.hidden, false);
+
+  workers[1].state = "ended";
+  await app.poll();
+  assert.equal(menu.hidden, true);
+  assert.equal(detail.hidden, true);
+  assert.equal(rows.children.length, 0);
+});
+
 test("page: + opens the composer in the detail pane, polls keep it, and a create opens the new thread despite a stale poll", async () => {
   const board = fakeBoard();
   const app = loadSuperApp("super.js", { html: pageBodyHTML(), bodyData: { mobileView: "list" }, fetch: board.fetch });
@@ -2997,7 +3094,7 @@ test("page: 标为 Done files the thread at once (card, segments, detail pill), 
   releaseDone();
   await flush();
   assert.equal(board.threads[0].done, true);
-  assert.equal(app.$("reply-feedback").textContent, "已标为 Done，不会打扰 Super");
+  assert.equal(app.$("reply-feedback").textContent, "已标为 Done，空闲工作窗口将自动关闭");
   await app.poll();
   assert.deepEqual(allCounts(app), ["1", "1", "2"]);
   assert.equal(input.value, "顺手把文档也改了");
@@ -3021,7 +3118,7 @@ test("page: 标为 Done files the thread at once (card, segments, detail pill), 
   assert.equal(board.threads[0].updated_at, "2026-11-27T06:40:00Z");
 });
 
-test("page: a working thread filed under Done stays 进行中 while listed in Done tab and updates counts", async () => {
+test("page: working threads cannot be marked Done and previously Done threads can reopen", async () => {
   const seed = pinSeed();
   seed.push({ id: "th-004", title: "灰度开关", working: true, source: "本地", summary: "", reports: [], messages: [], updated_at: "2026-11-27T06:10:00Z" });
   const board = fakeBoard(seed);
@@ -3029,24 +3126,24 @@ test("page: a working thread filed under Done stays 进行中 while listed in Do
   await flush();
   segButton(app, "working").click();
   cardOf(app, "th-002").click();
+  assert.equal(cardOf(app, "th-002").querySelector(".sv-swipe-done").disabled, true);
   clickCardDone(app, "th-002");
-  assert.deepEqual(cardIds(app), ["th-002", "th-004"], "filed under Done, it is still 进行中");
-  assert.equal(cardOf(app, "th-002").dataset.done, "true");
-  assert.equal(cardOf(app, "th-002").dataset.working, "true");
-  assert.equal(app.$("detail-status").dataset.state, "working", "the pill keeps saying 进行中");
+  cardOf(app, "th-002").querySelector(".sv-card-face").fire("contextmenu", { clientX: 40, clientY: 40 });
+  const doneItem = app.$("card-context-menu").querySelector('[data-action="done"]');
+  assert.equal(doneItem.disabled, true);
+  doneItem.click();
   await flush();
-  assert.deepEqual(board.dones, [{ id: "th-002", done: true }]);
-  assert.equal(board.threads[1].working, true, "the system's flag is left alone");
-  assert.deepEqual(allCounts(app), ["2", "2", "2"]);
+  assert.deepEqual(board.dones, []);
+  assert.equal(app.$("detail-status").dataset.state, "working");
 
+  board.threads[2].working = true;
+  await app.poll();
   segButton(app, "done").click();
-  assert.deepEqual(cardIds(app), ["th-002", "th-003"]);
   assert.deepEqual(doneState(app, "th-003"), { done: "true", aria: "重新打开" });
   clickCardDone(app, "th-003");
   await flush();
   assert.deepEqual(board.dones.at(-1), { id: "th-003", done: false });
-  assert.deepEqual(cardIds(app), ["th-002"], "reopened, it leaves Done tab at once");
-  assert.deepEqual(allCounts(app), ["3", "2", "1"]);
+  assert.deepEqual(cardIds(app), []);
   assert.equal(board.posts.length, 0);
 });
 
@@ -3894,12 +3991,102 @@ test("history guard: skips pushState when history.length === 1, arms once when >
   assert.equal(stacked.window.history.pushed.length, 2);
 });
 
+test("PWA diagnostics send only on deliberate hold and expire earlier samples", async () => {
+  const board = fakeBoard();
+  const reports = [];
+  const boardBuild = "0123456789ab-abcdef123456";
+  const app = loadSuperApp("super.js", {
+    html: pageBodyHTML(), standalone: true, boardBuild, visualViewport: { width: 1366 },
+    fetch: (url, init) => {
+      if (!url.endsWith("/api/diagnostics/top-edge")) return board.fetch(url, init);
+      reports.push(JSON.parse(init.body));
+      return Promise.resolve({ ok: reports.length > 1, json: async () => ({ id: "deadbeef" }) });
+    },
+  });
+  await flush();
+  const mark = app.$("brand-mark");
+  const pointer = { isTrusted: true, isPrimary: true, pointerId: 1, button: 0, clientX: 10, clientY: 10 };
+  const hold = () => mark.fire("pointerdown", pointer);
+  assert.equal(hold().defaultPrevented, false);
+  app.docEmit("pointerup", pointer);
+  await app.runTimers(1200);
+  hold();
+  app.docEmit("pointermove", { ...pointer, clientX: 30 });
+  await app.runTimers(1200);
+  hold();
+  await app.setHidden(true);
+  await app.runTimers(1200);
+  await app.setHidden(false);
+  assert.equal(reports.length, 0);
+  app.advance(121000);
+  app.$("reply-input").value = "private text";
+  app.docEmit("focusin", { target: app.$("reply-input") });
+  hold();
+  await app.runTimers(1200);
+  assert.match(app.$("edge-feedback").textContent, /失败/);
+  hold();
+  await app.runTimers(1200);
+  assert.match(app.$("edge-feedback").textContent, /deadbeef/);
+  assert.equal(reports.length, 2);
+  assert.equal(reports[0].build, boardBuild);
+  assert.deepEqual(reports[0].samples.map(s => s.event), ["focus", "press", "submit"]);
+  assert.doesNotMatch(JSON.stringify(reports), /private text/);
+});
+
+test("iPad PWA rechecks a silent viewport settle after the last scroll frame", async () => {
+  const app = loadSuperApp("super.js", {
+    html: pageBodyHTML(), fetch: fakeBoard().fetch, platform: "MacIntel", maxTouchPoints: 5,
+    standalone: true, touch: true, innerHeight: 992,
+    visualViewport: { width: 1366, height: 992, offsetTop: 0, offsetLeft: 0, scale: 1 },
+  });
+  await flush();
+  app.flushRAF();
+  app.runTimers(160);
+  app.vv.height = 650;
+  app.vv.offsetTop = 180;
+  app.vv.emit("resize");
+  app.vv.emit("scroll");
+  assert.equal(app.pendingTimers(160), 1);
+  app.flushRAF();
+  assert.equal(app.rootProps["--sv-vt"], "180px");
+  // The compositor settles after the final event with no new focus or resize.
+  app.vv.height = 992;
+  app.vv.offsetTop = 0;
+  app.runTimers(160);
+  assert.equal(app.rootProps["--sv-vt"], undefined);
+  assert.equal(app.rootProps["--sv-vh"], undefined);
+  assert.equal(app.document.body.dataset.keyboardOpen, undefined);
+});
+
+test("iPad PWA refreshes the edge once after foreground and persisted pageshow settle", async () => {
+  for (const standalone of [true, false]) {
+    const app = loadSuperApp("super.js", {
+      html: pageBodyHTML(), fetch: fakeBoard().fetch, platform: "MacIntel", maxTouchPoints: 5, standalone,
+    });
+    await flush();
+    assert.equal(app.document.body.dataset.ipadPwa, standalone ? "true" : undefined);
+    const depth = () => app.rootProps["--pwa-edge-depth"];
+    app.document.hidden = true;
+    app.docEmit("visibilitychange", {});
+    app.runTimers(360);
+    assert.equal(depth(), undefined);
+    app.document.hidden = false;
+    app.docEmit("visibilitychange", {});
+    app.emit("pageshow", { persisted: true });
+    app.runTimers(360);
+    assert.equal(depth(), standalone ? "13px" : undefined);
+    app.emit("orientationchange", {});
+    app.runTimers(360);
+    assert.equal(depth(), standalone ? "12px" : undefined);
+  }
+});
+
 test("every page puts a fixed, full-width, invisible band on the top edge, and the board's safe areas run through one set of variables", () => {
   const read = (f) => fs.readFileSync(path.join(__dirname, f), "utf8");
   const rule = (css, selector) => {
     const m = css.match(new RegExp(`(?:^|\\n)${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\{([^}]*)\\}`));
     assert.ok(m, `missing ${selector}`);
-    return Object.fromEntries(m[1].split(";").map((d) => d.trim()).filter(Boolean).map((d) => [d.slice(0, d.indexOf(":")).trim(), d.slice(d.indexOf(":") + 1).trim()]));
+    return Object.fromEntries(m[1].replace(/\/\*.*?\*\//gs, "").split(";").map((d) => d.trim()).filter(Boolean).map((d) => [d.slice(0, d.indexOf(":")).trim(), d.slice(d.indexOf(":") + 1).trim()]));
   };
   // WebKit takes a fixed bar >= 90% of the width and > 10px tall at the top
   // edge, reads its background-color, and skips its blur.
@@ -3907,11 +4094,16 @@ test("every page puts a fixed, full-width, invisible band on the top edge, and t
     for (const [k, v] of Object.entries({ position: "fixed", top: "0", left: "0", right: "0", "z-index": "2147483647", "pointer-events": "none", "background-clip": "text", "-webkit-background-clip": "text", color: "transparent" })) {
       assert.equal(decl[k], v, k);
     }
-    assert.ok(parseFloat(decl.height) > 10, "taller than WebKit's 10px thin-border cutoff");
+    assert.equal(decl.height, "calc(var(--pwa-edge-depth, 12px) + max(0px, var(--sv-vt, 0px)))");
     assert.equal(decl["background-color"], color);
     assert.equal(decl["backdrop-filter"], undefined);
   };
   assertBand(rule(read("super.css"), ".sv-edge"), "var(--sv-surface-1)");
+  const ipad = rule(read("super.css"), '  .sv-page[data-ipad-pwa="true"]:not([data-viewport-short="true"]):not([data-viewer-open="true"]) .sv-edge');
+  assert.equal(ipad.height, "calc(var(--sv-sat) + var(--pwa-edge-depth, 12px) + max(0px, var(--sv-vt, 0px)))");
+  assert.equal(ipad["padding-top"], "max(0px, var(--sv-vt, 0px))");
+  assert.equal(ipad["padding-bottom"], "calc(var(--pwa-edge-depth, 12px) - 6px)");
+  assert.equal(ipad["background-clip"], "content-box");
   assert.match(read("super-stream.css"), /--sv-surface-1: #111419;/, "the board's top bar color, which the band and theme-color use");
 
   const html = read("super.html");
@@ -7684,13 +7876,12 @@ test("File Browser helpers format sizes, escape code lines, and explain unavaila
   assert.match(codeHtml, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.doesNotMatch(codeHtml, /<script>/);
 
-  assert.equal(core.fileBrowserUnavailableText("no_cwd", { scope: "cwd" }).altScope, "artifacts");
-  assert.match(core.fileBrowserUnavailableText("remote_machine", { scope: "cwd", machine: "mac" }).title, /mac/);
-  assert.match(core.fileBrowserUnavailableText("not_found", { scope: "cwd", path: "/tmp/gone" }).detail, /\/tmp\/gone/);
-  assert.equal(core.fileBrowserUnavailableText("no_artifacts", { scope: "artifacts" }).altScope, "cwd");
+  assert.match(core.fileBrowserUnavailableText("no_cwd").detail, /尚未绑定/);
+  assert.match(core.fileBrowserUnavailableText("remote_machine", { machine: "mac" }).title, /mac/);
+  assert.match(core.fileBrowserUnavailableText("not_found", { path: "/tmp/gone" }).detail, /\/tmp\/gone/);
 });
 
-test("File Browser sidebar: tree expansion, scope switch, hidden toggle, code/markdown/image/binary previews, modal, mobile drawer, and 401 redirect", async () => {
+test("File Browser sidebar: working directory navigation, code/markdown/image/binary previews, modal, mobile drawer, and 401 redirect", async () => {
   const seenUrls = [];
   let lastRedirect = "";
 
@@ -7751,6 +7942,7 @@ test("File Browser sidebar: tree expansion, scope switch, hidden toggle, code/ma
             { name: "src", path: "demo/src", directory: true, kind: "dir" },
             { name: ".env", path: "demo/.env", directory: false, kind: "code", size: 12 },
             { name: "README.md", path: "demo/README.md", directory: false, kind: "markdown", size: 64 },
+            { name: "shot.png", path: "demo/shot.png", directory: false, kind: "image", size: 2048 },
             { name: "archive.bin", path: "demo/archive.bin", directory: false, kind: "binary", size: 4096 },
           ],
           truncated: true,
@@ -7795,25 +7987,6 @@ test("File Browser sidebar: tree expansion, scope switch, hidden toggle, code/ma
           can_go_up: true,
           entries: [
             { name: "main.go", path: "demo/src/main.go", directory: false, kind: "code", size: 42 },
-          ],
-          roots,
-        });
-      }
-      if (scope === "artifacts" && rel === "") {
-        return jsonResponse(200, {
-          thread_id: "t100",
-          scope: "artifacts",
-          base: "boundary",
-          available: true,
-          root_path: "/srv/super/threads/t100.d",
-          boundary_path: "/srv/super/threads/t100.d",
-          current_path: "/srv/super/threads/t100.d",
-          default_path: "",
-          path: "",
-          parent_path: "",
-          can_go_up: false,
-          entries: [
-            { name: "shot.png", path: "shot.png", directory: false, kind: "image", size: 2048 },
           ],
           roots,
         });
@@ -7863,17 +8036,17 @@ test("File Browser sidebar: tree expansion, scope switch, hidden toggle, code/ma
           message: "二进制文件不支持文本预览",
         });
       }
-      if (scope === "artifacts" && rel === "shot.png") {
+      if (scope === "cwd" && rel === "demo/shot.png") {
         return jsonResponse(200, {
           thread_id: "t100",
           scope,
           path: rel,
           name: "shot.png",
-          abs_path: "/srv/super/threads/t100.d/shot.png",
+          abs_path: "/srv/workspace/demo/shot.png",
           kind: "image",
           mime: "image/png",
           size: 2048,
-          raw_url: "/api/threads/t100/raw?scope=artifacts&base=boundary&path=shot.png",
+          raw_url: "/api/threads/t100/raw?scope=cwd&base=boundary&path=demo%2Fshot.png",
         });
       }
     }
@@ -7895,14 +8068,6 @@ test("File Browser sidebar: tree expansion, scope switch, hidden toggle, code/ma
           roots,
         });
       }
-      return jsonResponse(200, {
-        thread_id: "t101",
-        scope: "artifacts",
-        available: true,
-        root_path: "/srv/super/threads/t101.d",
-        entries: [],
-        roots,
-      });
     }
     return textResponse(404, "not found");
   };
@@ -7985,18 +8150,16 @@ test("File Browser sidebar: tree expansion, scope switch, hidden toggle, code/ma
   await flush();
   assert.match(filesPane.querySelector(".sv-fb-empty-title").textContent, /二进制文件/);
 
-  // Switch scope to 产出目录 -> preview image -> click opens native lightbox.
-  filesPane.querySelector('.sv-fb-scope-btn[data-scope="artifacts"]').click();
-  await flush();
-  filesPane.querySelector('.sv-fb-row[data-path="shot.png"]').click();
+  filesPane.querySelector(".sv-fb-back-btn").click();
+  filesPane.querySelector('.sv-fb-row[data-path="demo/shot.png"]').click();
   await flush();
   const imgLink = filesPane.querySelector("a.sv-fb-img-link");
   assert.ok(imgLink);
-  assert.equal(imgLink.dataset.svImgSrc, "/api/threads/t100/raw?scope=artifacts&base=boundary&path=shot.png");
+  assert.equal(imgLink.dataset.svImgSrc, "/api/threads/t100/raw?scope=cwd&base=boundary&path=demo%2Fshot.png");
   imgLink.click();
   const fbLb = app.document.body.querySelector(".sv-lb");
   assert.ok(fbLb, "clicking file browser image opens native lightbox");
-  assert.equal(fbLb.querySelector(".sv-lb-img").src, "/api/threads/t100/raw?scope=artifacts&base=boundary&path=shot.png");
+  assert.equal(fbLb.querySelector(".sv-lb-img").src, "/api/threads/t100/raw?scope=cwd&base=boundary&path=demo%2Fshot.png");
   assert.equal(fbLb.querySelector(".sv-lb-caption").textContent, "shot.png");
   assert.equal(fbLb.querySelector(".sv-lb-counter").textContent, "1 / 1");
 
@@ -8006,11 +8169,19 @@ test("File Browser sidebar: tree expansion, scope switch, hidden toggle, code/ma
   assert.equal(app.document.body.querySelector(".sv-lb"), null, "switching threads removes lightbox overlay cleanly");
   assert.equal(app.document.body.dataset.viewerOpen, undefined, "switching threads clears viewerOpen flag");
   assert.match(filesPane.querySelector(".sv-fb-empty-title").textContent, /mac/);
-  const altBtn = filesPane.querySelector(".sv-fb-empty-btn");
-  assert.ok(altBtn, "offers one-click switch to available artifacts root");
-  altBtn.click();
+  assert.equal(filesPane.querySelector(".sv-fb-empty-btn"), null);
+  assert.doesNotMatch(filesPane.textContent, /产出目录/);
+  assert.equal(seenUrls.some(url => url.includes("scope=artifacts")), false);
+
+  // Only the open flag was persisted. Ignore obsolete scope hints on reload.
+  app.local.setItem("herdr-super-files-scope", "artifacts");
+  const restored = loadSuperApp("super.js", { html: pageBodyHTML(), local: app.local, fetch: fetchImpl });
   await flush();
-  assert.equal(filesPane.querySelector('.sv-fb-scope-btn[data-scope="artifacts"]').getAttribute("aria-pressed"), "true");
+  const reopened = restored.$("files-pane");
+  assert.equal(reopened.hidden, false);
+  assert.equal(reopened.querySelector('[role="tablist"]'), null);
+  assert.ok(reopened.querySelector('.sv-fb-row[data-path="demo/README.md"]'));
+  assert.equal(seenUrls.some(url => url.includes("scope=artifacts")), false);
 
   // Narrow viewport drawer behavior & 401 redirect handling.
   const narrowApp = loadSuperApp("super.js", {
@@ -8543,6 +8714,10 @@ test("page: card hover overlay is completely removed & desktop right-click conte
   // Mark Done via right-click contextmenu archives th-002 out of 活跃 without switching detail.
   cardOf(app, "th-002").querySelector(".sv-card-face").fire("contextmenu", { clientX: 180, clientY: 220 });
   assert.equal(ctxMenu.querySelector('[data-action="done"]').dataset.done, "false");
+  assert.equal(ctxMenu.querySelector('[data-action="done"]').disabled, true);
+  board.threads[1].working = false;
+  await app.poll();
+  assert.equal(ctxMenu.querySelector('[data-action="done"]').disabled, false);
   ctxMenu.querySelector('[data-action="done"]').click();
   await flush();
 
@@ -8645,16 +8820,32 @@ test("page: touch left-swipe reveals Pin + Done tray, handles exclusive open/out
   assert.equal(c2New.dataset.swipeOpen, undefined);
   assert.equal(app.document.body.dataset.mobileView, "list");
 
-  // 7. Dragging left all the way past fullThreshold sets swipeFull feedback and releasing immediately marks Done!
+  // 7. A full swipe on a working thread reveals the tray without marking Done.
   c2NewFace.fire("touchstart", { touches: [touch(340, 200)] });
   c2NewFace.fire("touchmove", { touches: [touch(310, 200)] });
-  c2NewFace.fire("touchmove", { touches: [touch(100, 201)] }); // dx = -240 <= -218 fullThreshold
+  c2NewFace.fire("touchmove", { touches: [touch(100, 201)] });
   app.flushRAF();
-  assert.equal(c2New.dataset.swipeFull, "true");
-  assert.equal(c2New.querySelector(".sv-swipe-done-label").textContent, "松手 Done");
+  assert.equal(c2New.dataset.swipeFull, undefined);
   c2NewFace.fire("touchend", { touches: [] });
   await flush();
+  assert.equal(c2New.dataset.swipeOpen, "true");
+  assert.equal(c2New.querySelector(".sv-swipe-done").disabled, true);
+  assert.deepEqual(board.dones, []);
 
+  board.threads[1].working = false;
+  await app.poll();
+  app.docEmit("click", { target: app.$("filter-bar") });
+  setCardWidths(390);
+  const idleCard = cardOf(app, "th-002");
+  const idleFace = idleCard.querySelector(".sv-card-face");
+  idleFace.fire("touchstart", { touches: [touch(340, 200)] });
+  idleFace.fire("touchmove", { touches: [touch(310, 200)] });
+  idleFace.fire("touchmove", { touches: [touch(100, 201)] });
+  app.flushRAF();
+  assert.equal(idleCard.dataset.swipeFull, "true");
+  assert.equal(idleCard.querySelector(".sv-swipe-done-label").textContent, "松手 Done");
+  idleFace.fire("touchend", { touches: [] });
+  await flush();
   assert.deepEqual(board.dones.at(-1), { id: "th-002", done: true });
   assert.deepEqual(cardIds(app), ["th-001"], "full-swipe Done removes card from 活跃 immediately");
   assert.equal(app.document.body.dataset.mobileView, "list");
@@ -9793,6 +9984,16 @@ test("Batch 2C P1-8/P2-1/P1-15: incremental ?after= append, fallback on incremen
   assert.equal(msgsTrimmed[0].dataset.id, "m-054");
   assert.equal(msgsTrimmed[39].dataset.id, "m-093");
   assert.match(app.$("detail-messages").querySelector(".sv-stream-more").textContent, /还有 53 条/, "recalculated remaining = 93 - 40");
+
+  allMessages.splice(85, 0, { id: "m-094", role: "super", text: "历史补写", ts: "2026-12-05T01:25:30Z" });
+  await app.poll();
+  await flush();
+  await flush();
+  assert.deepEqual(detailReqs.slice(-2), ["?after=m-093&limit=40", "?limit=41"]);
+  const restored = app.$("detail-messages").querySelectorAll("article.sv-msg");
+  assert.equal(restored.length, 41);
+  assert.equal(restored[32].dataset.id, "m-094");
+  assert.equal(restored[40].dataset.id, "m-093");
 });
 
 test("Batch 2C P1-2/P1-3/P1-4/P1-6/P2-2..P2-5: card DOM reuse, scrollTop guard, swipe defer & wide pane, report unpin, smooth cancel, hydrateMedia compensation, autosize & debounced drafts", async () => {

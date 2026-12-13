@@ -52,6 +52,7 @@ python3 ./scripts/super-trajectory-sync.py &
 用 `team say t001 "先停下改动，只汇报排查结果"` 向同一个 Worker 发送补充指令。空闲时续聊，执行中的行为取决于 CLI。
 
 - AGY 1.5.28 及以上优先用 ACP。在同一进程、同一会话内追加提示，正在执行的工具可能继续完成。旧版本或 ACP 初始化不兼容时使用 print 模式，忙时拒收。已发出任务后不会换通道重发。
+- AGY ACP 必须配置 Stop Hook。运行 `python3 scripts/agy-stop.py --config`，把输出的顶层组并入 `~/.gemini/config/hooks.json`，保留已有组。仅 Super 启动的 ACP 进程设置 `HERDR_AGY_STOP`。后台仍在运行时回传阶段报告，仅完全空闲的 Stop 可确认完成，正文取自本轮会话记录。仅收到 end_turn 时报告缺失 Stop，不以静默时长判断成功。
 - Claude 热窗先正常入队。普通文本投递前输入框为空、投递后能确认同一工作窗口出现新队列时，发送默认的 Send Now 快捷键 `Ctrl+X Ctrl+S`。可后台运行的工具能继续工作，生成中的回复或只能在前台执行的工具可能被中断。自定义快捷键、界面差异或窗口状态变化时可能仍需等待队列。
 - Codex 使用 Herdr 原生 TUI。忙时 `team say` 通过 `herdr agent prompt` 提交 Steer，模型在可接收新输入时处理，已经启动的工具可能继续运行。空闲时直接复用窗口。发给 Super 的消息仍等空闲。
 
@@ -63,6 +64,25 @@ Codex 每轮结束调用启动参数指定的 `notify`，由 `lib/codex_worker.p
 - 更新旧部署时需让 `herdr-super-sync` 加载新版脚本以接收 `codex-pty` 事件，无需切换 Super。
 
 投递成功只说明已向 CLI 发送指令。用 `team peek t001` 核对执行情况。`team close` 取消任务，`team run --replace` 替换执行进程，纠偏不会自动执行这两项操作。
+
+### 同卡并行
+
+默认 Worker 沿用历史命令和会话。需要多人分工时，Super 给同一 Thread 的每路取一个唯一名称，同名再次 run 会尝试续接。名称以小写字母开头，可含小写字母、数字、下划线和连字符，最多 24 位。default 代表默认路。
+
+~~~sh
+team run t001 --name audio --kind claude --level fast --cwd ./audio --prompt "检查音频资源"
+team run t001 --name movement --kind codex --level deep --cwd ./game --prompt "检查移动逻辑"
+team ls t001
+team peek t001
+team peek t001 --name movement
+team say t001 --name audio "还有哪些资源缺失？"
+team close t001 --name audio
+team close t001 --all
+~~~
+
+省略名称的 run、say、close 仅操作默认路。多路时 peek 展示整卡进度。关闭保留会话记录，Done 回收各路空闲热窗，忙路完成后再回收。各路独立应用上面的续接、纠偏和异常处理规则。派单前缀统一为 tNNN:，通知带来源，例如【t001·audio·汇报】。单默认路保留旧格式。用 panel show t001 --all 查编排记录。
+
+Super 直接调度和汇总。各路不共享模型上下文，工作目录相同时仍能改到同一批文件，请划分写入范围或使用独立 worktree。默认路保留原 meta 字段，命名路写入 meta.workers，消息仍按卡统一编号。
 
 ## 配置 Super 和 Worker
 
@@ -88,6 +108,19 @@ Codex 每轮结束调用启动参数指定的 `notify`，由 `lib/codex_worker.p
 ## Super 状态栏
 
 折叠栏和展开面板的上下文显示登记的 Super 会话，展开面板还提供各 CLI 的账号额度。`team up` 启动 AGY 或 Claude 时会配置会话专用的采集器，保留已有的终端状态栏命令。Codex 的上下文、窗口大小和额度都来自当前 Super 在 Herdr 中可见的终端状态栏。缺少的项目显示 `--`。AGY 和 Claude 的较久读数保留时间标记并停用告警颜色。
+
+### 主屏幕 PWA 顶栏诊断
+
+出现模糊时先截图，保持当前页面，长按左上角 S 图标约 1.2 秒。成功后记下 8 位编号，失败时可再次长按。仅主屏幕独立模式启用，普通点击不提交。当前页面在内存中保留最近 120 秒、最多 640 个采样点，页面重载会清空。页面可见时每 10 秒留一个基线，滚动和尺寸变化合并采样。只有长按才通过看板 API 的 `POST /diagnostics/top-edge` 提交。诊断不含聊天、输入、按键、链接、截图和设备标识。
+
+报告在 `$SUPER_HOME/jobs/top-edge/`，按服务器接收时间（UTC）和编号命名，保留最近 20 份。登录主机后按提示编号查询，例如
+
+```sh
+id=0123abcd
+cat "${SUPER_HOME:-$HOME/super}"/jobs/top-edge/*-"$id".json
+```
+
+`build` 依次为页面引用的 JS 和 CSS 内容哈希。样本时间 `at` 是设备 Unix 毫秒。坐标单位为 CSS 像素，`viewport` 为窗口宽高，`visual` 为可视区宽、高、左偏移、上偏移和缩放比例，`scroll` 为页面横纵、列表纵向、详情纵向滚动量。`shell`、`header`、`edge` 依次记录各元素的左、上、宽、高。另有色带背景色、透明度、裁剪方式、方向、前后台、编辑焦点与键盘布局推断。网页无法读出系统合成的模糊效果，需结合现场截图判断。
 
 ## AGY 账号槽位与 Usage
 

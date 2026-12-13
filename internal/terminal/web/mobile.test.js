@@ -1812,3 +1812,17 @@ test("super-entry.js navigates to / via location.replace without stacking histor
   const mobileCSS = fs.readFileSync(path.join(__dirname, "mobile.css"), "utf8");
   assert.match(mobileCSS, /(?:^|\n)html,\s*\nbody\s*\{\s*\n\s*overscroll-behavior:\s*none;/);
 });
+
+test("standalone iPad re-lays out the top edge on return, not on every viewport update", () => {
+  const app = loadTouchMobile({ standalone: true, deferTimers: true });
+  const depth = () => app.rootStyle("--pwa-edge-depth");
+  app.setHidden(true);
+  app.runTimers();
+  assert.equal(depth(), undefined);
+  app.setHidden(false);
+  app.runTimers();
+  assert.equal(depth(), "13px");
+  app.dispatchWindow("resize", { stopImmediatePropagation() {} });
+  app.runTimers();
+  assert.equal(depth(), "13px");
+});

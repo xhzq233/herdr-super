@@ -345,15 +345,15 @@ def _update_board_meta_fenced(
     try:
         with thread_store.store_lock(threads_file, exclusive=True):
             store = thread_store.read_store_unlocked(threads_file)
-            th = thread_store.find_thread(store, tid)
+            th = thread_store.find_thread(store, thread_store.split_target(tid)[0])
             if th is None:
                 return False
-            meta = th.get("meta") if isinstance(th.get("meta"), dict) else {}
-            if run_id and meta.get("run_id") and meta.get("run_id") != run_id:
+            meta = thread_store.worker_meta(th, tid)
+            if run_id and meta.get("run_id") != run_id:
                 return False
             if require_working and meta.get("run_state") not in ("working", "open"):
                 return False
-            thread_store.apply_meta(th, patch)
+            thread_store.apply_worker_meta(th, tid, patch)
             thread_store.write_store_atomic_unlocked(threads_file, store)
             return True
     except (OSError, ValueError):
@@ -378,11 +378,13 @@ def _record_completion(
     threads_dir = str(spec["threads_dir"])
     events_dir = str(spec["events_dir"])
 
+    card, name = thread_store.split_target(tid)
+    peek_target = f"{card} --name {name}" if name else card
     body = thread_store.reply_body(text)
     display_label = worker_display_label(spec.get("cli_kind"))
     if kind == "empty":
         archive_text = f"（本轮模型返回空正文：{display_label}）"
-        short_hint = f"本轮模型返回空正文（{display_label}），请 team peek {tid} 查看日志或 team say 追问。"
+        short_hint = f"本轮模型返回空正文（{display_label}），请 team peek {peek_target} 查看日志或 team say 追问。"
     elif kind == "error":
         prefix = f"{display_label} 异常（exit={exit_code}" + (f": {error_detail}" if error_detail else "") + ")"
         archive_text = f"{prefix}\n{body}".strip() if body else prefix
@@ -419,11 +421,11 @@ def _record_completion(
 
     with thread_store.store_lock(threads_file, exclusive=True):
         store = thread_store.read_store_unlocked(threads_file)
-        th = thread_store.find_thread(store, tid)
+        th = thread_store.find_thread(store, thread_store.split_target(tid)[0])
         if th is None:
             return None, False
-        meta = th.get("meta") if isinstance(th.get("meta"), dict) else {}
-        if run_id and meta.get("run_id") and meta.get("run_id") != run_id:
+        meta = thread_store.worker_meta(th, tid)
+        if run_id and meta.get("run_id") != run_id:
             return None, False
         if meta.get("run_state") not in ("working", "open"):
             return None, False
@@ -434,36 +436,40 @@ def _record_completion(
             threads_file,
             role="thread_to_super",
             text=archive_text,
-            msg_meta=msg_meta,
+            msg_meta=thread_store.worker_message(tid, msg_meta),
             threads_dir=threads_dir,
         )
         msg_id = str(msg["id"])
         meta_patch: dict[str, Any] = {
+            "last_output_id": msg_id, "last_output_status": kind,
             "run_state": "idle",
             "worker_pid": None,
             "worker_pid_token": None,
             "last_active": stamp_sec,
             "last_report": f"{kind} · {stamp_min} · {first_line}",
         }
+        if kind == "partial":
+            for key in ("run_state", "worker_pid", "worker_pid_token"):
+                meta_patch.pop(key)
         if conversation_id:
             meta_patch["session_id"] = conversation_id
             meta_patch["session_kind"] = cli_kind
             if spec.get("cwd"):
                 meta_patch["session_cwd"] = str(spec["cwd"])
-        thread_store.apply_meta(th, meta_patch)
+        thread_store.apply_worker_meta(th, tid, meta_patch)
         thread_store.write_store_atomic_unlocked(threads_file, store)
         claimed = True
 
     if not claimed or not msg_id:
         return None, False
 
-    msg_path = thread_store.messages_file_path(tid, data_path=threads_file, threads_dir=threads_dir)
+    msg_path = thread_store.messages_file_path(th["id"], data_path=threads_file, threads_dir=threads_dir)
     if short_hint:
         body_short = short_hint
     elif kind == "error" and not body:
-        body_short = f"{archive_text}，请 team peek {tid} 查看日志。"
+        body_short = f"{archive_text}，请 team peek {peek_target} 查看日志。"
     else:
-        body_short = thread_store.format_worker_delivery(tid, msg_id, archive_text, msg_path=msg_path)
+        body_short = thread_store.format_worker_delivery(card, msg_id, archive_text, msg_path=msg_path)
 
     runner_name = runner_name_for(spec.get("cli_kind"))
 
@@ -471,7 +477,7 @@ def _record_completion(
         "version": 1,
         "source": runner_name,
         "already_recorded": True,
-        "tid": tid,
+        "tid": card, "worker_name": name,
         "run_id": run_id,
         "msg_id": msg_id,
         "kind": kind,
@@ -516,7 +522,11 @@ def _run_single_attempt(
 
         def update(event):
             typ = event.get("sessionUpdate")
-            if typ == "tool_call":
+            if typ == "super_background" and not cancel_flag["cancelled"]:
+                _record_completion(spec, kind="partial", conversation_id=event["sid"],
+                                   text="【后台任务仍在运行】\n" + event["body"],
+                                   duration_seconds=None, usage=None, exit_code=0)
+            elif typ == "tool_call":
                 state["step_count"] += 1
                 state["last_tool"] = str(event.get("title") or "tool")[:140]
                 log(f"TOOL START {state['last_tool']}")

@@ -44,6 +44,7 @@ var loginTemplate = template.Must(template.New("login").Parse(`<!doctype html>
     :root { color-scheme: dark; background: #111419; font: 16px/1.5 ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
     * { box-sizing: border-box; }
     body { min-height: 100dvh; margin: 0; display: grid; place-items: center; padding: 24px; background: #111419; color: #e6e9ef; }
+    .sv-edge { position: fixed; top: 0; left: 0; right: 0; height: 12px; pointer-events: none; background-color: #111419; }
     main { width: min(100%, 360px); }
     h1 { margin: 0 0 6px; font-size: 24px; letter-spacing: -.02em; }
     p { margin: 0 0 22px; color: #9399a8; }
@@ -56,6 +57,7 @@ var loginTemplate = template.Must(template.New("login").Parse(`<!doctype html>
   </style>
 </head>
 <body>
+  <div class="sv-edge" aria-hidden="true"></div>
   <main>
     <h1>{{.Title}}</h1>
     <p>Sign in to open the Super board.</p>

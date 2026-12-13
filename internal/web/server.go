@@ -392,6 +392,8 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request, rel string) {
 	switch {
 	case rel == "/config":
 		serveSuperConfig(w, r, s.cfg)
+	case rel == "/diagnostics/top-edge":
+		serveTopEdgeDiagnostic(w, r, s.cfg)
 	case rel == "/counts":
 		serveSuperCounts(w, r, s.cfg)
 	case rel == "/quota":

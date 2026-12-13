@@ -5,7 +5,7 @@ Stage 1 — Super 轨迹同步（Super → 看板）：
   - AGY Super：增量 tail brain/<cid>/.../transcript.jsonl（+ transcript_full）。
   - Claude Super：消费 jobs/super-events/*.json（由 claude-stop-hook.py 以 SUPER_HOOK_ROLE=super 落盘），
     并按 Stop 锚点读取 Claude JSONL，恢复该轮触发 Thread 与显式选卡回执。
-  - Codex Super：消费 codex-super-notify.py 的事件，按 turn ID 从 rollout JSONL 读取该轮的输入、选卡和最终回复。
+  - Codex Super 单独由 codex-super-stop.py 触发，守护进程不读取其轨迹。
   把 Super 每轮最终回复整条写进本轮 Thread（本轮最后一次 panel use，或触发本轮的
   【看板回复】tNNN / 【tNNN·汇报|空回复|异常|ready|waiting|blocked|failed】（兼容旧 th-NNN）；都没有则只留终端）。
   写入用 panel note --hand-back：执行窗口不在跑（meta.run_state 不是 working / open）就去掉「进行中」；用户的 Done 不碰。
@@ -82,6 +82,7 @@ POST_TIMEOUT = 120
 POST_RETRIES = 3
 DELIVER_MAX_ATTEMPTS = 10
 DELIVER_LOG_INTERVAL = 60.0
+DELIVER_CONFIRM_MS = 6000
 
 TASK_LIMIT = 50           # 单会话跟踪的后台任务上限
 
@@ -92,7 +93,7 @@ SUPER_ERROR_SUFFIX = "⚠️（Super 本轮执行异常终止，内容可能不�
 # 触发本轮的输入开头：看板回复（panel-deliver）、自动汇报（阶段汇报/汇报/空回复/异常）及兼容期旧 team report（统一兼容 tNNN / th-NNN）
 TRIGGER_RES = (
     re.compile(r"^【看板回复】(?:th-|t)(\d{1,6})(?=[\s\[]|$)"),
-    re.compile(r"^【(?:th-|t)(\d{1,6})·(?:阶段汇报|汇报|空回复|异常|ready|waiting|blocked|failed)】"),
+    re.compile(r"^【(?:th-|t)(\d{1,6})·(?:([a-z][a-z0-9_-]{0,23})·)?(?:阶段汇报|汇报|空回复|异常|ready|waiting|blocked|failed)】"),
 )
 # panel use 的回执（bin/panel cmd_use）：切换、清空；只查看的「当前工作 Thread：」不算
 USE_SET_RE = re.compile(r"^已切到工作 Thread (?:th-|t)(\d{1,6})(?=\s|$)")
@@ -315,6 +316,11 @@ def trigger_thread(content):
     return None
 
 
+def trigger_worker(content):
+    match = TRIGGER_RES[1].match(user_text(content))
+    return match.group(2) if match else None
+
+
 def use_receipt(text):
     """工具输出里 panel use 的回执：以最后一次为准，切换返回 tNNN，清空返回 "none"，没有返回 None。"""
     found = None
@@ -401,7 +407,7 @@ def track(turn, rec, content):
     """按一条 transcript 记录推进 Super 本轮绑定（同一条记录重复喂也不会变）；content 是全文（截断时已补齐）。"""
     kind = rec.get("type")
     if kind == "USER_INPUT":
-        turn.update(new_turn(), trigger=trigger_thread(content), open=True)
+        turn.update(new_turn(), trigger=trigger_thread(content), worker_name=trigger_worker(content), open=True)
     elif kind == "PLANNER_RESPONSE":
         calls = rec.get("tool_calls") or []
         if not calls:
@@ -480,7 +486,7 @@ def parse_claude_super_turn(transcript_path, fallback_text="", *, anchor="", cut
             if user_input and not internal_input:
                 matching_turn = capture_match()
                 turn = new_turn()
-                turn.update(trigger=trigger_thread(user_input), open=True)
+                turn.update(trigger=trigger_thread(user_input), worker_name=trigger_worker(user_input), open=True)
                 assistant_texts = []
                 route_calls.clear()
             elif results:
@@ -560,15 +566,17 @@ def _codex_output_texts(output):
     return out
 
 
-def parse_codex_super_turn(transcript_path, fallback_text="", *, anchor=""):
-    """Match Codex notify's turn ID to its rollout boundaries before resolving a route."""
+def parse_codex_super_turn(transcript_path, *, anchor, records=None):
+    """Resolve a completed rollout turn using only its own input and route receipts."""
     target = anchor[5:] if anchor.startswith("turn:") else ""
+    if not target:
+        return parsed_turn(new_turn(), [], ready=False)
     current = ""
     matched = False
     turn = new_turn()
     assistant_texts = []
     route_calls = set()
-    for rec in transcript_records(transcript_path, anchor):
+    for rec in records if records is not None else transcript_records(transcript_path, anchor):
         rtype = rec.get("type")
         item = rec.get("payload")
         if not isinstance(item, dict):
@@ -578,11 +586,11 @@ def parse_codex_super_turn(transcript_path, fallback_text="", *, anchor=""):
             item.get("agent_role") or item.get("parent_thread_id")
             or isinstance(item.get("source"), dict) and "subagent" in item["source"]
         ):
-            return parsed_turn(new_turn(), [], fallback_text)
+            return parsed_turn(new_turn(), [], "")
         if rtype == "turn_context" or (rtype == "event_msg" and itype == "task_started"):
             turn_id = str(item.get("turn_id") or "")
             if turn_id and turn_id != current:
-                if target and matched:
+                if matched:
                     break
                 current = turn_id
                 matched = current == target
@@ -590,11 +598,10 @@ def parse_codex_super_turn(transcript_path, fallback_text="", *, anchor=""):
                 assistant_texts = []
                 route_calls.clear()
             continue
-        if target and not matched:
+        if not matched:
             continue
-        if rtype == "event_msg" and itype == "task_complete" and target and item.get("turn_id") == target:
-            # This marker belongs to the same completion as the notify message.
-            return parsed_turn(turn, assistant_texts, fallback_text or item.get("last_agent_message") or "")
+        if rtype == "event_msg" and itype == "task_complete" and item.get("turn_id") == target:
+            return parsed_turn(turn, assistant_texts, item.get("last_agent_message") or "")
         if rtype != "response_item":
             continue
         if itype == "message":
@@ -605,9 +612,11 @@ def parse_codex_super_turn(transcript_path, fallback_text="", *, anchor=""):
                 joined = "\n".join(texts).strip()
                 if not joined or joined.startswith(CODEX_INJECTED_USER_PREFIXES):
                     continue
-                if not target or not turn["open"]:
+                if not turn["open"]:
+                    # Manual team report uses tNNN-name; automatic delivery uses tNNN·name.
+                    joined = re.sub(r"^【(t\d+)-(?=[a-z])", r"【\1·", joined)
                     turn = new_turn()
-                    turn.update(trigger=trigger_thread(joined), open=True)
+                    turn.update(trigger=trigger_thread(joined), worker_name=trigger_worker(joined), open=True)
                     route_calls.clear()
                 assistant_texts = []
             elif role == "assistant" and item.get("phase") != "commentary":
@@ -631,9 +640,7 @@ def parse_codex_super_turn(transcript_path, fallback_text="", *, anchor=""):
                 route_calls.remove(call_id)
                 set_route_from_output(turn, _codex_output_texts(item.get("output")))
             assistant_texts = []
-    if target:
-        return parsed_turn(new_turn(), [], fallback_text, ready=False)
-    return parsed_turn(turn, assistant_texts, fallback_text)
+    return parsed_turn(new_turn(), [], ready=False)
 
 
 # ---------------------------------------------------------------- 后台任务辅助（Super Stage 1 使用）
@@ -745,6 +752,8 @@ def load_state(path, log=_log):
         if isinstance(turn, dict):  # 坏了就丢掉，下一轮从 transcript 重建
             fresh = new_turn()
             fresh.update({k: _norm_loaded_tid(turn.get(k)) for k in ("trigger", "use") if isinstance(turn.get(k), str)})
+            if thread_store.WORKER_NAME_RE.fullmatch(str(turn.get("worker_name") or "")):
+                fresh["worker_name"] = turn["worker_name"]
             fresh["open"] = turn.get("open") is True
             fresh["route_tools"] = [item is True for item in (turn.get("route_tools") or [])]
             fresh["tasks"] = [t for t in turn.get("tasks") or [] if isinstance(t, str)][-TASK_LIMIT:]
@@ -792,16 +801,54 @@ def acquire_lock(path):
 
 # ---------------------------------------------------------------- 同步器
 
-class Syncer:
+class PanelWriter:
+    def __init__(self, panel=DEFAULT_PANEL, dry_run=False, log=_log):
+        self.panel = panel
+        self.dry_run = dry_run
+        self.log = log
+
+    def _post(self, tid, body, step, why, turn=None):
+        """整条回复追加到 tid；--hand-back 让 panel 在同一把锁里看 run_state，窗口不在跑就去掉「进行中」。"""
+        cmd = [self.panel, "note", tid, "--stdin", "--hand-back"]
+        if turn and turn.get("codex_turn"):
+            cmd.extend(["--codex-turn", *turn["codex_turn"]])
+        if turn and turn.get("trigger") == tid and turn.get("worker_name"):
+            cmd.extend(["--sender", "worker:" + turn["worker_name"]])
+        return self._run_panel(cmd, body, tid, f"step {step} 整条回复，{why}")
+
+    def _run_panel(self, cmd, body, what, where):
+        if self.dry_run:
+            self.log(f"[dry-run] 会写入 {what}（{where}，{len(body)} 字）")
+            return OK
+        try:
+            p = subprocess.run(cmd, input=body, capture_output=True, text=True, timeout=POST_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            self.log(f"error: 写入 {what}（{where}）超时，可能已经写入，不再重试")
+            return FAILED
+        except OSError as e:
+            self.log(f"error: 调不起 panel（{e}），稍后重试")
+            return RETRY
+        out = f"{p.stdout}\n{p.stderr}".strip()
+        if p.returncode == 0:
+            receipt = (p.stdout or "").strip().split("\n")[0]
+            self.log(f"已写入 {what}（{where}，{len(body)} 字）" + (f"：{receipt}" if receipt else ""))
+            return OK
+        if "未找到 Thread" in out:
+            self.log(f"error: 看板里没有 {what.split()[0]}，{where} 跳过")
+            return FAILED
+        self.log(f"error: 写入 {what}（{where}）失败：{out[-200:]}")
+        return RETRY
+
+
+class Syncer(PanelWriter):
     def __init__(self, state_path=DEFAULT_STATE, panel=DEFAULT_PANEL, agy_home=DEFAULT_AGY_HOME,
                  dry_run=False, conversation=None, team=None, log=_log, clock=time.time,
                  threads_file=None, threads_dir=None, events_dir=None, super_events_dir=None,
                  prompt_lock=None, claude_home=None,
                  stop_failure_settle_sec=STOP_FAILURE_SETTLE_SEC):
+        super().__init__(panel, dry_run, log)
         self.state_path = state_path
-        self.panel = panel
         self.agy_home = agy_home
-        self.dry_run = dry_run
         self.fixed = conversation.lower() if conversation else None
         self._team = team
         self._threads_file = threads_file
@@ -813,7 +860,6 @@ class Syncer:
         self.stop_failure_settle_sec = (
             STOP_FAILURE_SETTLE_SEC if stop_failure_settle_sec is None else float(stop_failure_settle_sec)
         )
-        self.log = log
         self.clock = clock
         self.state = load_state(state_path, log)
         self.seen_set = set(self.state["seen"])
@@ -898,7 +944,12 @@ class Syncer:
         if agent.get("agent") == "claude":
             return None, f"{SUPER_AGENT_NAME} 运行在 claude，改由 Claude Stop Hook 同步"
         if agent.get("agent") == "codex":
-            return None, f"{SUPER_AGENT_NAME} 运行在 codex，改由 Codex notify 钩子同步"
+            pane = agent.get("pane_id")
+            if pane and not self.dry_run:
+                info = t.read_super_session_info() or {}
+                if info.get("kind") != "codex" or info.get("pane_id") != pane:
+                    t.capture_super_session(pane, kind="codex", via="sync")
+            return None, f"{SUPER_AGENT_NAME} 运行在 codex，由项目 Stop Hook 同步"
         if agent.get("agent") != "agy":
             return None, f"{SUPER_AGENT_NAME} 不是 agy（{agent.get('agent') or '未知'}），不跟踪"
         proc = t._find_pane_agent_proc(agent.get("pane_id"), "agy")
@@ -961,6 +1012,7 @@ class Syncer:
         now = self.clock()
         posted = self._tick_super(now)
         self._tick_workers(now)
+        self._reap_done_workers()
         self._tick_deliveries(now)
         if self.dirty:
             self._save()
@@ -1094,11 +1146,11 @@ class Syncer:
                         pass
                 continue
             ev_source = str(ev.get("source") or "").strip().lower() if isinstance(ev, dict) else ""
-            if not isinstance(ev, dict) or ev_source not in ("claude", "codex"):
+            if not isinstance(ev, dict) or ev_source != "claude":
                 if not self.dry_run:
                     self._unlink_quiet(fpath)
                 continue
-            src_label = {"codex": "Codex"}.get(ev_source, "Claude")
+            src_label = "Claude"
             agent_id = str(ev.get("agent_id") or "").strip()
             if agent_id:
                 self.log(f"跳过 {src_label} Super spool 事件 {fn}：子代理事件（agent_id={agent_id}）")
@@ -1123,44 +1175,33 @@ class Syncer:
             sid = str(ev.get("session_id") or "").strip().lower()
             pane_id = str(ev.get("pane_id") or "").strip()
             is_stop_failure = (ev_name == "StopFailure" or str(ev.get("kind") or "") == "error")
-            if ev_source == "codex":
-                tpath = str(ev.get("transcript_path") or "").strip() or codex_rollout_path(sid)
-                parsed = parse_codex_super_turn(tpath, fallback_text=ev.get("text") or "", anchor=anchor)
-                if not parsed["ready"]:
-                    if ev_ts and now - ev_ts < FULL_WAIT_SEC:
-                        continue
-                    self.log(f"warning: Codex Super 事件 {fn} 缺少匹配的轮次结束记录（{anchor}），只留终端")
+            if is_stop_failure:
+                if _is_superseded_by_newer_stop(batch, idx, ev, session_id=sid, pane_id=pane_id, now=now):
+                    self.log(f"忽略已被后续 Stop 取代的 Claude Super StopFailure 事件 {fn}")
+                    if not self.dry_run:
+                        self._unlink_quiet(fpath)
+                    continue
+                if ev_ts > 0 and self.stop_failure_settle_sec > 0 and (now - ev_ts) < self.stop_failure_settle_sec:
+                    continue
+                tpath = self._resolve_claude_transcript(ev)
+                if self._is_claude_agent_still_working(
+                    agent_name=SUPER_AGENT_NAME,
+                    pane_id=pane_id,
+                    transcript_path=tpath,
+                    ev_ts=ev_ts,
+                    anchor=anchor,
+                ):
+                    self.log(f"忽略非终态 Claude Super StopFailure 事件 {fn}：{SUPER_AGENT_NAME} 仍在运行或持续产出")
                     if not self.dry_run:
                         self._unlink_quiet(fpath)
                     continue
             else:
-                if is_stop_failure:
-                    if _is_superseded_by_newer_stop(batch, idx, ev, session_id=sid, pane_id=pane_id, now=now):
-                        self.log(f"忽略已被后续 Stop 取代的 Claude Super StopFailure 事件 {fn}")
-                        if not self.dry_run:
-                            self._unlink_quiet(fpath)
-                        continue
-                    if ev_ts > 0 and self.stop_failure_settle_sec > 0 and (now - ev_ts) < self.stop_failure_settle_sec:
-                        continue
-                    tpath = self._resolve_claude_transcript(ev)
-                    if self._is_claude_agent_still_working(
-                        agent_name=SUPER_AGENT_NAME,
-                        pane_id=pane_id,
-                        transcript_path=tpath,
-                        ev_ts=ev_ts,
-                        anchor=anchor,
-                    ):
-                        self.log(f"忽略非终态 Claude Super StopFailure 事件 {fn}：{SUPER_AGENT_NAME} 仍在运行或持续产出")
-                        if not self.dry_run:
-                            self._unlink_quiet(fpath)
-                        continue
-                else:
-                    tpath = self._resolve_claude_transcript(ev)
-                cutoff = None if anchor.startswith("sz:") else ev_ts
-                parsed = parse_claude_super_turn(
-                    tpath, fallback_text=ev.get("text") or "", anchor=anchor, cutoff=cutoff,
-                    match_reply=not is_stop_failure,
-                )
+                tpath = self._resolve_claude_transcript(ev)
+            cutoff = None if anchor.startswith("sz:") else ev_ts
+            parsed = parse_claude_super_turn(
+                tpath, fallback_text=ev.get("text") or "", anchor=anchor, cutoff=cutoff,
+                match_reply=not is_stop_failure,
+            )
 
             tid = parsed["tid"]
             binding = parsed["binding"]
@@ -1202,7 +1243,7 @@ class Syncer:
                     self._unlink_quiet(fpath)
                 continue
 
-            result = self._post(tid, post_body, f"{ev_source}:{anchor[:24]}", why)
+            result = self._post(tid, post_body, f"{ev_source}:{anchor[:24]}", why, parsed.get("turn"))
             if result == RETRY:
                 self.attempts[key] = self.attempts.get(key, 0) + 1
                 if self.attempts[key] < POST_RETRIES:
@@ -1373,7 +1414,7 @@ class Syncer:
             key = f"{cid}|{step}|{digest}|u"
         posted = 0
         if key not in self.seen_set:
-            result = self._post(tid, post_body, step, why)
+            result = self._post(tid, post_body, step, why, turn)
             if result == RETRY:
                 self.attempts[key] = self.attempts.get(key, 0) + 1
                 if self.attempts[key] < POST_RETRIES:
@@ -1385,33 +1426,6 @@ class Syncer:
         if ts is not None:
             conv["last_ts"] = max(ts, conv.get("last_ts") or 0)
         return posted
-
-    def _post(self, tid, body, step, why):
-        """整条回复追加到 tid；--hand-back 让 panel 在同一把锁里看 run_state，窗口不在跑就去掉「进行中」。"""
-        return self._run_panel([self.panel, "note", tid, "--stdin", "--hand-back"], body, tid, f"step {step} 整条回复，{why}")
-
-    def _run_panel(self, cmd, body, what, where):
-        if self.dry_run:
-            self.log(f"[dry-run] 会写入 {what}（{where}，{len(body)} 字）")
-            return OK
-        try:
-            p = subprocess.run(cmd, input=body, capture_output=True, text=True, timeout=POST_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            self.log(f"error: 写入 {what}（{where}）超时，可能已经写入，不再重试")
-            return FAILED
-        except OSError as e:
-            self.log(f"error: 调不起 panel（{e}），稍后重试")
-            return RETRY
-        out = f"{p.stdout}\n{p.stderr}".strip()
-        if p.returncode == 0:
-            receipt = (p.stdout or "").strip().split("\n")[0]
-            self.log(f"已写入 {what}（{where}，{len(body)} 字）" + (f"：{receipt}" if receipt else ""))
-            return OK
-        if "未找到 Thread" in out:
-            self.log(f"error: 看板里没有 {what.split()[0]}，{where} 跳过")
-            return FAILED
-        self.log(f"error: 写入 {what}（{where}）失败：{out[-200:]}")
-        return RETRY
 
     # ---- Stage 2：Worker Spool 消费（Claude Stop/StopFailure + AGY / Codex Headless）
 
@@ -1448,23 +1462,44 @@ class Syncer:
     def _tick_workers(self, now):
         self._tick_worker_spool(now)
 
+    def _reap_done_workers(self):
+        if self.dry_run:
+            return
+        for th in self._read_board_threads():
+            tid = th.get("id")
+            if not tid or not th.get("done"):
+                continue
+            names = list(th.get("done_worker_panes") or {})
+            if th.get("done_pane_id"):
+                names.append("")
+            for name in names:
+                try:
+                    target = thread_store.worker_target(tid, name)
+                    if self.team().reap_archived_worker(target, self._board_path()):
+                        self.log(f"{target} 已回收 Done 卡片的空闲热窗")
+                except (OSError, ValueError, self.team().HerdrError) as exc:
+                    self.log(f"{tid} 回收热窗失败，稍后重试：{exc}")
+
     def _match_claude_thread(self, threads, session_id, pane_id):
         sid = (session_id or "").strip().lower()
         pid = (pane_id or "").strip()
-        if sid:
-            for th in threads:
-                meta = th.get("meta") if isinstance(th.get("meta"), dict) else {}
-                if str(meta.get("session_id") or "").strip().lower() == sid:
-                    return th
-        if pid:
-            for th in threads:
-                meta = th.get("meta") if isinstance(th.get("meta"), dict) else {}
+        exact, fallback = [], []
+        for th in threads:
+            for name, meta in thread_store.worker_items(th):
                 kind = meta.get("kind") or meta.get("session_kind")
-                if kind == "claude" and str(meta.get("pane_id") or "").strip() == pid:
-                    cur_sid = str(meta.get("session_id") or "").strip().lower()
-                    if not cur_sid or not sid or cur_sid == sid:
-                        return th
-        return None
+                if kind and kind != "claude":
+                    continue
+                current = str(meta.get("session_id") or "").strip().lower()
+                pane = str(meta.get("pane_id") or "").strip()
+                if pid and pane and pane != pid:
+                    continue
+                if sid and current:
+                    if sid == current:
+                        exact.append((th, name, meta))
+                elif pid and pid == pane and kind == "claude":
+                    fallback.append((th, name, meta))
+        matches = exact or fallback
+        return matches[0] if len(matches) == 1 else None
 
     def _tick_worker_spool(self, now):
         spool = self._spool_dir()
@@ -1513,7 +1548,10 @@ class Syncer:
                 body_short = str(ev.get("body_short") or "")
                 msg_id = str(ev.get("msg_id") or "")
                 run_id = str(ev.get("run_id") or "")
-                key = str(ev.get("key") or "").strip() or f"w:{ev_source}|{tid}|{run_id or fn}|{msg_id}"
+                name = str(ev.get("worker_name") or "")
+                if name and not thread_store.WORKER_NAME_RE.fullmatch(name):
+                    continue
+                key = str(ev.get("key") or "").strip() or f"w:{ev_source}|{tid}|{name}|{run_id or fn}|{msg_id}"
                 if key in self.seen_set:
                     if not self.dry_run:
                         self._unlink_quiet(fpath)
@@ -1521,15 +1559,8 @@ class Syncer:
                 if self.dry_run:
                     self.log(f"[dry-run] 会入队 {tid} 自动汇报（{ev_source}/{kind}，{len(body_short)} 字）")
                     continue
-                self.state.setdefault("pending_deliveries", []).append({
-                    "key": key,
-                    "tid": tid,
-                    "kind": kind,
-                    "body_short": body_short,
-                    "detail": "",
-                    "created_at": now,
-                    "attempts": 0,
-                })
+                self._enqueue_delivery(key=key, tid=tid, worker_name=name, msg_id=msg_id,
+                                       kind=kind, body_short=body_short, now=now)
                 self._mark(key)
                 self._unlink_quiet(fpath)
                 self.log(f"已接收入队 {tid} 自动汇报（{ev_source}/{kind}，msg={msg_id or '-'}）")
@@ -1549,14 +1580,15 @@ class Syncer:
 
             if threads is None:
                 threads = self._read_board_threads()
-            th = self._match_claude_thread(threads, ev.get("session_id"), ev.get("pane_id"))
-            if th is None:
+            match = self._match_claude_thread(threads, ev.get("session_id"), ev.get("pane_id"))
+            if match is None:
                 self.log(f"跳过 Claude spool 事件 {fn}：未匹配到看板 Thread（session={str(ev.get('session_id') or '')[:8]}）")
                 if not self.dry_run:
                     self._unlink_quiet(fpath)
                 continue
+            th, name, meta = match
             tid = str(th.get("id") or "")
-            meta = th.get("meta") if isinstance(th.get("meta"), dict) else {}
+            target = thread_store.worker_target(tid, name)
             ev_name = str(ev.get("event") or "Stop")
             kind = str(ev.get("kind") or ("error" if ev_name == "StopFailure" else "auto"))
             if kind not in WORKER_KIND_TAGS:
@@ -1570,7 +1602,7 @@ class Syncer:
             sid = str(ev.get("session_id") or "").strip().lower()
             sid_or_pane = sid or str(ev.get("pane_id") or "")
             digest = hashlib.sha1(f"{kind}\n{err}\n{body}".encode("utf-8")).hexdigest()[:12]
-            key = f"w:claude|{tid}|{sid_or_pane}|{anchor}|{digest}"
+            key = f"w:claude|{target}|{sid_or_pane}|{anchor}|{digest}"
 
             if p.pane_state(meta) != "working":
                 if not _can_recover_from_stop_failure(
@@ -1594,7 +1626,7 @@ class Syncer:
                 if ev_ts > 0 and self.stop_failure_settle_sec > 0 and (now - ev_ts) < self.stop_failure_settle_sec:
                     continue
                 if self._is_claude_agent_still_working(
-                    tid=tid,
+                    tid=target,
                     pane_id=eff_pane,
                     transcript_path=self._resolve_claude_transcript(ev),
                     ev_ts=ev_ts,
@@ -1619,6 +1651,9 @@ class Syncer:
                 detail_tag=detail_tag,
                 now=now,
                 session_id=sid,
+                worker_name=name,
+                expected_pane=meta.get("pane_id"),
+                expected_turn=meta.get("turn_id"),
                 event_name=ev_name,
                 bg_tasks=bg_tasks,
                 crons=crons,
@@ -1662,11 +1697,12 @@ class Syncer:
             f"后续输出将追加到 {msg_id}（若怀疑卡死可 team peek {tid}）。"
         )
 
-    def _enqueue_delivery(self, *, key, tid, kind, body_short, detail="", msg_id="", now):
+    def _enqueue_delivery(self, *, key, tid, kind, body_short, detail="", msg_id="", now, worker_name=""):
         queue = self.state.setdefault("pending_deliveries", [])
         if msg_id:
             for item in queue:
-                if item.get("tid") == tid and item.get("msg_id") == msg_id:
+                if (item.get("tid") == tid and item.get("msg_id") == msg_id
+                        and (item.get("worker_name") or "") == worker_name):
                     item["key"] = key
                     item["kind"] = kind
                     item["body_short"] = body_short
@@ -1676,6 +1712,7 @@ class Syncer:
         queue.append({
             "key": key,
             "tid": tid,
+            "worker_name": worker_name,
             "msg_id": msg_id,
             "kind": kind,
             "body_short": body_short,
@@ -1697,6 +1734,9 @@ class Syncer:
         now,
         anchor_key="",
         session_id="",
+        worker_name="",
+        expected_pane=None,
+        expected_turn=None,
         event_name="Stop",
         bg_tasks=None,
         crons=None,
@@ -1734,7 +1774,8 @@ class Syncer:
         bp = self._board_path()
         tdir = self._threads_root()
         p = self._panel_mod()
-        msg_meta = {"source": "claude", "status": kind}
+        target = thread_store.worker_target(tid, worker_name)
+        msg_meta = thread_store.worker_message(target, {"source": "claude", "status": kind})
         if err:
             msg_meta["error"] = (f"{err}: {err_details}" if err_details else err)[:400]
         msg_id = None
@@ -1748,7 +1789,11 @@ class Syncer:
                 if th is None:
                     self.log(f"warning: 自动汇报跳过，看板里没有 {tid}")
                     return FAILED
-                meta = th.get("meta") if isinstance(th.get("meta"), dict) else {}
+                meta = thread_store.worker_meta(th, target)
+                if ((expected_pane and meta.get("pane_id") != expected_pane)
+                        or (expected_turn and meta.get("turn_id") != expected_turn)
+                        or (session_id and meta.get("session_id") and meta["session_id"].lower() != session_id)):
+                    return FAILED
                 recovered_from_stop_failure = False
                 if p.pane_state(meta) != "working":
                     if _can_recover_from_stop_failure(
@@ -1796,10 +1841,13 @@ class Syncer:
                 if action == "duplicate":
                     self._mark(key)
                     return OK
+                thread_store.apply_worker_meta(th, target, {
+                    "last_output_id": msg_id, "last_output_status": upsert_status,
+                })
                 merged_text = str(msg.get("text") or archive_text)
                 first_line = (merged_text.splitlines() or [""])[0][:80]
                 if has_bg:
-                    thread_store.apply_meta(th, {
+                    thread_store.apply_worker_meta(th, target, {
                         "run_state": "working",
                         "turn_output_msg_id": msg_id,
                         "has_pending_bg": True,
@@ -1833,7 +1881,7 @@ class Syncer:
                             "last_idle_at": None,
                             "last_idle_session_id": None,
                         })
-                    thread_store.apply_meta(th, idle_patch)
+                    thread_store.apply_worker_meta(th, target, idle_patch)
                 thread_store.write_store_atomic_unlocked(bp, store)
                 claimed = True
         except (OSError, ValueError) as e:
@@ -1854,10 +1902,15 @@ class Syncer:
             delivery_kind = kind
             short = short_hint or thread_store.format_worker_delivery(tid, msg_id, merged_text, msg_path=msg_path)
             detail_msg = ""
+        if worker_name:
+            for_prompt = f"team peek {tid}"
+            short = short.replace(for_prompt, f"{for_prompt} --name {worker_name}") if short_hint else short
+            detail_msg = detail_msg.replace(for_prompt, f"{for_prompt} --name {worker_name}")
         queued_state = self._enqueue_delivery(
             key=key,
             tid=tid,
             kind=delivery_kind,
+            worker_name=worker_name,
             body_short=short,
             detail=detail_msg,
             msg_id=msg_id,
@@ -1891,17 +1944,21 @@ class Syncer:
             self.log(f"待投递给 {SUPER_AGENT_NAME}（队列 {n} 条）：{reason}")
             self.deliver_wait = (reason, now)
 
-    def _context_tag_for(self, tid):
+    def _delivery_context(self, tid, name=""):
         bp = self._board_path()
         if not os.path.exists(bp):
-            return ""
+            return name, ""
         p = self._panel_mod()
         try:
             with p.store_lock(bp, exclusive=False):
                 th = p.find_thread(p.read_store_unlocked(bp), tid)
-            return p.context_tag(th, p.REPORT_CONTEXT_KEYS) if th else ""
+            if th and not name and (th.get("meta") or {}).get("workers"):
+                name = "default"
+            if th and name:
+                th = {"meta": thread_store.worker_meta(th, thread_store.worker_target(tid, name))}
+            return name, p.context_tag(th, p.REPORT_CONTEXT_KEYS) if th else ""
         except (OSError, ValueError):
-            return ""
+            return name, ""
 
     def _tick_deliveries(self, now):
         queue = self.state.setdefault("pending_deliveries", [])
@@ -1918,6 +1975,7 @@ class Syncer:
             return 0
         item = queue[0]
         tid = item["tid"]
+        message = f"{tid}/{item['msg_id']}" if item.get("msg_id") else tid
         kind = item.get("kind") or "auto"
         tag_kind = WORKER_KIND_TAGS.get(kind, "汇报")
         if self.dry_run:
@@ -1943,8 +2001,10 @@ class Syncer:
             if st2 not in ("idle", "done"):
                 self._log_deliver_wait(f"{SUPER_AGENT_NAME} 当前为 {st2 or 'offline'}", now)
                 return 0
-            ctx_tag = self._context_tag_for(tid)
-            head = f"【{tid}·{tag_kind}】{ctx_tag}\n" if ctx_tag else f"【{tid}·{tag_kind}】\n"
+            name = item.get("worker_name") or ""
+            name, ctx_tag = self._delivery_context(tid, name)
+            source = f"{tid}·{name}" if name else tid
+            head = f"【{source}·{tag_kind}】{ctx_tag}\n"
             body = item.get("body_short") or ""
             detail = item.get("detail") or ""
             payload = head + body + (f"\n{detail}" if detail else "")
@@ -1967,8 +2027,21 @@ class Syncer:
             t = self.team()
             herdr_error = getattr(t, "HerdrError", RuntimeError)
             try:
-                t.herdr("agent", "prompt", SUPER_AGENT_NAME, payload)
+                t.herdr("agent", "prompt", SUPER_AGENT_NAME, payload,
+                        "--wait", "--until", "working", "--timeout", str(DELIVER_CONFIRM_MS))
             except (herdr_error, OSError, ValueError, RuntimeError) as e:
+                code = getattr(e, "code", "")
+                if code == "agent_blocked":
+                    self._log_deliver_wait(f"{SUPER_AGENT_NAME} 当前为 blocked", now)
+                    return 0
+                if code in ("agent_prompt_stalled", "timeout"):
+                    # The PTY may already have received the input. Leave the report
+                    # on the board and avoid submitting it a second time.
+                    self.log(f"error: {message} 未确认 {SUPER_AGENT_NAME} 开始处理（{e}）；汇报留在看板，不自动重发")
+                    queue.pop(0)
+                    self.dirty = True
+                    self._save()
+                    return 0
                 item["attempts"] = int(item.get("attempts") or 0) + 1
                 self.dirty = True
                 if item["attempts"] >= DELIVER_MAX_ATTEMPTS:
@@ -1981,7 +2054,7 @@ class Syncer:
             self.deliver_wait = (None, 0.0)
             self.dirty = True
             self._save()
-            self.log(f"已通知 {SUPER_AGENT_NAME}：{tid}（{tag_kind}，{len(payload)} 字）")
+            self.log(f"已确认 {SUPER_AGENT_NAME} 开始处理：{message}（{tag_kind}，{len(payload)} 字）")
             return 1
         finally:
             if acquired:
@@ -2023,7 +2096,7 @@ def main(argv=None):
     ap.add_argument("--panel", default=DEFAULT_PANEL)
     ap.add_argument("--agy-home", default=DEFAULT_AGY_HOME)
     ap.add_argument("--events-dir", default=None, help="Worker spool 目录（Claude Stop Hook / AGY / Codex notify / 历史 exec）")
-    ap.add_argument("--super-events-dir", default=None, help="Super Stop Hook / notify spool 目录")
+    ap.add_argument("--super-events-dir", default=None, help="Claude Super Stop Hook spool 目录")
     ap.add_argument("--threads-dir", default=None, help="Thread 产出根目录（读写 messages.json 用）")
     args = ap.parse_args(argv)
 

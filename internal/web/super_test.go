@@ -784,9 +784,9 @@ func TestSuperRuntimeFromMetaWhitelist(t *testing.T) {
 			&superRuntime{CWD: "/Users/bob/dev/sample-app", Machine: "mac", Kind: "agy", Level: "fast", Model: "gemini-2.5-flash"},
 		},
 		{"pane only", `{"pane_id":"w3:p1","chat_id":"chat_1"}`, &superRuntime{Active: true}},
-		{"headless agy worker working without pane", `{"cwd":"/home/alice/demo-app","machine":"local","kind":"agy","level":"deep","model":"gemini-2.5-pro","run_state":"working"}`, &superRuntime{CWD: "/home/alice/demo-app", Machine: "local", Kind: "agy", Level: "deep", Model: "gemini-2.5-pro", Active: true}},
+		{"headless agy worker working without pane", `{"cwd":"/home/alice/demo-app","machine":"local","kind":"agy","level":"deep","model":"gemini-2.5-pro","run_state":"working"}`, &superRuntime{CWD: "/home/alice/demo-app", Machine: "local", Kind: "agy", Level: "deep", Model: "gemini-2.5-pro", Active: true, Running: true}},
 		{"headless agy worker idle without pane", `{"kind":"agy","model":"gemini-2.5-pro","run_state":"idle"}`, &superRuntime{Kind: "agy", Model: "gemini-2.5-pro", Active: false}},
-		{"run_state working only", `{"run_state":"working","chat_id":"chat_1"}`, &superRuntime{Active: true}},
+		{"run_state working only", `{"run_state":"working","chat_id":"chat_1"}`, &superRuntime{Active: true, Running: true}},
 		{"run_state ended only", `{"run_state":"ended","chat_id":"chat_1"}`, nil},
 		{"empty or null pane is not active", `{"cwd":"/srv/a","pane_id":"  "}`, &superRuntime{CWD: "/srv/a"}},
 		{"null pane", `{"kind":"agy","pane_id":null}`, &superRuntime{Kind: "agy"}},
@@ -803,6 +803,22 @@ func TestSuperRuntimeFromMetaWhitelist(t *testing.T) {
 				t.Fatalf("superRuntimeFromMeta(%s) = %+v, want %+v", tc.meta, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestWorkerRuntimeExposesPanePresenceAndRunningState(t *testing.T) {
+	rt := superRuntimeFromMeta(json.RawMessage(`{"run_state":"ended","workers":{
+		"headless":{"kind":"agy","run_state":"working"},
+		"history":{"kind":"agy","run_state":"idle","last_output_id":"m-001"},
+		"terminal":{"kind":"codex","run_state":"idle","pane_id":"w1:p1"}
+	}}`))
+	if rt == nil || !rt.Running || len(rt.Workers) != 4 {
+		t.Fatalf("unexpected worker runtime: %+v", rt)
+	}
+	if rt.Workers[1].HasPane || rt.Workers[1].State != "working" ||
+		rt.Workers[2].HasPane || rt.Workers[2].Output != "m-001" ||
+		!rt.Workers[3].HasPane || rt.Workers[3].State != "idle" {
+		t.Fatalf("unexpected worker views: %+v", rt.Workers)
 	}
 }
 

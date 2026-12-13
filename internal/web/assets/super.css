@@ -40,12 +40,25 @@ html[data-theme="light"] { background: #ffffff; color-scheme: light; }
   right: 0;
   left: 0;
   z-index: 2147483647;
-  height: 12px;
+  /* Keep the layout edge covered as well as the panned keyboard viewport. */
+  height: calc(var(--pwa-edge-depth, 12px) + max(0px, var(--sv-vt, 0px)));
   pointer-events: none;
   background-color: var(--sv-surface-1);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
+}
+/* The iPad status inset can change without a pan or a foreground event.
+   Follow the same inset as the header, including during a resize. Paint
+   that space plus 6px of existing clearance, without moving the controls. */
+@media (min-height: 361px) {
+  .sv-page[data-ipad-pwa="true"]:not([data-viewport-short="true"]):not([data-viewer-open="true"]) .sv-edge {
+    height: calc(var(--sv-sat) + var(--pwa-edge-depth, 12px) + max(0px, var(--sv-vt, 0px)));
+    padding-top: max(0px, var(--sv-vt, 0px));
+    padding-bottom: calc(var(--pwa-edge-depth, 12px) - 6px);
+    -webkit-background-clip: content-box;
+    background-clip: content-box;
+  }
 }
 body[data-viewer-open="true"] .sv-edge { background-color: #06080b; }
 
@@ -73,6 +86,23 @@ body[data-viewer-open="true"] .sv-edge { background-color: #06080b; }
   font-size: 12px;
   font-weight: 800;
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .25);
+}
+#brand-mark { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+#edge-feedback {
+  position: fixed;
+  z-index: 2147483646;
+  top: calc(var(--sv-vt, 0px) + var(--sv-sat) + 72px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: 90%;
+  padding: 9px 14px;
+  border: 1px solid var(--sv-hairline-2);
+  border-radius: 10px;
+  background: var(--sv-raised);
+  color: var(--sv-text);
+  box-shadow: 0 6px 22px rgba(0, 0, 0, .2);
+  pointer-events: none;
 }
 .sv-brand-name { margin: 0; font-size: 14.5px; font-weight: 650; letter-spacing: -.01em; white-space: nowrap; }
 .sv-brand-name span { color: var(--sv-text-2); font-weight: 550; }
@@ -378,6 +408,77 @@ body[data-viewer-open="true"] .sv-edge { background-color: #06080b; }
 
 .sv-detail { flex: 1 1 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
 
+#detail-view .sv-detail-head { position: relative; }
+#worker-menu { flex: none; }
+.sv .sv-worker-toggle {
+  gap: 5px;
+  border-color: var(--sv-hairline-2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.sv-worker-toggle .sv-ico { width: 16px; height: 16px; }
+.sv-worker-toggle .sv-worker-arrow { width: 12px; height: 12px; }
+.sv-worker-toggle[aria-expanded="true"] .sv-worker-arrow { transform: rotate(180deg); }
+.sv .sv-worker-toggle[aria-expanded="true"] {
+  background: var(--sv-accent-bg);
+  border-color: var(--sv-accent-line);
+}
+.sv-worker-toggle[data-state="working"] .sv-ico:first-child { color: var(--sv-green); }
+.sv-worker-toggle[data-state="error"] .sv-ico:first-child { color: var(--sv-red); }
+.sv-workers {
+  position: absolute;
+  z-index: 12;
+  top: calc(100% - 4px);
+  right: 12px;
+  width: min(366px, 100% - 24px);
+  max-height: min(60vh, 420px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 14px 4px;
+  border: 1px solid var(--sv-hairline-2);
+  border-radius: 13px;
+  background: var(--sv-raised);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, .16), 0 2px 5px rgba(0, 0, 0, .06);
+  font-size: 12px;
+  color: var(--sv-text-2);
+}
+.sv-worker-head {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--sv-hairline-2);
+  background: var(--sv-raised);
+}
+.sv-worker-head strong { color: var(--sv-text); font-size: 13px; }
+.sv-worker-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr) auto auto;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 0;
+  overflow-wrap: anywhere;
+}
+.sv-worker-row + .sv-worker-row { border-top: 1px solid var(--sv-hairline); }
+.sv-worker-row strong { color: var(--sv-text); font-weight: 600; }
+.sv-worker-output { font: 11px var(--sv-mono); color: var(--sv-text-3); min-width: 5ch; }
+.sv-worker-state { min-width: 3em; text-align: right; }
+.sv-worker-row[data-state="working"] .sv-worker-state { color: var(--sv-green); }
+.sv-worker-row[data-state="error"] .sv-worker-state { color: var(--sv-red); }
+@media (pointer: coarse) {
+  .sv .sv-worker-toggle { height: 36px; }
+}
+@media (max-width: 520px) {
+  #detail-view:has(#worker-menu:not([hidden])) .sv-detail-meta {
+    flex-wrap: nowrap;
+    gap: 5px;
+  }
+  .sv-workers { right: 8px; width: calc(100% - 16px); padding-inline: 10px; }
+  .sv-worker-row { gap: 6px; }
+}
+
 .sv-detail-head {
   flex: 0 0 auto;
   display: flex;
@@ -468,7 +569,7 @@ body[data-viewer-open="true"] .sv-edge { background-color: #06080b; }
   cursor: pointer;
 }
 .sv .sv-card-ctx-item .sv-ico { width: 14px; height: 14px; color: var(--sv-text-3); }
-.sv .sv-card-ctx-item:hover,
+.sv .sv-card-ctx-item:not(:disabled):hover,
 .sv .sv-card-ctx-item:focus-visible { background: rgba(255, 255, 255, .08); outline: none; }
 .sv .sv-card-ctx-item[data-action="pin"][aria-pressed="true"] .sv-ico { color: var(--sv-accent); }
 .sv .sv-card-ctx-item[data-action="pin"][aria-pressed="true"] .sv-pin-body { fill: currentColor; }
@@ -476,6 +577,7 @@ body[data-viewer-open="true"] .sv-edge { background-color: #06080b; }
 .sv .sv-card-ctx-item[data-action="done"][data-done="false"]:focus-visible .sv-ico { color: var(--sv-green); }
 .sv .sv-card-ctx-item[data-action="done"][data-done="true"]:hover .sv-ico,
 .sv .sv-card-ctx-item[data-action="done"][data-done="true"]:focus-visible .sv-ico { color: var(--sv-accent); }
+.sv .sv-card-ctx-item:disabled { opacity: .5; cursor: default; }
 
 .sv-detail-split {
   position: relative;
@@ -800,7 +902,7 @@ html[data-theme="light"] .sv-card-ctx-menu {
   border-color: var(--sv-hairline-2);
   box-shadow: 0 10px 28px rgba(15, 23, 42, .14), 0 1px 3px rgba(15, 23, 42, .06);
 }
-html[data-theme="light"] .sv .sv-card-ctx-item:hover,
+html[data-theme="light"] .sv .sv-card-ctx-item:not(:disabled):hover,
 html[data-theme="light"] .sv .sv-card-ctx-item:focus-visible { background: rgba(15, 23, 42, .06); }
 @media (max-width: 1100px) {
   html[data-theme="light"] .sv-files-backdrop { background: rgba(15, 23, 42, .32); }

@@ -40,10 +40,11 @@ def complete(tid, instance, board, threads, events, pane, data):
     kind = "auto" if body else "empty"
     body = body or "（本轮 Codex 返回空正文，请用 team peek 核对）"
     now = time.time()
+    card, name = thread_store.split_target(tid)
     with thread_store.store_lock(board, exclusive=True):
         store = thread_store.read_store_unlocked(board)
-        th = thread_store.find_thread(store, tid)
-        meta = (th or {}).get("meta") or {}
+        th = thread_store.find_thread(store, card)
+        meta = thread_store.worker_meta(th, tid)
         # Codex also fires notify for ephemeral title generation in the same pane.
         # Its input is a title instruction, and its session is NOT the worker's.
         if (meta.get("runner") != "codex-pty" or meta.get("kind") != "codex"
@@ -53,14 +54,15 @@ def complete(tid, instance, board, threads, events, pane, data):
                 or meta.get("codex_input") != prompt_digest(inputs[-1])):
             return
         # Reject replay even if a later turn asks the identical question.
-        messages = thread_store.read_thread_messages(tid, data_path=board, threads_dir=threads, scope="all")
+        messages = thread_store.read_thread_messages(th["id"], data_path=board, threads_dir=threads, scope="all")
         if any((m.get("meta") or {}).get("codex_turn") == turn for m in messages):
             return
         msg_meta = {k: meta.get(k) for k in ("model", "effort", "level", "turn_id")}
         msg_meta.update(source="codex", status=kind, session_id=sid, codex_turn=turn)
         msg = thread_store.append_message_locked(store, th, board, role="thread_to_super",
-                                                 text=body, msg_meta=msg_meta, threads_dir=threads)
-        thread_store.apply_meta(th, {
+                                                 text=body, msg_meta=thread_store.worker_message(tid, msg_meta), threads_dir=threads)
+        thread_store.apply_worker_meta(th, tid, {
+            "last_output_id": msg["id"], "last_output_status": kind,
             "session_id": sid, "session_kind": "codex", "session_cwd": meta.get("cwd"),
             "run_state": "idle", "codex_input": None, "codex_first_input": None,
             "last_active": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -68,11 +70,11 @@ def complete(tid, instance, board, threads, events, pane, data):
         })
         thread_store.write_store_atomic_unlocked(board, store)
 
-    path = thread_store.messages_file_path(tid, data_path=board, threads_dir=threads)
+    path = thread_store.messages_file_path(th["id"], data_path=board, threads_dir=threads)
     agy_worker._write_spool_notification(events, {
-        "version": 1, "source": "codex-pty", "already_recorded": True, "tid": tid,
+        "version": 1, "source": "codex-pty", "already_recorded": True, "tid": card, "worker_name": name,
         "kind": kind, "run_id": instance, "msg_id": msg["id"], "ts": now,
-        "body_short": thread_store.format_worker_delivery(tid, msg["id"], body, msg_path=path),
+        "body_short": thread_store.format_worker_delivery(card, msg["id"], body, msg_path=path),
         "key": f"w:codex-pty|{tid}|{sid}|{turn}",
     })
 

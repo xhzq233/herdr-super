@@ -72,6 +72,71 @@ def thread_id_candidates(thread_id: str) -> tuple[str, ...]:
     return (f"t{num:03d}", f"th-{num:03d}")
 
 
+# A target is the Herdr agent name. Only the card ID addresses messages.json.
+WORKER_NAME_RE = re.compile(r"[a-z][a-z0-9_-]{0,23}")
+
+
+def worker_target(tid, name=""):
+    card = normalize_thread_id(tid)
+    if not THREAD_ID_RE.fullmatch(card):
+        raise ValueError("无效的 Thread ID")
+    if not name or name == "default":
+        return card
+    if not WORKER_NAME_RE.fullmatch(name) or len(card) + len(name) >= 32:
+        raise ValueError("Worker 名需以小写字母开头，使用小写字母、数字、- 或 _，最长 24 位")
+    return f"{card}-{name}"
+
+
+def split_target(target):
+    match = re.fullmatch(r"(t\d+)-([a-z][a-z0-9_-]{0,23})", target)
+    return match.groups() if match else (target, "")
+
+
+def worker_items(th):
+    meta = th.get("meta") if isinstance(th.get("meta"), dict) else {}
+    workers = meta.get("workers")
+    if not isinstance(workers, dict):
+        workers = {}
+    if not workers or any(meta.get(k) for k in ("runner", "run_state", "pane_id", "session_id", "worker_pid")):
+        yield "", meta
+    for name, worker in workers.items():
+        if name != "default" and WORKER_NAME_RE.fullmatch(name) and isinstance(worker, dict):
+            yield name, worker
+
+
+def worker_meta(th, target):
+    _, name = split_target(target)
+    meta = (th or {}).get("meta")
+    if not isinstance(meta, dict):
+        return {}
+    if not name:
+        return meta
+    workers = meta.get("workers")
+    worker = workers.get(name) if isinstance(workers, dict) else None
+    return worker if isinstance(worker, dict) else {}
+
+
+def apply_worker_meta(th, target, patch):
+    _, name = split_target(target)
+    if not name:
+        apply_meta(th, patch)
+        return
+    worker = {"meta": worker_meta(th, target)}
+    apply_meta(worker, patch)
+    meta = th.get("meta") or {}
+    workers = meta.get("workers") or {}
+    apply_meta(th, {"workers": {**workers, name: worker["meta"]}})
+
+
+def worker_message(target, meta):
+    _, name = split_target(target)
+    return {**meta, "worker_name": name} if name else meta
+
+
+def any_worker_running(th):
+    return any(m.get("run_state") in ("working", "open") for _, m in worker_items(th))
+
+
 def threads_root_for(data_path: str | None = None, threads_dir: str | None = None) -> str:
     """Resolve the `threads/` directory corresponding to `data_path` (matching Go's rule)."""
     if threads_dir:
@@ -99,13 +164,14 @@ def lock_file_path(path: str) -> str:
 
 
 @contextlib.contextmanager
-def file_lock(path: str, exclusive: bool = True):
+def file_lock(path: str, exclusive: bool = True, *, blocking: bool = True):
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, mode=0o700, exist_ok=True)
     lp = lock_file_path(path)
     fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        fcntl.flock(fd, mode if blocking else mode | fcntl.LOCK_NB)
         try:
             yield
         finally:
@@ -151,6 +217,9 @@ def normalize_flags(th: dict[str, Any]) -> None:
         th["done"] = legacy == "done"
     th["working"] = th.get("working") is True
     th["done"] = th.get("done") is True
+    if not th["done"]:
+        th.pop("done_pane_id", None)
+        th.pop("done_worker_panes", None)
 
 
 def read_store_unlocked(data_path: str) -> dict[str, Any]:
@@ -542,7 +611,7 @@ def upsert_turn_output_locked(
     with messages_lock(mp, exclusive=True):
         doc = read_messages_unlocked(mp, tid=tid)
         existing = _find_turn_output_message(
-            doc["messages"],
+            [m for m in doc["messages"] if (m.get("meta") or {}).get("worker_name") == (msg_meta or {}).get("worker_name")],
             target_msg_id=target_msg_id,
             turn_id=want_tid,
         )
@@ -664,8 +733,7 @@ def append_message(
             th["working"] = bool(working)
             if working and th.get("done") is True:
                 th["done"] = False
-        meta = th.get("meta") if isinstance(th.get("meta"), dict) else {}
-        if hand_back and meta.get("run_state") not in ("working", "open"):
+        if hand_back and not any_worker_running(th):
             th["working"] = False
         if role in ("incoming", "user") and th.get("done") is True:
             th["done"] = False

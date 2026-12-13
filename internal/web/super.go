@@ -77,6 +77,7 @@ const superStaleDeliveryError = "投递一直没有结果"
 
 var (
 	superThreadIDPattern        = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+	superWorkerNamePattern      = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,23}$`)
 	superSlotPattern            = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
 	superThreadNumPattern       = regexp.MustCompile(`^(?:th-|t)(\d+)$`)
 	superLegacyThreadDirPattern = regexp.MustCompile(`/threads/th-(\d+)\.d(/|$)`)
@@ -153,30 +154,32 @@ type superMessage struct {
 }
 
 type superThread struct {
-	ID            string              `json:"id"`
-	Title         string              `json:"title"`
-	Working       bool                `json:"working"`
-	Done          bool                `json:"done"`
-	Status        string              `json:"status,omitempty"`
-	Source        string              `json:"source"`
-	Summary       string              `json:"summary"`
-	Draft         string              `json:"draft"`
-	Reports       []string            `json:"reports"`
-	CreatedAt     string              `json:"created_at"`
-	UpdatedAt     string              `json:"updated_at"`
-	Pinned        bool                `json:"pinned,omitempty"`
-	ReadMsgID     string              `json:"read_msg_id,omitempty"`
-	Meta          json.RawMessage     `json:"meta,omitempty"`
-	MsgCount      int                 `json:"msg_count,omitempty"`
-	TotalMsgCount int                 `json:"total_msg_count,omitempty"`
-	UnreadCount   int                 `json:"unread_count,omitempty"`
-	FirstUnreadID string              `json:"first_unread_id,omitempty"`
-	LatestMsgID   string              `json:"latest_msg_id,omitempty"`
-	Preview       *superThreadPreview `json:"preview,omitempty"`
-	PendingCount  int                 `json:"pending_count,omitempty"`
-	FailedCount   int                 `json:"failed_count,omitempty"`
-	PendingMsgs   []superPendingMsg   `json:"pending_msgs,omitempty"`
-	HasDraft      bool                `json:"has_draft,omitempty"`
+	ID              string              `json:"id"`
+	Title           string              `json:"title"`
+	Working         bool                `json:"working"`
+	Done            bool                `json:"done"`
+	DonePaneID      string              `json:"done_pane_id,omitempty"`
+	DoneWorkerPanes map[string]string   `json:"done_worker_panes,omitempty"`
+	Status          string              `json:"status,omitempty"`
+	Source          string              `json:"source"`
+	Summary         string              `json:"summary"`
+	Draft           string              `json:"draft"`
+	Reports         []string            `json:"reports"`
+	CreatedAt       string              `json:"created_at"`
+	UpdatedAt       string              `json:"updated_at"`
+	Pinned          bool                `json:"pinned,omitempty"`
+	ReadMsgID       string              `json:"read_msg_id,omitempty"`
+	Meta            json.RawMessage     `json:"meta,omitempty"`
+	MsgCount        int                 `json:"msg_count,omitempty"`
+	TotalMsgCount   int                 `json:"total_msg_count,omitempty"`
+	UnreadCount     int                 `json:"unread_count,omitempty"`
+	FirstUnreadID   string              `json:"first_unread_id,omitempty"`
+	LatestMsgID     string              `json:"latest_msg_id,omitempty"`
+	Preview         *superThreadPreview `json:"preview,omitempty"`
+	PendingCount    int                 `json:"pending_count,omitempty"`
+	FailedCount     int                 `json:"failed_count,omitempty"`
+	PendingMsgs     []superPendingMsg   `json:"pending_msgs,omitempty"`
+	HasDraft        bool                `json:"has_draft,omitempty"`
 }
 
 // superThreadView is the only thread shape the API returns: the stored fields
@@ -202,12 +205,24 @@ type superThreadView struct {
 
 // superRuntime is the read-only part of Meta the board may show.
 type superRuntime struct {
-	CWD     string `json:"cwd,omitempty"`
-	Machine string `json:"machine,omitempty"`
-	Kind    string `json:"kind,omitempty"`
-	Level   string `json:"level,omitempty"`
-	Model   string `json:"model,omitempty"`
-	Active  bool   `json:"active"`
+	CWD     string            `json:"cwd,omitempty"`
+	Machine string            `json:"machine,omitempty"`
+	Kind    string            `json:"kind,omitempty"`
+	Level   string            `json:"level,omitempty"`
+	Model   string            `json:"model,omitempty"`
+	Active  bool              `json:"active"`
+	Running bool              `json:"running,omitempty"`
+	Workers []superWorkerView `json:"workers,omitempty"`
+}
+
+type superWorkerView struct {
+	Name    string `json:"name"`
+	Kind    string `json:"kind"`
+	Level   string `json:"level"`
+	State   string `json:"state"`
+	HasPane bool   `json:"has_pane"`
+	Output  string `json:"output,omitempty"`
+	Status  string `json:"status,omitempty"`
 }
 
 type superStore struct {
@@ -354,6 +369,10 @@ func normalizeSuperThread(th *superThread) {
 		th.Working = th.Status == "working"
 		th.Done = th.Status == "done"
 		th.Status = ""
+	}
+	if !th.Done {
+		th.DonePaneID = ""
+		th.DoneWorkerPanes = nil
 	}
 	if th.Reports == nil {
 		th.Reports = []string{}
@@ -518,6 +537,9 @@ type superRuntimeMetaFields struct {
 	Model    lenientMetaString `json:"model"`
 	PaneID   lenientMetaString `json:"pane_id"`
 	RunState lenientMetaString `json:"run_state"`
+	Output   lenientMetaString `json:"last_output_id"`
+	Status   lenientMetaString `json:"last_output_status"`
+	Workers  json.RawMessage   `json:"workers"`
 }
 
 func cleanSuperRuntimeStr(raw lenientMetaString, maxBytes int) string {
@@ -526,6 +548,47 @@ func cleanSuperRuntimeStr(raw lenientMetaString, maxBytes int) string {
 		return ""
 	}
 	return s
+}
+
+func namedWorkers(fields superRuntimeMetaFields) map[string]superRuntimeMetaFields {
+	var raw map[string]json.RawMessage
+	if len(fields.Workers) == 0 || json.Unmarshal(fields.Workers, &raw) != nil {
+		return nil
+	}
+	workers := make(map[string]superRuntimeMetaFields)
+	for name, data := range raw {
+		var worker superRuntimeMetaFields
+		if name != "default" && superWorkerNamePattern.MatchString(name) && json.Unmarshal(data, &worker) == nil && worker.RunState != "" {
+			workers[name] = worker
+		}
+	}
+	return workers
+}
+
+func (fields superRuntimeMetaFields) running() bool {
+	return fields.RunState == "working" || fields.RunState == "open"
+}
+
+func workerView(name string, fields superRuntimeMetaFields) superWorkerView {
+	view := superWorkerView{Name: name, Kind: cleanSuperRuntimeStr(fields.Kind, superRuntimeLabelMax),
+		Level:   cleanSuperRuntimeStr(fields.Level, superRuntimeLabelMax),
+		HasPane: cleanSuperRuntimeStr(fields.PaneID, superRuntimeLabelMax) != ""}
+	switch {
+	case fields.running():
+		view.State = "working"
+	case fields.RunState == "idle" || fields.RunState == "ended":
+		view.State = string(fields.RunState)
+	default:
+		view.State = "unknown"
+	}
+	if superMsgIDPattern.MatchString(string(fields.Output)) {
+		view.Output = string(fields.Output)
+		switch fields.Status {
+		case "auto", "partial", "empty", "error":
+			view.Status = string(fields.Status)
+		}
+	}
+	return view
 }
 
 func superRuntimeFromMeta(meta json.RawMessage) *superRuntime {
@@ -542,9 +605,36 @@ func superRuntimeFromMeta(meta json.RawMessage) *superRuntime {
 		Kind:    cleanSuperRuntimeStr(fields.Kind, superRuntimeLabelMax),
 		Level:   cleanSuperRuntimeStr(fields.Level, superRuntimeLabelMax),
 		Model:   cleanSuperRuntimeStr(fields.Model, superRuntimeLabelMax),
-		Active:  cleanSuperRuntimeStr(fields.PaneID, superRuntimeLabelMax) != "" || cleanSuperRuntimeStr(fields.RunState, superRuntimeLabelMax) == "working",
+		Active:  cleanSuperRuntimeStr(fields.PaneID, superRuntimeLabelMax) != "" || fields.running(),
+		Running: fields.running(),
 	}
-	if rt == (superRuntime{}) {
+	workers := namedWorkers(fields)
+	if len(workers) > 0 {
+		names := make([]string, 0, len(workers))
+		for name := range workers {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		if fields.RunState != "" || fields.PaneID != "" {
+			rt.Workers = append(rt.Workers, workerView("default", fields))
+		}
+		for _, name := range names {
+			worker := workers[name]
+			view := workerView(name, worker)
+			rt.Workers = append(rt.Workers, view)
+			rt.Active = rt.Active || worker.PaneID != "" || view.State == "working"
+			rt.Running = rt.Running || worker.running()
+		}
+		if len(rt.Workers) == 1 {
+			worker := workers[names[0]]
+			rt.Kind = rt.Workers[0].Kind
+			rt.Level = rt.Workers[0].Level
+			rt.Model = cleanSuperRuntimeStr(worker.Model, superRuntimeLabelMax)
+			rt.CWD = cleanSuperRuntimeStr(worker.CWD, superRuntimePathMax)
+			rt.Machine = cleanSuperRuntimeStr(worker.Machine, superRuntimeLabelMax)
+		}
+	}
+	if rt.CWD == "" && rt.Machine == "" && rt.Kind == "" && rt.Level == "" && rt.Model == "" && !rt.Active && len(rt.Workers) == 0 {
 		return nil
 	}
 	return &rt
@@ -2589,6 +2679,7 @@ func serveSuperDoneThread(w http.ResponseWriter, r *http.Request, cfg Config, th
 		return
 	}
 	done := *req.Done
+	errWorking := errors.New("进行中，暂不能标为 Done")
 
 	var (
 		updated superThread
@@ -2605,15 +2696,40 @@ func serveSuperDoneThread(w http.ResponseWriter, r *http.Request, cfg Config, th
 			return nil
 		}
 		found = true
-		changed := store.Threads[idx].Done != done
-		store.Threads[idx].Done = done
-		updated = store.Threads[idx]
+		th := &store.Threads[idx]
+		changed := th.Done != done
+		if done {
+			var fields superRuntimeMetaFields
+			_ = json.Unmarshal(th.Meta, &fields)
+			if th.Working || fields.running() {
+				return errWorking
+			}
+			targets := map[string]string{}
+			for name, worker := range namedWorkers(fields) {
+				if worker.running() {
+					return errWorking
+				}
+				if worker.PaneID != "" {
+					targets[name] = string(worker.PaneID)
+				}
+			}
+			if changed {
+				th.DonePaneID = string(fields.PaneID)
+				th.DoneWorkerPanes = targets
+			}
+		}
+		th.Done = done
+		updated = *th
 		counts = computeSuperCounts(store.Threads)
 		if !changed {
 			return nil
 		}
 		return writeSuperStoreAtomicUnlocked(cfg.ThreadsFile, store)
 	})
+	if errors.Is(err, errWorking) {
+		http.Error(w, errWorking.Error(), http.StatusConflict)
+		return
+	}
 	if err != nil {
 		http.Error(w, "保存 Done 失败", http.StatusInternalServerError)
 		return
@@ -2846,6 +2962,10 @@ func serveSuperCreateThread(w http.ResponseWriter, r *http.Request, cfg Config) 
 }
 
 func decodeSuperWriteRequest(w http.ResponseWriter, r *http.Request, dst any, noun string) bool {
+	return decodeSuperWriteLimited(w, r, dst, noun, superReplyBodyLimit)
+}
+
+func decodeSuperWriteLimited(w http.ResponseWriter, r *http.Request, dst any, noun string, limit int64) bool {
 	if !superSameSite(w, r) {
 		return false
 	}
@@ -2855,7 +2975,7 @@ func decodeSuperWriteRequest(w http.ResponseWriter, r *http.Request, dst any, no
 		return false
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, superReplyBodyLimit)
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(dst); err != nil {

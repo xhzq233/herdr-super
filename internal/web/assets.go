@@ -239,6 +239,7 @@ func buildSuperHTMLAsset(cfg Config) cachedAsset {
 
 	replacer := strings.NewReplacer(
 		"__BASE_PATH__", pub.BasePath,
+		"__BOARD_BUILD__", superJSAsset.hashToken+"-"+superCSSAsset.hashToken,
 		"__FONT_REGULAR__", prefix+"/assets/fonts/"+fontRegularFilename,
 		"__ASSET_CSS__", prefix+"/assets/super.css?v="+superCSSAsset.hashToken,
 		"__ASSET_JS__", prefix+"/assets/super.js?v="+superJSAsset.hashToken,

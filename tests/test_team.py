@@ -82,7 +82,8 @@ class FakeHerdr:
         if args[:2] == ("agent", "list"):
             return {"result": {"agents": [self._public(a) for a in self.agents.values()]}}
         if args[:2] == ("agent", "get"):
-            a = self.agents.get(args[2])
+            a = self.agents.get(args[2]) or next(
+                (a for a in self.agents.values() if a["pane_id"] == args[2]), None)
             if not a:
                 raise H("not_found", args[2])
             return {"result": {"agent": self._public(a)}}
@@ -118,6 +119,8 @@ class FakeHerdr:
         if args[:2] == ("pane", "list"):
             return {"result": {"panes": list(self.panes.values())}}
         if args[:2] == ("pane", "get"):
+            if args[2] not in self.panes:
+                raise H("pane_not_found", args[2])
             return {"result": {"pane": self.panes[args[2]]}}
         if args[:2] == ("pane", "process-info"):
             pane_id = args[args.index("--pane") + 1]
@@ -1172,6 +1175,68 @@ class TestThreadSayReportClose(TeamTestBase):
         self.assertIn("已经不在", out2_again)
 
 
+class TestDoneWorkerReaping(TeamTestBase):
+    def setUp(self):
+        super().setUp()
+        self.pane = self.fake.add_agent("t001", kind="codex")["pane_id"]
+        self.other = self.fake.add_agent("t002", kind="codex")["pane_id"]
+        self.sid = str(uuid.uuid4())
+        self.meta = {"pane_id": self.pane, "run_state": "idle", "kind": "codex", "runner": "codex-pty",
+                     "run_id": "worker-instance", "session_id": self.sid, "session_cwd": self.proj}
+        for pane in (self.pane, self.other):
+            self.fake.pane_procs[pane] = [{"name": "codex", "argv": ["codex", "notify=worker-instance"]}]
+        self.team._local_session_missing = mock.Mock(return_value=False)
+
+    def archive(self, **meta_patch):
+        self.seed([{"id": "t001", "done": True, "working": True, "done_pane_id": self.pane,
+                    "meta": self.meta | meta_patch}])
+
+    def reap(self):
+        return self.team.reap_archived_worker("t001", self.threads_file)
+
+    def test_only_reap_verified_idle_pane_and_keep_session(self):
+        self.archive(run_state="working")
+        self.assertFalse(self.reap())
+        self.archive(has_pending_bg=True)
+        self.assertFalse(self.reap())
+        self.archive()
+        for status in ("working", "blocked", "unknown"):
+            self.fake.agents["t001"]["agent_status"] = status
+            self.assertFalse(self.reap())
+        self.fake.agents["t001"]["agent_status"] = "done"
+        with self.team._thread_runtime_lock("th-001", self.threads_file):
+            self.assertFalse(self.reap())
+        self.assertEqual(self.fake.closed, [])
+        self.assertTrue(self.reap())
+        self.assertFalse(self.reap())
+        self.assertEqual(self.fake.closed, [self.pane])
+        row = self.team.board_thread("t001")
+        self.assertTrue(row["done"])
+        self.assertTrue(row["working"])
+        self.assertNotIn("done_pane_id", row)
+        self.assertNotIn("pane_id", row["meta"])
+        self.assertEqual(row["meta"]["run_state"], "ended")
+        self.assertEqual(row["meta"]["session_id"], self.sid)
+        self.assertEqual(row["meta"]["session_cwd"], self.proj)
+
+    def test_replacement_unrelated_pane_and_reopen_are_safe(self):
+        self.archive(pane_id=self.other)
+        self.assertFalse(self.reap())
+        self.assertNotIn("done_pane_id", self.team.board_thread("t001"))
+        self.pane = self.other
+        self.archive(pane_id=self.other)
+        self.assertFalse(self.reap())
+        self.assertEqual(self.fake.closed, [])
+        self.seed([{"id": "t001", "done": False, "done_pane_id": self.pane, "meta": self.meta}])
+        self.assertFalse(self.reap())
+
+    def test_same_pane_with_new_process_is_preserved(self):
+        self.archive()
+        self.fake.pane_procs[self.pane][0]["argv"] = ["codex", "notify=another-instance"]
+        self.assertFalse(self.reap())
+        self.assertEqual(self.fake.closed, [])
+
+
 class TestMigratedPaneCompat(TeamTestBase):
     def test_migrated_t028_reuses_says_peeks_watches_and_closes_live_th_028(self):
         p28 = self.fake._new_pane(self.proj)
@@ -1546,6 +1611,32 @@ class TestCliDispatch(TeamTestBase):
         finally:
             sys.argv = old
         return code, out.getvalue(), err.getvalue()
+
+    def test_named_workers_independent_of_default_and_other_cards(self):
+        self.seed([self.thread(meta={"cwd": self.proj}), self.thread("t002")])
+        def ok(*args):
+            code, out, err = self.run_main(*args)
+            self.assertEqual(code, 0, (args, code, err))
+            return out
+
+        ok("run", "t001", "--prompt", "default")
+        for card in ("t001", "t002"):
+            ok("run", card, "--cwd", self.proj, "--name", "audio", "--prompt", "sound")
+        self.assertEqual(set(self.fake_agy.alive_pids.values()), {"t001", "t001-audio", "t002-audio"})
+        self.assertEqual(ok("ls", "t001"), ok("peek", "t001"))
+        self.assertIn("audio", ok("ls", "t001"))
+        for args in (("close", "t001", "--name", "audio", "--all"),
+                     ("say", "t001", "--name", "missing", "x"),
+                     ("run", "t001", "--name", "../bad", "--prompt", "x")):
+            self.assertNotEqual(self.run_main(*args)[0], 0)
+        with self.team._thread_runtime_lock("t001"):
+            ok("close", "t001", "--name", "audio")
+        self.assertEqual(set(self.fake_agy.alive_pids.values()), {"t001", "t002-audio"})
+        ok("close", "t002")
+        self.assertEqual(set(self.fake_agy.alive_pids.values()), {"t001", "t002-audio"})
+        ok("close", "t001", "--name", "default")
+        ok("close", "t002", "--all")
+        self.assertFalse(self.fake_agy.alive_pids)
 
     def test_cli_dispatch_for_threads_and_retired_subcommands(self):
         self.seed([self.thread(meta={"cwd": self.proj})])
@@ -2104,6 +2195,24 @@ class TestSuperUp(TeamTestBase):
 
     def main(self, *argv):
         return TestThreadAutoResume._run_main(self, *argv)
+
+    def test_codex_super_main_rollout_and_explicit_resume(self):
+        t = self.team
+        main, child, resumed = (str(uuid.uuid4()) for _ in range(3))
+        files = []
+        for sid in (child, main):
+            path = os.path.join(self.super, f"rollout-2026-12-12-{sid}.jsonl")
+            with open(path, "w") as stream:
+                source = {"subagent": {}} if sid == child else "cli"
+                json.dump({"type": "session_meta", "payload": {"id": sid, "source": source}}, stream)
+            files.append(("9", path))
+        t._proc_fd_targets = lambda pid: files
+        proc = {"name": "codex", "pid": 123, "argv": ["codex"]}
+        self.fake.pane_procs[self.pane] = [proc]
+        self.assertEqual(t.capture_super_session(self.pane, kind="codex"), main)
+        proc["argv"] = ["codex", "resume", resumed]
+        self.assertEqual(t.capture_super_session(self.pane, kind="codex"), resumed)
+        self.assertFalse(any(arg.startswith("notify=") for arg in t._profile("super-codex")[2]))
 
     def test_super_profiles_support_agy_and_claude_and_reject_invalid_kind(self):
         t = self.team

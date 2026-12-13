@@ -188,6 +188,34 @@ class TestPanelCLI(unittest.TestCase):
         self.assertEqual(len(self.messages("t001")), 2)
         self.assertNotIn("messages", self.load_store()["threads"][0])
 
+    def test_done_waits_for_thread_and_all_workers(self):
+        self.run_panel("new", "并行执行")
+        self.run_panel("working", "t001", "on")
+
+        def rejected():
+            before = self.load_store()
+            result = self.run_panel("done", "t001", check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("进行中", result.stderr)
+            self.assertEqual(self.load_store(), before)
+
+        rejected()
+        self.run_panel("working", "t001", "off")
+        self.run_panel("update", "t001", "--meta", "run_state=open")
+        rejected()
+        workers = {"a": {"run_state": "idle", "pane_id": "w1:p1"}, "b": {"run_state": "working"}}
+        self.run_panel("update", "t001", "--meta-json", json.dumps({"run_state": "ended", "workers": workers}))
+        rejected()
+        self.mark_done("t001")
+        rejected()
+        self.run_panel("reopen", "t001")
+        self.assertFalse(self.thread("t001")["done"])
+        workers["b"]["run_state"] = "ended"
+        self.run_panel("update", "t001", "--meta-json", json.dumps({"workers": workers}))
+        self.run_panel("done", "t001")
+        self.assertTrue(self.thread("t001")["done"])
+        self.assertEqual(self.thread("t001")["done_worker_panes"], {"a": "w1:p1"})
+
     def test_working_is_the_only_state_and_set_silently(self):
         self.run_panel("new", "要派单的")
         self.age("t001")

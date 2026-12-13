@@ -18,10 +18,10 @@ Thread（tNNN，兼容旧 th-NNN）是唯一的任务单元：看板条目用 bi
   team switch [--kind {kinds}] [--model 模型] [--effort 档位] [--fresh] [--json]
       team up --replace 的快捷别名，用于切换 Super 的 CLI / 模型 / effort。
 
-  team run <tNNN> --cwd 目录 [--machine 主机] [--level deep|fast] [--kind {kinds}]
+  team run <tNNN> [--name 名称] --cwd 目录 [--machine 主机] [--level deep|fast] [--kind {kinds}]
            [--model 模型] [--effort 档位] [--prompt 文本 | --prompt-file 文件 | --stdin]
            [--replace] [--fresh]
-      启动或续接名为 tNNN 的 Thread 执行，同时将本次指令作为 super_to_thread 记入 threads/tNNN.d/messages.json，
+      卡内用名称区分 Worker，省略名称使用 default。同名启动或续接，同时将本次指令作为 super_to_thread 记入 threads/tNNN.d/messages.json，
       并把 cwd/machine/kind/level/model/effort/runner/session_id 写回 Thread 的隐藏 meta，标为进行中（working）。
       新 Thread 取 default_worker_kind，旧 Thread 沿用原 CLI。若不可用，请显式指定 --kind 或修改 super.json。
       无头进度写入 threads/tNNN.d/agy-progress.log，热窗直接投递。参数变更或 --replace/--fresh 会替换旧进程。
@@ -31,11 +31,11 @@ Thread（tNNN，兼容旧 th-NNN）是唯一的任务单元：看板条目用 bi
         fast          轻量查证、小改动
       旧的 std 自动按 deep。
 
-  team say <tNNN> <消息> | --stdin           向该 Thread 追问（原文，不拼首条头）并记 super_to_thread，标为进行中；
+  team say <tNNN> [--name 名称] <消息> | --stdin           向该 Thread 追问（原文，不拼首条头）并记 super_to_thread，标为进行中；
       空闲时续聊，执行中按 CLI 支持情况尝试纠偏（team say --help）。发往 super 时等空闲。
   team report <tNNN> <类型> <内容>           [过渡兼容] 手动汇报 CLI（写入 threads/tNNN.d/messages.json 的 thread_to_super，
                                              长回复以 panel show <tNNN> --output <m-NNN> 通知 super 并置 idle）
-  team close <tNNN> ...                      停止运行中的无头进程（SIGTERM）或关闭热窗 pane（幂等，保留 session_id）
+  team close <tNNN> [--name 名称 | --all]                      停止运行中的无头进程（SIGTERM）或关闭热窗 pane（幂等，保留 session_id）
 
   team watch [--stale 分钟] [--notify]
       巡检活跃 Thread（无头进程存活/卡死；热窗 pane 存活/审批框/静默）及同步守护存活：
@@ -47,7 +47,9 @@ Thread（tNNN，兼容旧 th-NNN）是唯一的任务单元：看板条目用 bi
 {job_help}  team ask <名字> <消息> [--timeout 毫秒] [--no-read]
       给 pane 成员发消息并等它停下，读可见屏提取回复；发往 super 时等它空闲；对方卡在审批框上退出码 2。
 
-  team peek <名字> [--lines N]   看某个成员：pane 读屏幕（默认可见区零滚动）；无头 Thread 读 agy-progress.log 尾部进度
+  team peek <名字> [--name 名称] [--lines N]   看某个成员：pane 读屏幕（默认可见区零滚动）；无头 Thread 读 agy-progress.log 尾部进度
+      多路时省略 --name 查看整卡进度。run、say、close 省略 --name 只操作默认 Worker。
+  team ls <tNNN>                 列出同一卡的所有 Worker，包括已关闭的会话
   team ls                        列出 pane 成员、运行中的无头 Thread 与 headless job
   team down [名字 ...]           关掉 team 起的 pane（不给名字就全关；tNNN 等同 team close）
 """
@@ -170,9 +172,8 @@ CLAUDE_DISALLOWED_TOOLS = "AskUserQuestion,EnterPlanMode"
 
 
 def _codex_super_extra(scfg):
-    """Codex Super：免审批 + notify 钩子回流看板（提示词由 cwd 下的 AGENTS.md 原生加载）。"""
-    hook = os.path.join(ENGINE_DIR, "scripts", "codex-super-notify.py")
-    extra = ["--dangerously-bypass-approvals-and-sandbox", "-c", "notify=" + json.dumps([sys.executable, hook])]
+    """Codex Super 由项目 .codex/hooks.json 的 Stop 触发，不注入 notify。"""
+    extra = ["--dangerously-bypass-approvals-and-sandbox"]
     if isinstance(scfg.get("codex_extra_args"), list):
         extra.extend(str(x) for x in scfg["codex_extra_args"])
     return extra
@@ -1343,22 +1344,35 @@ def norm_tid(tid):
 
 
 def _tdir(tid):
-    return f"{THREADS_DIR}/{tid}.d"
+    return os.path.join(THREADS_DIR, f"{tid}.d")
+
+
+def _thread_runtime_lock(tid, board=None, *, blocking=True):
+    board = board or _panel().threads_file_path()
+    card, name = thread_store.split_target(tid)
+    target = thread_store.worker_target(norm_tid(card), name)
+    return thread_store.file_lock(os.path.join(board + ".workers", target), blocking=blocking)
 
 
 def _live_pane_name(tid, bmeta=None, live=None):
     """在 herdr 活跃 agent 中定位该 Thread 对应的 pane 名（优先 tid，兼容迁移期仍挂着旧名 th-NNN 的活跃 pane）。"""
     agents = live_agents() if live is None else live
+    if thread_store.split_target(tid)[1]:
+        agent = agents.get(tid)
+        if agent and (not bmeta or agent.get("pane_id") != bmeta.get("pane_id")
+                      or agent.get("agent") != _worker_kind(bmeta) or tid == SUPER_AGENT_NAME):
+            sys.exit(f"{tid} 的窗口与看板绑定不符，请核对 team ls")
+        return tid if agent else None
     if tid in agents:
         return tid
     meta = bmeta if isinstance(bmeta, dict) else {}
     pane = str(meta.get("pane") or "").strip()
-    if pane and pane in agents:
+    if pane and pane in agents and not thread_store.split_target(pane)[1]:
         return pane
     pane_id = str(meta.get("pane_id") or "").strip()
     if pane_id:
         for name, info in agents.items():
-            if info.get("pane_id") == pane_id:
+            if info.get("pane_id") == pane_id and not thread_store.split_target(name)[1]:
                 return name
     m = TID_RE.match(tid or "")
     if m:
@@ -1393,7 +1407,11 @@ def _read_board():
 
 
 def board_thread(tid):
-    return _panel().find_thread(_read_board(), tid)
+    card, name = thread_store.split_target(tid)
+    th = _panel().find_thread(_read_board(), card)
+    if th and name:
+        return {**th, "meta": thread_store.worker_meta(th, tid)}
+    return th
 
 
 def update_board_thread(tid, meta_patch=None, working=None, touch=True):
@@ -1405,10 +1423,11 @@ def update_board_thread(tid, meta_patch=None, working=None, touch=True):
     path = p.threads_file_path()
     with p.store_lock(path, exclusive=True):
         store = p.read_store_unlocked(path)
-        th = p.find_thread(store, tid)
+        th = p.find_thread(store, thread_store.split_target(tid)[0])
         if th is None:
             return None
-        p.apply_meta(th, (meta_patch(_thread_meta(th)) if callable(meta_patch) else meta_patch) or {})
+        patch = meta_patch(thread_store.worker_meta(th, tid)) if callable(meta_patch) else meta_patch
+        thread_store.apply_worker_meta(th, tid, patch or {})
         reactivated = False
         if working is not None:
             want_working = bool(working)
@@ -1442,7 +1461,7 @@ def _record_dispatch_and_update(tid, text, msg_meta, *, meta_patch=None, working
     path = p.threads_file_path()
     with thread_store.store_lock(path, exclusive=True):
         store = thread_store.read_store_unlocked(path)
-        th = thread_store.find_thread(store, tid)
+        th = thread_store.find_thread(store, thread_store.split_target(tid)[0])
         if th is None:
             return None, None
         msg = thread_store.append_message_locked(
@@ -1451,12 +1470,12 @@ def _record_dispatch_and_update(tid, text, msg_meta, *, meta_patch=None, working
             path,
             role="super_to_thread",
             text=text,
-            msg_meta=msg_meta,
+            msg_meta=thread_store.worker_message(tid, msg_meta),
             threads_dir=THREADS_DIR,
         )
         if meta_patch is not None:
-            patch = meta_patch(_thread_meta(th)) if callable(meta_patch) else meta_patch
-            thread_store.apply_meta(th, patch or {})
+            patch = meta_patch(thread_store.worker_meta(th, tid)) if callable(meta_patch) else meta_patch
+            thread_store.apply_worker_meta(th, tid, patch or {})
         reactivated = False
         if working is not None:
             want_working = bool(working)
@@ -1480,11 +1499,11 @@ def _update_agy_post_start_fenced(
         return
     with thread_store.store_lock(path, exclusive=True):
         store = thread_store.read_store_unlocked(path)
-        th = thread_store.find_thread(store, tid)
+        th = thread_store.find_thread(store, thread_store.split_target(tid)[0])
         if th is None:
             return
-        meta = _thread_meta(th)
-        if run_id and meta.get("run_id") and meta.get("run_id") != run_id:
+        meta = thread_store.worker_meta(th, tid)
+        if run_id and meta.get("run_id") != run_id:
             return
         patch = {}
         if not finished and pid and meta.get("run_state") in ("working", "open"):
@@ -1498,7 +1517,7 @@ def _update_agy_post_start_fenced(
             if cwd:
                 patch["session_cwd"] = cwd
         if patch:
-            thread_store.apply_meta(th, patch)
+            thread_store.apply_worker_meta(th, tid, patch)
             thread_store.write_store_atomic_unlocked(path, store)
 
 
@@ -1509,6 +1528,7 @@ def _thread_meta(th):
 
 def _thread_run_prompt(tid, cfg, prompt):
     """Prefix the original task and append execution details for remote projects."""
+    tid, _ = thread_store.split_target(tid)
     text = f"{tid}: {prompt}" if prompt else f"{tid}:"
     machine = cfg.get("machine")
     if machine and not _is_local_machine(machine):
@@ -1518,7 +1538,7 @@ def _thread_run_prompt(tid, cfg, prompt):
 
 def _thread_followup(tid, prompt):
     """Send the original text, with a default for an empty follow-up."""
-    return prompt if prompt and prompt.strip() else f"继续推进 {tid}。"
+    return prompt if prompt and prompt.strip() else f"继续推进 {thread_store.split_target(tid)[0]}。"
 
 
 SCREEN_TAIL = 15
@@ -1825,11 +1845,28 @@ def _claude_session_from_pane(pane_id):
 def _codex_session_from_pid(pid):
     if not pid:
         return None
+    sessions = set()
     for _, target in _proc_fd_targets(pid):
-        m = CODEX_ROLLOUT_RE.search(str(target or ""))
-        if m:
-            return m.group(1).lower()
-    return None
+        name = os.path.basename(target)
+        if not name.startswith("rollout-") or not name.endswith(".jsonl"):
+            continue
+        try:
+            with open(target, encoding="utf-8") as stream:
+                first = json.loads(stream.readline())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(first, dict) or first.get("type") != "session_meta":
+            continue
+        meta = first.get("payload")
+        if not isinstance(meta, dict) or meta.get("parent_thread_id") or meta.get("agent_role"):
+            continue
+        source = meta.get("source")
+        if isinstance(source, dict) and "subagent" in source:
+            continue
+        sid = str(meta.get("id") or meta.get("session_id") or "").lower()
+        if UUID_RE.fullmatch(sid) and name.endswith(sid + ".jsonl"):
+            sessions.add(sid)
+    return next(iter(sessions)) if len(sessions) == 1 else None
 
 
 def _codex_session_from_state_db(pid, cwd):
@@ -1837,8 +1874,10 @@ def _codex_session_from_state_db(pid, cwd):
     if not pid or not cwd:
         return None
     try:
-        started = os.stat(f"/proc/{int(pid)}").st_ctime
+        started = proc_compat.proc_start_time(pid)
     except (OSError, ValueError, TypeError):
+        return None
+    if not started:
         return None
     db = os.path.join(CODEX_HOME, "state_5.sqlite")
     if not os.path.isfile(db):
@@ -1846,16 +1885,15 @@ def _codex_session_from_state_db(pid, cwd):
     try:
         conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.0)
         try:
-            row = conn.execute(
-                "SELECT id FROM threads WHERE cwd = ? AND source != 'exec' AND created_at >= ? "
-                "ORDER BY created_at DESC LIMIT 1",
-                (cwd, int(started) - 5),
-            ).fetchone()
+            rows = conn.execute(
+                "SELECT id FROM threads WHERE cwd = ? AND source = 'cli' AND created_at BETWEEN ? AND ? LIMIT 2",
+                (cwd, int(started) - 5, int(started) + 30),
+            ).fetchall()
         finally:
             conn.close()
     except sqlite3.Error:
         return None
-    sid = str(row[0]).strip().lower() if row and row[0] else ""
+    sid = str(rows[0][0]).strip().lower() if len(rows) == 1 else ""
     return sid if UUID_RE.match(sid) else None
 
 
@@ -2441,8 +2479,8 @@ def _dispatch_codex(tid, name, pane_id, instance, text, *, launch=None, wire_pro
     board = _panel().threads_file_path()
     with thread_store.store_lock(board, exclusive=True):
         store = thread_store.read_store_unlocked(board)
-        th = thread_store.find_thread(store, tid)
-        meta = _thread_meta(th)
+        th = thread_store.find_thread(store, thread_store.split_target(tid)[0])
+        meta = thread_store.worker_meta(th, tid)
         if not th or (not launch and (
                 meta.get("runner") != "codex-pty" or meta.get("run_id") != instance
                 or meta.get("pane_id") != pane_id)):
@@ -2481,8 +2519,8 @@ def _dispatch_codex(tid, name, pane_id, instance, text, *, launch=None, wire_pro
         # Herdr uses bracketed paste + Enter. Never retry after an ambiguous send.
         herdr("agent", "prompt", name, prompt)
         thread_store.append_message_locked(store, th, board, role="super_to_thread", text=text,
-                                           msg_meta=message, threads_dir=THREADS_DIR)
-        thread_store.apply_meta(th, patch)
+                                           msg_meta=thread_store.worker_message(tid, message), threads_dir=THREADS_DIR)
+        thread_store.apply_worker_meta(th, tid, patch)
         if action == "run" or th.get("done"):
             th["updated_at"] = thread_store.now_iso()
         th.update(working=True, done=False)
@@ -2864,6 +2902,8 @@ def thread_say(tid, text):
         bmeta = _thread_meta(th)
     except (OSError, ValueError):
         pass
+    if bmeta.get("workers") and "" not in dict(thread_store.worker_items(th)):
+        sys.exit(f"{tid} 没有默认 Worker，请指定 --name 或用 team run 创建")
     stored_kind = _worker_kind(bmeta)
     if stored_kind:
         _require_kind(stored_kind, tid)
@@ -2951,8 +2991,9 @@ def thread_say(tid, text):
         print(f"已投递给 {tid}（{runner_name} · pid={pid}）")
         return
 
-    if stored_kind == "codex" and not pane_name:
-        return thread_run(tid, kind="codex", prompt=text, _followup=True)
+    if not pane_name and (stored_kind == "codex" or
+            (stored_kind == "claude" and bmeta.get("run_state") == "ended" and bmeta.get("session_id"))):
+        return thread_run(tid, kind=stored_kind, prompt=text, _followup=True)
     if not pane_name:
         sys.exit(f"{tid} 没有在跑（先 team run {tid}）")
     before = live[pane_name]
@@ -3020,10 +3061,10 @@ def thread_report(tid, kind, text):
     try:
         with thread_store.store_lock(data_path, exclusive=True):
             store = thread_store.read_store_unlocked(data_path)
-            th = thread_store.find_thread(store, tid)
+            th = thread_store.find_thread(store, thread_store.split_target(tid)[0])
             if th is None:
                 sys.exit(f"看板里没有 {tid}，检查 Thread 编号")
-            meta = _thread_meta(th)
+            meta = thread_store.worker_meta(th, tid)
             msg_meta = {"source": "manual", "status": kind}
             eff_sid = str(meta.get("session_id") or "").strip().lower()
             if eff_sid:
@@ -3034,7 +3075,7 @@ def thread_report(tid, kind, text):
                 data_path,
                 role="thread_to_super",
                 text=text,
-                msg_meta=msg_meta,
+                msg_meta=thread_store.worker_message(tid, msg_meta),
                 threads_dir=THREADS_DIR,
             )
             msg_id = str(msg["id"])
@@ -3049,7 +3090,7 @@ def thread_report(tid, kind, text):
                 out["run_state"] = "ended"
             elif _panel().pane_state(meta):  # 窗口还开着：交了结果留作热窗，progress 说明还在跑
                 out["run_state"] = "idle" if kind in URGENT else "working"
-            thread_store.apply_meta(th, out)
+            thread_store.apply_worker_meta(th, tid, out)
             thread_store.write_store_atomic_unlocked(data_path, store)
     except (OSError, ValueError) as e:
         sys.exit(f"读不了看板（{e}），汇报没记上")
@@ -3090,7 +3131,86 @@ def _notify_report(tid, kind, body, detail=""):
     print(f"已记录，并通知 {SUPER_AGENT_NAME}" if ok else f"已记录（暂未打断 {SUPER_AGENT_NAME}：{reason}）")
 
 
+def _ended_worker_patch():
+    return dict.fromkeys((
+        "pane_id", "codex_input", "codex_first_input", "worker_pid", "worker_pid_token", "run_id",
+        "turn_output_msg_id", "has_pending_bg", "bg_tasks", "task_file",
+        "last_idle_reason", "last_idle_at", "last_idle_session_id",
+    )) | {"run_state": "ended"}
+
+
+def _archived_pane_ready(tid, pane, meta):
+    kind = _worker_kind(meta)
+    sid = str(meta.get("session_id") or "").lower()
+    if not UUID_RE.fullmatch(sid):
+        return False
+    if kind == "codex" and meta.get("runner") == "codex-pty" and meta.get("run_id"):
+        proc = _find_pane_agent_proc(pane, kind) or {}
+        matches = any(arg.startswith("notify=") and meta["run_id"] in arg for arg in proc.get("argv") or [])
+    elif kind == "claude":
+        matches = _claude_session_from_pane(pane) == sid
+    elif kind == "agy":
+        proc = _find_pane_agent_proc(pane, kind) or {}
+        matches = bool(proc.get("pid") and _agy_session_from_pid_strict(proc["pid"]) == sid)
+    else:
+        return False
+    if not matches or _local_session_missing(kind, sid):
+        return False
+    agent = _agent_info(pane) or {}
+    return (
+        agent.get("name") in (thread_store.thread_id_candidates(tid) or (tid,))
+        and agent.get("name") != SUPER_AGENT_NAME
+        and agent.get("pane_id") == pane and agent.get("agent") == kind
+        and agent.get("agent_status") in ("idle", "done")
+        and agent.get("interactive_ready") is not False
+    )
+
+
+def reap_archived_worker(tid, board):
+    """Close only the pane bound when Done was set. Dispatch takes the same runtime lock."""
+    try:
+        with _thread_runtime_lock(tid, board, blocking=False), thread_store.store_lock(board):
+            store = thread_store.read_store_unlocked(board)
+            th = thread_store.find_thread(store, thread_store.split_target(tid)[0])
+            if not th or th.get("done") is not True:
+                return False
+            _, name = thread_store.split_target(tid)
+            targets = th.get("done_worker_panes", {}) if name else th
+            key = name or "done_pane_id"
+            pane = targets.get(key)
+            if not pane:
+                return False
+            meta = thread_store.worker_meta(th, tid)
+            if pane != meta.get("pane_id") or meta.get("run_state") == "ended":
+                targets.pop(key)
+                thread_store.write_store_atomic_unlocked(board, store)
+                return False
+            if meta.get("run_state") != "idle" or meta.get("has_pending_bg"):
+                return False
+            closed = False
+            try:
+                herdr("pane", "get", pane)
+                if not _archived_pane_ready(tid, pane, meta):
+                    return False
+                herdr("pane", "close", pane)
+                closed = True
+            except HerdrError as exc:
+                if exc.code != "pane_not_found":
+                    raise
+            thread_store.apply_worker_meta(th, tid, _ended_worker_patch())
+            targets.pop(key)
+            thread_store.write_store_atomic_unlocked(board, store)
+            return closed
+    except BlockingIOError:
+        return False
+
+
 def thread_close(tid):
+    with _thread_runtime_lock(tid):
+        _thread_close(tid)
+
+
+def _thread_close(tid):
     live = _live_agents_safe()
     th = None
     try:
@@ -3098,6 +3218,9 @@ def thread_close(tid):
     except (OSError, ValueError):
         th = None
     bmeta = _thread_meta(th)
+    if bmeta.get("workers") and "" not in dict(thread_store.worker_items(th)):
+        print(f"{tid} 没有默认 Worker")
+        return
     stopped_agy = bmeta.get("runner") != "codex-pty" and agy_worker.stop_worker(tid, bmeta, THREADS_DIR)
     pane_name = _live_pane_name(tid, bmeta, live) or tid
     agent = live.get(pane_name)
@@ -3108,25 +3231,14 @@ def thread_close(tid):
     if agent and th is not None:
         if not bmeta.get("session_id"):
             captured = _capture_live_session(tid, agent, bmeta, wait_sec=0)
-    closed_pane = close_pane_by_name(pane_name) if agent else False
+    if agent and thread_store.split_target(tid)[1]:
+        herdr("pane", "close", agent["pane_id"])
+        closed_pane = True
+    else:
+        closed_pane = close_pane_by_name(pane_name) if agent else False
     if th is not None:
         try:
-            patch = {
-                "pane_id": None,
-                "codex_input": None,
-                "codex_first_input": None,
-                "worker_pid": None,
-                "worker_pid_token": None,
-                "run_id": None,
-                "run_state": "ended",
-                "turn_output_msg_id": None,
-                "has_pending_bg": None,
-                "bg_tasks": None,
-                "task_file": None,
-                "last_idle_reason": None,
-                "last_idle_at": None,
-                "last_idle_session_id": None,
-            }
+            patch = _ended_worker_patch()
             if captured:
                 patch.update(captured)
             update_board_thread(tid, patch)
@@ -3143,6 +3255,30 @@ def thread_close(tid):
         print(f"{tid} 的进程/pane 已经不在（无需关闭）")
 
 
+def _worker_rows(store):
+    for th in store.get("threads") or []:
+        if not isinstance(th, dict) or not is_tid(str(th.get("id") or "")):
+            continue
+        for name, meta in thread_store.worker_items(th):
+            yield thread_store.worker_target(th["id"], name), th, meta
+
+
+def _card_workers(tid):
+    th = board_thread(tid)
+    if not th:
+        sys.exit(f"看板里没有 {tid}")
+    return dict(thread_store.worker_items(th))
+
+
+def list_workers(tid, workers):
+    for name, meta in workers.items():
+        status = meta.get("run_state") or "未派单"
+        print(f"{tid} {name or 'default'}  {meta.get('kind') or '-'}  {meta.get('level') or '-'}  "
+              f"{status}  {meta.get('model') or '-'}  {meta.get('cwd') or '-'}")
+        if meta.get("last_report"):
+            print(f"  {meta['last_report']}")
+
+
 def open_threads():
     """看板上仍在运行的 Thread（无头进程或 Claude/Codex PTY pane）：run_state 为 working / idle（旧的 open 算 working）；
     旧版派的（没有 run_state）看 pane_id 还在不在 meta 里。"""
@@ -3152,19 +3288,16 @@ def open_threads():
         sys.stderr.write(f"读不了看板（{e}），本轮跳过 Thread 巡检\n")
         return []
     out = []
-    for th in store.get("threads") or []:
-        if not isinstance(th, dict) or not is_tid(str(th.get("id") or "")):
-            continue
-        meta = _thread_meta(th)
+    for tid, th, meta in _worker_rows(store):
         state = meta.get("run_state")
         if not _panel().pane_state(meta) and not (state is None and meta.get("pane_id")):
             continue
         out.append({
-            "id": norm_tid(th["id"]),
+            "id": tid,
             "run_state": _panel().pane_state(meta),
             "runner": meta.get("runner") or "",
             "meta": meta,
-            "pane": meta.get("pane") or norm_tid(th["id"]),
+            "pane": meta.get("pane") or tid,
             "cwd": meta.get("cwd") or "",
             "machine": meta.get("machine") or LOCAL_MACHINE,
             "started": meta.get("run_started") or "",
@@ -3372,8 +3505,8 @@ def watch(stale_min=45, notify=False):
 
 
 def peek(name, lines=None):
-    if is_tid(name):
-        tid = norm_tid(name)
+    if is_tid(name) or thread_store.split_target(name)[1]:
+        tid = norm_tid(name) if is_tid(name) else name
         bmeta = {}
         try:
             bmeta = _thread_meta(board_thread(tid))
@@ -3420,11 +3553,7 @@ def ls():
         store = _read_board()
     except (OSError, ValueError):
         store = {}
-    for th in store.get("threads") or []:
-        if not isinstance(th, dict) or not is_tid(str(th.get("id") or "")):
-            continue
-        tid = norm_tid(th["id"])
-        meta = _thread_meta(th)
+    for tid, th, meta in _worker_rows(store):
         if meta.get("runner") not in HEADLESS_RUNNERS:
             continue
         wstate_raw = agy_worker.read_worker_state(tid, THREADS_DIR) or {}
@@ -3463,8 +3592,8 @@ def down(names):
     agents = live_agents()
     targets = names or [n for n in spawned if n in agents]
     for n in targets:
-        if is_tid(n):
-            thread_close(norm_tid(n))
+        if is_tid(n) or thread_store.split_target(n)[1]:
+            thread_close(norm_tid(n) if is_tid(n) else _target(*thread_store.split_target(n)))
         elif n not in spawned:
             print(f"跳过 {n}：不是 team 起的")
         elif n not in agents or agents[n]["pane_id"] != spawned[n]:
@@ -3550,6 +3679,19 @@ def _add_super_up_args(p, cfg):
     p.add_argument("--json", dest="json_out", action="store_true", help="以单行 JSON 输出结果")
 
 
+def _target(raw_tid, name, *, create=False):
+    tid = norm_tid(raw_tid)
+    try:
+        target = thread_store.worker_target(tid, name)
+    except ValueError as exc:
+        sys.exit(str(exc))
+    if target == SUPER_AGENT_NAME:
+        sys.exit("Worker 名与 Super 冲突")
+    if not create and target != tid and name not in _card_workers(tid):
+        sys.exit(f"{tid} 没有名为 {name} 的 Worker")
+    return target
+
+
 def main():
     cfg = super_config.load_config(SUPER)
     if not isinstance(cfg.get("levels"), dict):
@@ -3596,7 +3738,8 @@ def main():
     sy.add_argument("--stdin", action="store_true")
     rp = sub.add_parser("report"); rp.add_argument("tid"); rp.add_argument("kind"); rp.add_argument("text")
     cl = sub.add_parser("close"); cl.add_argument("tids", nargs="+")
-    sub.add_parser("ls")
+    cl.add_argument("--all", action="store_true", help="关闭指定卡片的所有 Worker")
+    sub.add_parser("ls").add_argument("tid", nargs="?")
     ak = sub.add_parser("ask")
     ak.add_argument("name")
     ak.add_argument("text")
@@ -3619,7 +3762,19 @@ def main():
     wt.add_argument("--notify", action="store_true")
     dp = sub.add_parser("down")
     dp.add_argument("names", nargs="*")
-    a = ap.parse_args()
+    for command in (rn, sy, pk, cl):
+        command.add_argument("--name", dest="worker_name", help="卡内唯一名，1–24 位小写字母、数字、- 或 _，字母开头。" +
+                             ("多路省略时查看整卡" if command is pk else "省略时使用 default"))
+    # argparse does not consume an optional positional after --name.
+    a, extra = ap.parse_known_args()
+    if a.cmd == "say" and a.text is None and len(extra) == 1 and not extra[0].startswith("-"):
+        a.text = extra.pop()
+    if extra:
+        ap.error("无法识别参数 " + " ".join(extra))
+    if a.cmd == "close" and a.all and a.worker_name is not None:
+        ap.error("--all 与 --name 不能同时使用")
+    if getattr(a, "worker_name", None) == "":
+        ap.error("--name 不能为空")
     try:
         if a.cmd == "init":
             init_cmd(a.dir)
@@ -3628,14 +3783,19 @@ def main():
         elif a.cmd == "switch":
             up(fresh=a.fresh, kind=a.kind, model=a.model, effort=a.effort, replace=True, json_out=a.json_out)
         elif a.cmd == "run":
-            thread_run(norm_tid(a.tid), cwd=a.cwd, machine=a.machine, level=a.level, kind=a.kind,
-                       model=a.model, effort=a.effort, prompt=_read_prompt(a), replace=a.replace, fresh=a.fresh)
+            tid = _target(a.tid, a.worker_name, create=True)
+            prompt = _read_prompt(a)
+            with _thread_runtime_lock(tid):
+                thread_run(tid, cwd=a.cwd, machine=a.machine, level=a.level, kind=a.kind,
+                           model=a.model, effort=a.effort, prompt=prompt, replace=a.replace, fresh=a.fresh)
         elif a.cmd == "say":
             if a.stdin == (a.text is not None):
                 sys.exit("消息要么写在参数里，要么 --stdin，二选一")
             text = sys.stdin.read() if a.stdin else a.text
-            if is_tid(a.tid):
-                thread_say(norm_tid(a.tid), text)
+            if is_tid(a.tid) or a.worker_name or thread_store.split_target(a.tid)[1]:
+                target = _target(a.tid, a.worker_name) if a.worker_name else _target(*thread_store.split_target(a.tid))
+                with _thread_runtime_lock(target):
+                    thread_say(target, text)
             else:
                 st = _say_pane(a.tid, read_text(text))
                 print(f"已投递给 {a.tid}（它当时是 {st}）")
@@ -3643,20 +3803,45 @@ def main():
             thread_report(norm_tid(a.tid), a.kind, a.text)
         elif a.cmd == "close":
             for t in a.tids:
-                if is_tid(t):
-                    thread_close(norm_tid(t))
+                if a.all:
+                    tid = norm_tid(t)
+                    for name in _card_workers(tid):
+                        thread_close(thread_store.worker_target(tid, name))
+                elif is_tid(t) or a.worker_name:
+                    thread_close(_target(t, a.worker_name))
                 else:
                     down([t])
         elif a.cmd == "ls":
-            ls()
+            if a.tid:
+                tid = norm_tid(a.tid)
+                list_workers(tid, _card_workers(tid))
+            else:
+                ls()
         elif a.cmd == "down":
             down(a.names)
         elif a.cmd == "ask":
-            ask(a.name, a.text, a.timeout, no_read=a.no_read)
+            if thread_store.split_target(a.name)[1]:
+                sys.exit("命名 Worker 请用 team say <tNNN> --name <名称>")
+            if is_tid(a.name):
+                with _thread_runtime_lock(a.name):
+                    ask(a.name, a.text, a.timeout, no_read=a.no_read)
+            else:
+                ask(a.name, a.text, a.timeout, no_read=a.no_read)
         elif a.cmd == "job":
             job(a.name, a.text, a.cwd, a.model, a.effort, a.schema, a.timeout)
         elif a.cmd == "peek":
-            peek(a.name, a.lines)
+            if a.worker_name:
+                peek(_target(a.name, a.worker_name), a.lines)
+            elif is_tid(a.name):
+                tid = norm_tid(a.name)
+                th = board_thread(tid)
+                workers = dict(thread_store.worker_items(th)) if th else {}
+                if len(workers) > 1:
+                    list_workers(tid, workers)
+                else:
+                    peek(thread_store.worker_target(tid, next(iter(workers), "")), a.lines)
+            else:
+                peek(a.name, a.lines)
         elif a.cmd == "_adopt":
             adopt(a.pane)
         elif a.cmd == "watch":

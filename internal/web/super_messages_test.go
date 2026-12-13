@@ -367,11 +367,11 @@ func TestSuperReadModifyWritePreservesAttachmentsAndMeta(t *testing.T) {
 	}})
 
 	for _, call := range []struct{ path, body string }{
+		{donePath("t001"), `{"done":true}`},
 		{retryPath("t001"), `{"message_id":"m-003"}`},
 		{testThreadsAPIPath + "/t001/reply", `{"text":"跟进一下"}`},
 		{readPath("t001"), readBody("m-004")},
 		{pinPath("t001"), `{"pinned":true}`},
-		{donePath("t001"), `{"done":true}`},
 	} {
 		if rec := post(call.path, call.body, nil); rec.Code != http.StatusOK {
 			t.Fatalf("%s status=%d body=%s", call.path, rec.Code, rec.Body.String())

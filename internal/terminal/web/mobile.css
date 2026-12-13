@@ -447,7 +447,8 @@ body {
   right: 0;
   left: 0;
   z-index: 2147483647;
-  height: 12px;
+  /* Keep the layout edge covered as well as the panned keyboard viewport. */
+  height: calc(var(--pwa-edge-depth, 12px) + max(0px, var(--herdr-tty-viewport-top, 0px)));
   pointer-events: none;
   background-color: #000;
   -webkit-background-clip: text;

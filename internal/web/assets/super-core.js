@@ -1407,6 +1407,11 @@
     return thread?.done === true;
   }
 
+  function canToggleDone(thread) {
+    return Boolean(thread) && (isDone(thread) || (!isWorking(thread) &&
+      !thread.runtime?.running && !visibleWorkers(thread.runtime).some(w => w.state === "working")));
+  }
+
   function computeCounts(threads) {
     const counts = { active: 0, working: 0, done: 0, total: 0, unread: 0 };
     for (const t of Array.isArray(threads) ? threads : []) {
@@ -1872,6 +1877,33 @@
     return segs.length > 4 ? `${segs[0]}/${segs[1]}/…/${segs[segs.length - 1]}` : rel;
   }
 
+  function visibleWorkers(runtime) {
+    return Array.isArray(runtime?.workers) ? runtime.workers.filter(w =>
+      w.state !== "ended" && (w.state !== "idle" || w.has_pane !== false)
+    ) : [];
+  }
+
+  // Keep the last live route accessible on a multi-worker thread. Threads
+  // with only one route still use the compact inline tag.
+  function workerSummary(runtime, workers = visibleWorkers(runtime)) {
+    if (!workers.length || runtime.workers.length < 2) return null;
+    const running = workers.filter(w => w.state === "working").length;
+    const errors = workers.filter(workerFailed).length;
+    const state = errors ? "error" : running ? "working" : "idle";
+    const count = workers.length > 1 ? running + "/" + workers.length : "";
+    return {
+      count,
+      label: count
+        ? count + " 运行中" + (errors ? " · " + errors + " 异常" : "")
+        : { error: "异常", working: "运行中", idle: "已完成" }[state],
+      state,
+    };
+  }
+
+  function workerFailed(worker) {
+    return worker.state !== "working" && ["empty", "error"].includes(worker.status);
+  }
+
   // Display model for thread.runtime, or null when there is nothing to show
   // (light threads without a run get no extra elements at all).
   function runtimeView(runtime) {
@@ -1879,10 +1911,15 @@
     const text = (v) => (typeof v === "string" ? v.trim() : "");
     const cwd = text(runtime.cwd);
     const machine = text(runtime.machine);
-    const model = text(runtime.model);
-    const active = runtime.active === true;
+    const workers = visibleWorkers(runtime);
+    const noVisibleWorkers = runtime.workers?.length > 0 && !workers.length;
+    const model = noVisibleWorkers ? "" : text(runtime.model);
+    const active = !noVisibleWorkers && runtime.active === true;
     const dir = shortCwd(cwd, machine);
-    const exec = [text(runtime.level), text(runtime.kind)].filter(Boolean).join(" · ");
+    const summary = workerSummary(runtime, workers);
+    const exec = noVisibleWorkers ? "" : summary
+      ? summary.label
+      : [workers[0]?.name, text(runtime.level), text(runtime.kind)].filter(Boolean).join(" · ");
     if (!dir && !exec && !active) return null;
     let dirTitle = "";
     if (dir) dirTitle = isRemoteMachine(machine) ? `${machine}:${cwd}` : cwd;
@@ -1902,6 +1939,11 @@
   // consecutive messages from the same author within 5 minutes collapse their
   // header, like a native chat client. opts.unreadFrom puts the 新消息 line
   // before that message (after its day separator).
+  function reportWorker(message) {
+    if (message.role !== "super") return "";
+    return /^worker:([a-z][a-z0-9_-]{0,23})$/.exec(message.sender || "")?.[1] || "";
+  }
+
   function layoutStream(items, opts = {}) {
     const out = [];
     let prev = null;
@@ -1919,7 +1961,7 @@
         out.push({ kind: "unread", key: "unread", ts: m.ts });
         prev = null;
       }
-      const author = role === "incoming" ? `in:${m.sender || ""}` : role;
+      const author = role === "incoming" ? `in:${m.sender || ""}` : `${role}:${reportWorker(m)}`;
       const t = parseTime(m.ts)?.getTime() ?? NaN;
       const continued = Boolean(prev && prev.author === author && !Number.isNaN(t) && !Number.isNaN(prev.t) && t - prev.t >= 0 && t - prev.t < 5 * 60 * 1000);
       out.push({ kind: "msg", key: `msg:${m.id || out.length}`, msg: m, role, continued });
@@ -2840,6 +2882,7 @@
     latestDraft,
     isWorking,
     isDone,
+    canToggleDone,
     filterAndGroupThreads,
     visibleThreads,
     isPinned,
@@ -2871,6 +2914,7 @@
     layoutStream,
     shortCwd,
     runtimeView,
+    workerSummary,
     DEFAULT_IMAGE_ROOTS,
     DEFAULT_REPORT_ROOTS,
     normalizeAbsPath,
@@ -5792,7 +5836,9 @@
     if (!entry.continued && role !== "user") {
       const head = el("div", "sv-msg-head");
       head.appendChild(createAvatar(role, m.sender));
-      head.appendChild(el("span", "sv-msg-name", role === "incoming" ? (m.sender || "对方") : "Super"));
+      const worker = reportWorker(m);
+      const label = worker ? `Super · ${worker} 汇报` : "Super";
+      head.appendChild(el("span", "sv-msg-name", role === "incoming" ? (m.sender || "对方") : label));
       if (role === "incoming" && thread.source) head.appendChild(el("span", "sv-msg-src", thread.source));
       if (m.legacy) head.appendChild(el("span", "sv-msg-src", "摘要"));
       if (m.ts) {
@@ -6036,7 +6082,8 @@
     swipeDone.tabIndex = -1;
     swipeDone.dataset.cardAction = "done";
     swipeDone.dataset.done = String(done);
-    swipeDone.setAttribute("aria-label", done ? "重新打开" : "标为 Done");
+    swipeDone.disabled = !canToggleDone(th);
+    swipeDone.setAttribute("aria-label", done ? "重新打开" : swipeDone.disabled ? "进行中，暂不能标为 Done" : "标为 Done");
     swipeDone.innerHTML = `${icon(done ? "reopen" : "done")}<span class="sv-swipe-done-label">${done ? "重开" : "Done"}</span>`;
     swipeActions.appendChild(swipeDone);
     card.appendChild(swipeActions);
@@ -6087,7 +6134,9 @@
       meta.appendChild(idTag);
     }
     const rt = runtimeView(th.runtime);
-    if (rt && (rt.dir || rt.active)) {
+    if (rt?.exec && th.runtime?.workers?.length > 1) {
+      meta.appendChild(el("span", "sv-card-dir", rt.exec));
+    } else if (rt && (rt.dir || rt.active)) {
       const dir = el("span", "sv-card-dir");
       dir.title = [rt.dirTitle, rt.active ? PANE_LIVE : ""].filter(Boolean).join(" · ");
       if (rt.active) dir.appendChild(createLiveDot());
@@ -6166,11 +6215,32 @@
     return dot;
   }
 
+  function renderWorkers(host, runtime) {
+    if (!host) return;
+    const workers = visibleWorkers(runtime);
+    host.hidden = !workers.length || runtime.workers.length < 2;
+    host.textContent = "";
+    if (host.hidden) return;
+    for (const worker of workers) {
+      const row = el("div", "sv-worker-row");
+      const failed = workerFailed(worker);
+      const states = { working: "运行中", idle: "已完成" };
+      const label = failed ? (worker.status === "empty" ? "空回复" : "异常") : states[worker.state];
+      row.dataset.state = failed ? "error" : worker.state;
+      row.appendChild(el("strong", "", worker.name));
+      row.appendChild(el("span", "", [worker.kind, worker.level].filter(Boolean).join(" · ")));
+      row.appendChild(el("span", "sv-worker-output", worker.output || ""));
+      row.appendChild(el("span", "sv-worker-state", label || "待确认"));
+      host.appendChild(row);
+    }
+  }
+
   // Fills a detail-header slot with the directory tag and the level · kind
   // tag (green dot while the execution pane is open); hidden when empty.
   function renderRuntimeTags(host, runtime) {
     if (!host) return false;
-    const view = runtimeView(runtime);
+    const multi = runtime?.workers?.length > 1;
+    const view = runtimeView(multi ? { cwd: runtime.cwd, machine: runtime.machine } : runtime);
     const sig = view ? JSON.stringify(view) : "";
     if (host.dataset.sig === sig) return Boolean(view);
     host.dataset.sig = sig;
@@ -6252,6 +6322,7 @@
           const actBtn = target?.closest?.("[data-card-action]");
           if (actBtn) {
             ev.stopPropagation?.();
+            if (actBtn.disabled) return;
             const act = actBtn.dataset?.cardAction;
             if (act === "pin") container._svHandlers?.onToggleCardPin?.(th.id, actBtn, card);
             else if (act === "done") container._svHandlers?.onToggleCardDone?.(th.id, actBtn, card);
@@ -7270,7 +7341,7 @@
 
   // ---------------------------------------------------------------------------
   // Thread File Browser: collapsible right sidebar (drawer on narrow screens)
-  // browsing the selected thread's cwd and threads/<id>.d/ artifacts folder.
+  // browsing the selected thread's working directory.
   // ---------------------------------------------------------------------------
 
   const FILES_OPEN_STORAGE_KEY = "herdr-super-files-open";
@@ -7312,38 +7383,23 @@
   }
 
   function fileBrowserUnavailableText(reason, info = {}) {
-    const scope = info?.scope || "cwd";
     const machine = String(info?.machine || "").trim();
     const pathText = String(info?.path || "").trim();
-    if (scope === "artifacts" || reason === "no_artifacts") {
-      return {
-        title: "尚未生成产出目录",
-        detail: pathText ? `当前 Thread 还没有 ${baseName(pathText)} 目录。` : "当前 Thread 还没有产出目录。",
-        altScope: "cwd",
-        altLabel: "查看工作目录",
-      };
-    }
     if (reason === "remote_machine") {
       return {
         title: `远端主机目录${machine ? ` (${machine})` : ""}`,
-        detail: "该 Thread 运行在远端主机，无法直接浏览本地工作目录，可切换到产出目录查看汇报与产物。",
-        altScope: "artifacts",
-        altLabel: "查看产出目录",
+        detail: "文件浏览器无法直接访问远端工作目录。",
       };
     }
     if (reason === "not_found" || reason === "invalid_root") {
       return {
         title: "工作目录不可访问",
         detail: pathText ? `目录不存在或不可读取：${shortCwd(pathText)}` : "该 Thread 关联的工作目录不存在或不可读取。",
-        altScope: "artifacts",
-        altLabel: "查看产出目录",
       };
     }
     return {
       title: "暂无关联工作目录",
-      detail: "该 Thread 未绑定工作目录，可切换到产出目录查看产物文件。",
-      altScope: "artifacts",
-      altLabel: "查看产出目录",
+      detail: "该 Thread 尚未绑定工作目录。",
     };
   }
 
@@ -7394,16 +7450,15 @@
       open: false,
       threadId: "",
       threadKey: "",
-      scope: "cwd",
-      currentPath: null, // null = initial default directory for scope; string = relative path under boundary root
-      roots: null,
+      currentPath: null, // null = thread cwd; string = path relative to the browsing boundary
+      cwdRoot: null,
       dirCache: new Map(),
       dirEtags: new Map(),
       fileCache: new Map(),
       dirErrors: new Map(),
       loadingDirs: new Set(),
       selectedFile: "",
-      preview: null, // { path, scope, loading, error, data, mdMode: "render" | "source" }
+      preview: null, // { path, loading, error, data, mdMode: "render" | "source" }
       expandedModal: false,
       reqToken: 0,
       fileToken: 0,
@@ -7423,9 +7478,9 @@
     function currentSlotKey() {
       if (!state.open || !state.threadId) return "";
       if (state.preview) {
-        return `preview:${state.threadKey}|${state.preview.scope}|${state.preview.path}|${state.preview.mdMode || "render"}|${state.preview.editing ? "edit" : "view"}`;
+        return `preview:${state.threadKey}|${state.preview.path}|${state.preview.mdMode || "render"}|${state.preview.editing ? "edit" : "view"}`;
       }
-      return `tree:${state.threadKey}|${state.scope}|${state.currentPath ?? "__default__"}`;
+      return `tree:${state.threadKey}|${JSON.stringify(state.currentPath)}`;
     }
 
     function captureScrollSnapshot(host) {
@@ -7467,14 +7522,6 @@
     function readPersistedOpen() {
       if (isNarrow()) return false;
       try { return storage?.getItem?.(FILES_OPEN_STORAGE_KEY) === "1"; } catch { return false; }
-    }
-
-    function dirCacheKey(scope, relPath) {
-      return relPath === null || relPath === undefined ? `${scope}|__default__` : `${scope}|${relPath}`;
-    }
-
-    function fileCacheKey(scope, relPath) {
-      return `${scope}|${relPath}`;
     }
 
     function pruneDirEtags() {
@@ -7522,17 +7569,10 @@
       );
     }
 
-    function invalidateScopeDirCache(scope) {
-      const prefix = `${scope}|`;
-      for (const k of [...state.dirCache.keys()]) {
-        if (k.startsWith(prefix)) {
-          state.dirCache.delete(k);
-          state.dirEtags.delete(k);
-        }
-      }
-      for (const k of [...state.dirErrors.keys()]) {
-        if (k.startsWith(prefix)) state.dirErrors.delete(k);
-      }
+    function invalidateDirCache() {
+      state.dirCache.clear();
+      state.dirEtags.clear();
+      state.dirErrors.clear();
     }
 
     function syncPreviewChrome(preview = state.preview) {
@@ -7616,7 +7656,7 @@
       const reqThreadKey = state.threadKey;
       const url = `${apiBase}/threads/${encodeURIComponent(state.threadId)}/file`;
       const payload = {
-        scope: p.scope,
+        scope: "cwd",
         base: "boundary",
         path: p.path,
         content: nextContent,
@@ -7647,7 +7687,7 @@
           const msg = (await resp.text().catch(() => "")).trim() || `保存失败 (${resp.status})`;
           if (resp.status === 409) {
             p.conflict = true;
-            state.fileCache.delete(fileCacheKey(p.scope, p.path));
+            state.fileCache.delete(p.path);
           }
           p.saving = false;
           if (p.editor) p.editor.readOnly = false;
@@ -7675,8 +7715,8 @@
         p.statusText = "";
         p.statusTone = "";
         focusEditorPending = false;
-        lruSet(state.fileCache, fileCacheKey(p.scope, p.path), { data: mergedData, etag }, MAX_FILE_BROWSER_CACHE);
-        invalidateScopeDirCache(p.scope);
+        lruSet(state.fileCache, p.path, { data: mergedData, etag }, MAX_FILE_BROWSER_CACHE);
+        invalidateDirCache();
         p.savedUntil = Date.now() + 2000;
         render();
         flashReportSaved(p, () => {
@@ -7699,13 +7739,10 @@
       focusEditorPending = false;
       state.threadId = nextId;
       state.threadKey = nextKey;
-      state.scope = "cwd";
       state.currentPath = null;
-      state.roots = null;
-      state.dirCache.clear();
-      state.dirEtags.clear();
+      state.cwdRoot = null;
+      invalidateDirCache();
       state.fileCache.clear();
-      state.dirErrors.clear();
       state.loadingDirs.clear();
       state.selectedFile = "";
       state.preview = null;
@@ -7722,13 +7759,11 @@
 
     async function fetchDirectory(relPath = null, { force = false } = {}) {
       if (!fetchFn || !state.threadId) return;
-      const scope = state.scope;
-      const targetPath = relPath === undefined ? null : relPath;
-      const key = dirCacheKey(scope, targetPath);
+      const key = relPath;
       if (!force && state.dirCache.has(key)) {
         const cached = state.dirCache.get(key);
         lruSet(state.dirCache, key, cached, MAX_FILE_BROWSER_CACHE);
-        if (targetPath === null && cached?.available !== false && typeof cached?.path === "string" && state.scope === scope && state.currentPath === null) {
+        if (relPath === null && cached?.available !== false && typeof cached?.path === "string" && state.currentPath === null) {
           state.currentPath = cached.path;
         }
         render();
@@ -7741,8 +7776,8 @@
       state.dirErrors.delete(key);
       render();
       try {
-        const params = new URLSearchParams({ scope, base: "boundary" });
-        if (targetPath !== null) params.set("path", targetPath);
+        const params = new URLSearchParams({ scope: "cwd", base: "boundary" });
+        if (relPath !== null) params.set("path", relPath);
         const url = `${apiBase}/threads/${encodeURIComponent(state.threadId)}/files?${params.toString()}`;
         const reqOpts = { cache: "no-store", credentials: "same-origin" };
         if (prevEtag) reqOpts.headers = { "If-None-Match": prevEtag };
@@ -7754,7 +7789,7 @@
         }
         if (resp.status === 304 && prevData) {
           lruSet(state.dirCache, key, prevData, MAX_FILE_BROWSER_CACHE);
-          if (targetPath === null && prevData.available !== false && typeof prevData.path === "string" && state.scope === scope && state.currentPath === null) {
+          if (relPath === null && prevData.available !== false && typeof prevData.path === "string" && state.currentPath === null) {
             state.currentPath = prevData.path;
           }
           return;
@@ -7767,16 +7802,16 @@
         const etag = resp.headers?.get?.("etag") || "";
         const data = await resp.json();
         if (token !== state.reqToken) return;
-        if (data?.roots && typeof data.roots === "object") state.roots = data.roots;
+        if (data?.roots?.cwd) state.cwdRoot = data.roots.cwd;
         lruSet(state.dirCache, key, data, MAX_FILE_BROWSER_CACHE);
         if (etag) state.dirEtags.set(key, etag);
         else state.dirEtags.delete(key);
         if (data?.available !== false && typeof data?.path === "string") {
-          const resolvedKey = dirCacheKey(scope, data.path);
+          const resolvedKey = data.path;
           lruSet(state.dirCache, resolvedKey, data, MAX_FILE_BROWSER_CACHE);
           if (etag) state.dirEtags.set(resolvedKey, etag);
           else state.dirEtags.delete(resolvedKey);
-          if (targetPath === null && state.scope === scope && state.currentPath === null) {
+          if (relPath === null && state.currentPath === null) {
             state.currentPath = data.path;
           }
         }
@@ -7803,8 +7838,7 @@
 
     async function openFile(relPath, { force = false } = {}) {
       if (!fetchFn || !state.threadId || !relPath) return;
-      const scope = state.scope;
-      if (!force && state.preview && state.preview.path === relPath && state.preview.scope === scope && (state.preview.data || state.preview.editing)) {
+      if (!force && state.preview && state.preview.path === relPath && (state.preview.data || state.preview.editing)) {
         state.selectedFile = relPath;
         render();
         return;
@@ -7812,13 +7846,11 @@
       if (!confirmDiscardPreviewEdits()) return;
       root.clearTimeout?.(state.preview?.savedTimer);
       focusEditorPending = false;
-      const fKey = fileCacheKey(scope, relPath);
-      const cachedFile = state.fileCache.get(fKey) || null;
+      const cachedFile = state.fileCache.get(relPath) || null;
       const token = ++state.fileToken;
       state.selectedFile = relPath;
       state.preview = {
         path: relPath,
-        scope,
         loading: true,
         error: "",
         data: null,
@@ -7869,7 +7901,7 @@
         };
       };
       try {
-        const params = new URLSearchParams({ scope, base: "boundary", path: relPath });
+        const params = new URLSearchParams({ scope: "cwd", base: "boundary", path: relPath });
         const url = `${apiBase}/threads/${encodeURIComponent(state.threadId)}/file?${params.toString()}`;
         const reqOpts = { cache: "no-store", credentials: "same-origin" };
         if (cachedFile?.etag) reqOpts.headers = { "If-None-Match": cachedFile.etag };
@@ -7880,7 +7912,7 @@
           return;
         }
         if (resp.status === 304 && cachedFile?.data) {
-          lruSet(state.fileCache, fKey, cachedFile, MAX_FILE_BROWSER_CACHE);
+          lruSet(state.fileCache, relPath, cachedFile, MAX_FILE_BROWSER_CACHE);
           applyFileData(cachedFile.data);
           render();
           return;
@@ -7894,7 +7926,7 @@
         const etag = resp.headers?.get?.("etag") || "";
         const data = await resp.json();
         if (token !== state.fileToken) return;
-        lruSet(state.fileCache, fKey, { data, etag }, MAX_FILE_BROWSER_CACHE);
+        lruSet(state.fileCache, relPath, { data, etag }, MAX_FILE_BROWSER_CACHE);
         applyFileData(data);
         render();
       } catch {
@@ -7904,35 +7936,15 @@
       }
     }
 
-    function switchScope(nextScope) {
-      if (nextScope !== "cwd" && nextScope !== "artifacts") return;
-      if (state.scope === nextScope && !state.preview && state.currentPath === null) return;
-      if (!confirmDiscardPreviewEdits()) return;
-      root.clearTimeout?.(state.preview?.savedTimer);
-      closeExpandedModal();
-      state.scope = nextScope;
-      state.currentPath = null;
-      state.selectedFile = "";
-      state.preview = null;
-      state.fileToken += 1;
-      render();
-      void fetchDirectory(null, { force: false });
-    }
-
     function refreshCurrent() {
       if (state.preview?.editing && !confirmDiscardPreviewEdits()) return;
-      const scope = state.scope;
-      const prefix = `${scope}|`;
-      const keepDirKey = dirCacheKey(scope, state.currentPath);
-      for (const k of [...state.dirCache.keys()]) {
-        if (k.startsWith(prefix) && k !== keepDirKey) {
-          state.dirCache.delete(k);
-          state.dirEtags.delete(k);
+      for (const key of state.dirCache.keys()) {
+        if (key !== state.currentPath) {
+          state.dirCache.delete(key);
+          state.dirEtags.delete(key);
         }
       }
-      for (const k of [...state.dirErrors.keys()]) {
-        if (k.startsWith(prefix)) state.dirErrors.delete(k);
-      }
+      state.dirErrors.clear();
       void fetchDirectory(state.currentPath, { force: true });
       if (state.preview?.path) {
         void openFile(state.preview.path, { force: true });
@@ -7940,13 +7952,13 @@
     }
 
     function currentDirData() {
-      const key = dirCacheKey(state.scope, state.currentPath);
+      const key = state.currentPath;
       if (state.dirCache.has(key)) return state.dirCache.get(key);
-      return state.dirCache.get(dirCacheKey(state.scope, null)) || null;
+      return state.dirCache.get(null) || null;
     }
 
     function renderDirectoryList(container) {
-      const key = dirCacheKey(state.scope, state.currentPath);
+      const key = state.currentPath;
       if (state.loadingDirs.has(key) && !state.dirCache.has(key)) {
         container.appendChild(el("div", "sv-fb-tree-note", "加载中…"));
         return;
@@ -7961,7 +7973,6 @@
 
       if (data.available === false) {
         const info = fileBrowserUnavailableText(data.reason, {
-          scope: state.scope,
           machine: data.machine,
           path: data.root_path,
         });
@@ -7969,13 +7980,6 @@
         empty.insertAdjacentHTML("beforeend", `<span class="sv-fb-empty-ico">${icon("folder")}</span>`);
         empty.appendChild(el("p", "sv-fb-empty-title", info.title));
         empty.appendChild(el("p", "sv-fb-empty-detail", info.detail));
-        const altRoot = state.roots?.[info.altScope];
-        if (altRoot?.available) {
-          const btn = el("button", "sv-btn sv-fb-empty-btn", info.altLabel);
-          btn.type = "button";
-          btn.addEventListener("click", () => switchScope(info.altScope));
-          empty.appendChild(btn);
-        }
         container.appendChild(empty);
         return;
       }
@@ -8343,28 +8347,7 @@
 
       pane.innerHTML = "";
 
-      // Top chrome: scope switch + hidden toggle + refresh + close
       const head = el("div", "sv-fb-head");
-      const scopeSeg = el("div", "sv-fb-scope");
-      scopeSeg.setAttribute("role", "tablist");
-      scopeSeg.setAttribute("aria-label", "目录来源");
-
-      const makeScopeBtn = (scope, label, avail) => {
-        const btn = el("button", "sv-fb-scope-btn");
-        btn.type = "button";
-        btn.dataset.scope = scope;
-        btn.setAttribute("aria-pressed", String(state.scope === scope));
-        btn.appendChild(el("span", "", label));
-        if (avail === true && scope === "artifacts") {
-          btn.insertAdjacentHTML("beforeend", '<i class="sv-fb-scope-dot" aria-hidden="true"></i>');
-        }
-        btn.addEventListener("click", () => switchScope(scope));
-        return btn;
-      };
-      scopeSeg.appendChild(makeScopeBtn("cwd", "工作目录", state.roots?.cwd?.available));
-      scopeSeg.appendChild(makeScopeBtn("artifacts", "产出目录", state.roots?.artifacts?.available));
-      head.appendChild(scopeSeg);
-
       const tools = el("div", "sv-fb-tools");
       const curData = currentDirData();
 
@@ -8384,20 +8367,10 @@
       closeBtn.addEventListener("click", () => close(true));
       tools.appendChild(closeBtn);
 
-      head.appendChild(tools);
-      pane.appendChild(head);
-
-      // Current path sub-bar (shows current navigated directory + quick reset when away from default root)
-      const curRoot = state.roots?.[state.scope];
+      const curRoot = state.cwdRoot;
       const rawCurrentPath = curData?.current_path || curRoot?.path || curData?.root_path || "";
       if (rawCurrentPath) {
-        const pathBar = el("div", "sv-fb-pathbar");
-        let displayPath = shortCwd(rawCurrentPath, curRoot?.machine);
-        if (state.scope === "artifacts") {
-          const artRootName = baseName(curRoot?.path || curData?.root_path || rawCurrentPath);
-          const relSub = typeof curData?.path === "string" && curData.path ? `/${curData.path}` : "";
-          displayPath = `threads/${artRootName}${relSub}`;
-        }
+        const displayPath = shortCwd(rawCurrentPath, curRoot?.machine);
         const pathBtn = el("button", "sv-fb-path-btn", displayPath);
         pathBtn.type = "button";
         pathBtn.title = `${rawCurrentPath}（点击复制路径）`;
@@ -8412,21 +8385,23 @@
             pathBtn.classList.remove("is-done");
           }, 1200);
         });
-        pathBar.appendChild(pathBtn);
+        head.appendChild(pathBtn);
 
         const defaultPath = typeof curData?.default_path === "string"
           ? curData.default_path
           : (typeof curRoot?.default_path === "string" ? curRoot.default_path : "");
         if (curData?.available !== false && typeof curData?.path === "string" && curData.path !== defaultPath) {
-          const resetBtn = el("button", "sv-fb-reset-btn", state.scope === "artifacts" ? "根目录" : "工作目录");
+          const resetBtn = el("button", "sv-fb-reset-btn", "工作目录");
           resetBtn.type = "button";
-          resetBtn.title = state.scope === "artifacts" ? "回到产出目录根路径" : "回到当前 Thread 工作目录";
+          resetBtn.title = "回到当前 Thread 工作目录";
           resetBtn.addEventListener("click", () => navigateToDir(defaultPath));
-          pathBar.appendChild(resetBtn);
+          head.appendChild(resetBtn);
         }
-
-        pane.appendChild(pathBar);
+      } else {
+        head.appendChild(el("span", "sv-fb-title", "工作目录"));
       }
+      head.appendChild(tools);
+      pane.appendChild(head);
 
       const skipSidebarPreviewBody = Boolean(state.expandedModal && state.preview);
       if (state.preview) {
@@ -8543,7 +8518,6 @@
       open,
       close,
       toggle,
-      switchScope,
       openFile,
       refresh: refreshCurrent,
       isOpen: () => state.open && Boolean(state.threadId),
@@ -8593,6 +8567,7 @@
     renderThreadList,
     refreshListTimes,
     renderRuntimeTags,
+    renderWorkers,
     listSignature,
     syncSegments,
     segmentsHTML,

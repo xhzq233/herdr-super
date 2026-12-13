@@ -150,6 +150,7 @@ class FakeTeam:
         self.fail = None
         self.herdr_calls = 0
         self.prompted = []     # [("super", text), ...]
+        self.prompt_options = []
         self.prompt_fail = None
 
     def live_agents(self):
@@ -168,9 +169,10 @@ class FakeTeam:
 
     def herdr(self, *args):
         self.herdr_calls += 1
-        if self.prompt_fail:
-            raise self.HerdrError(self.prompt_fail)
         if args[:2] == ("agent", "prompt"):
+            self.prompt_options.append(args[4:])
+            if self.prompt_fail:
+                raise self.prompt_fail
             self.prompted.append((args[2], args[3]))
             return {"ok": True}
         return {"ok": True}
@@ -1097,6 +1099,32 @@ class TestAgyHeadlessSpoolDelivery(SyncTestBase):
         self.assertTrue(self.team.prompted[0][1].endswith("corrected"))
         self.assertEqual(self.state()["pending_deliveries"], [])
 
+    def test_report_submission_requires_confirmation_and_does_not_repeat_ambiguous_delivery(self):
+        s = self.syncer(conversation=CID_A)
+        for tid in ("t001", "t002"):
+            s._enqueue_delivery(key=tid, tid=tid, msg_id="m-002", kind="auto",
+                                body_short="worker result", now=self.now[0])
+
+        failure = self.team.HerdrError("prompt stalled")
+        failure.code = "agent_blocked"
+        self.team.prompt_fail = failure
+        s.tick()
+        self.assertEqual(len(self.state()["pending_deliveries"]), 2)
+        self.assertEqual(self.state()["pending_deliveries"][0]["attempts"], 0)
+
+        failure.code = "agent_prompt_stalled"
+        s.tick()
+        self.assertEqual([m["tid"] for m in self.state()["pending_deliveries"]], ["t002"])
+        self.assertTrue(any("t001/m-002 未确认" in line for line in self.logs))
+
+        self.team.prompt_fail = None
+        self.syncer(conversation=CID_A).tick()
+        self.assertEqual(self.state()["pending_deliveries"], [])
+        self.assertEqual(len(self.team.prompted), 1)
+        self.assertIn("【t002·汇报】", self.team.prompted[0][1])
+        self.assertEqual(self.team.prompt_options[-1],
+                         ("--wait", "--until", "working", "--timeout", str(self.mod.DELIVER_CONFIRM_MS)))
+
     def test_agy_and_codex_headless_spool_short_and_long_delivery(self):
         t0 = self.now[0]
         self.set_thread("t001", working=True, meta={
@@ -1364,6 +1392,29 @@ class TestClaudeHookAutoReport(SyncTestBase):
             ev = json.load(f)
         self.assertEqual(ev["background_tasks"], [{"id": "br9rq1bc6", "type": "shell", "status": "running", "description": "Mac probe"}])
         self.assertEqual(ev["session_crons"], [{"id": "c1", "schedule": "*/5 * * * *", "description": "ignored long prompt"}])
+
+    def test_named_worker_hook_returns_once_to_original_thread(self):
+        self.set_thread("t001", working=True, meta={
+            "kind": "codex", "run_state": "working",
+            "workers": {"audio": {"kind": "claude", "cwd": WORK_CWD, "pane_id": "w8:p10",
+                                  "run_state": "working", "session_id": CID_CLAUDE}},
+        })
+        sync = self.syncer(conversation=CID_A)
+        for _ in range(2):
+            self._run_hook({"hook_event_name": "Stop", "session_id": CID_CLAUDE,
+                            "last_assistant_message": "已修复"})
+            sync.tick()
+        meta = self.threads()["t001"]["meta"]
+        self.assertEqual(meta["run_state"], "working")
+        self.assertEqual(meta["workers"]["audio"]["run_state"], "idle")
+        self.assertEqual([o["meta"]["worker_name"] for o in self.worker_outputs("t001")], ["audio"])
+        self.assertEqual(len(self.team.prompted), 1)
+        text = self.team.prompted[0][1]
+        self.assertTrue(text.startswith("【t001·audio·汇报】"), text)
+        self.assertEqual(self.mod.trigger_thread(text), "t001")
+        self.assertEqual(self.mod.trigger_worker(text), "audio")
+        self.assertEqual(self.mod.trigger_worker("【t001·audio·异常】"), "audio")
+        self.assertEqual(sync._delivery_context("t001")[0], "default")
 
     def test_claude_stop_empty_failure_dedup_and_idle_gate(self):
         tpath = os.path.join(self.tmp.name, "claude.jsonl")
@@ -2656,7 +2707,7 @@ class TestNonBlockingDeliveryAndBugFixes(SyncTestBase):
         tpath = os.path.join(self.tmp.name, "rollout.jsonl")
 
         def record(kind, **payload):
-            return {"type": kind, "payload": payload}
+            return {"timestamp": iso(self.now[0] + 1), "type": kind, "payload": payload}
 
         def message(role, text, **fields):
             return record("response_item", type="message", role=role, content=[{"text": text}], **fields)
@@ -2691,41 +2742,89 @@ class TestNonBlockingDeliveryAndBugFixes(SyncTestBase):
                    arguments=json.dumps({"cmd": "panel show t003"})),
             record("response_item", type="function_call_output", call_id="other", output="已切到工作 Thread t003"),
             *finish("terminal", "仅终端"),
+            *start("manual", "【t001-review·ready】交付"),
+            *finish("manual", "显式汇报"),
             *start("next", "【看板回复】t002 下一条尚未完成"),
         ]
         with open(tpath, "w", encoding="utf-8") as fh:
             for item in lines:
                 fh.write(json.dumps(item, ensure_ascii=False) + "\n")
 
-        spool_dir = os.path.join(self.tmp.name, "super-events")
-        os.makedirs(spool_dir)
-        for index, turn_id in enumerate(("second", "first", "first", "terminal", "next")):
-            with open(os.path.join(spool_dir, f"{index}.json"), "w", encoding="utf-8") as fh:
-                json.dump({
-                    "source": "codex",
-                    "session_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-                    "transcript_path": tpath,
-                    "anchor": f"turn:{turn_id}",
-                    "ts": time.time(),
-                }, fh)
-
-        posted = []
-        s = self.syncer(super_events_dir=spool_dir)
-        s._post = lambda tid, body, src, why: (posted.append((tid, body)), self.mod.OK)[1]
-        self.assertEqual(s._tick_claude_super(time.time()), 2)
-        self.assertEqual(posted, [("t003", "已新建并处理"), ("t001", "Worker 验收完成")])
-        self.assertEqual(os.listdir(spool_dir), ["4.json"])
+        self.team.super = {"agent": "codex", "pane_id": "w8:p47"}
+        self.team.read_super_session_info = lambda: {"kind": "codex", "pane_id": "w8:p47", "session_id": CID_A}
+        s = self.syncer()
+        def stop(turn_id):
+            parsed = self.mod.parse_codex_super_turn(tpath, anchor="turn:" + turn_id)
+            if parsed["ready"] and parsed["tid"]:
+                parsed["turn"]["codex_turn"] = (CID_A, turn_id)
+                s._post(parsed["tid"], parsed["text"], turn_id, parsed["binding"], parsed["turn"])
+        self.assertEqual(s.tick(), 0)
+        for turn in ("first", "second", "terminal", "manual", "next", "first"):
+            stop(turn)
+        self.assertEqual(self.texts("t001"), ["Worker 验收完成", "显式汇报"])
+        self.assertEqual(self.notes("t001")[-1]["sender"], "worker:review")
+        self.assertEqual(self.texts("t003"), ["已新建并处理"])
+        self.assertEqual(self.texts("t002"), [])
         with open(tpath, "a", encoding="utf-8") as fh:
             for item in finish("next", "现在完成了"):
                 fh.write(json.dumps(item, ensure_ascii=False) + "\n")
-        self.assertEqual(s._tick_claude_super(time.time()), 1)
-        self.assertEqual(posted[-1], ("t002", "现在完成了"))
+        self.assertEqual(s.tick(), 0)
+        stop("next")
+        self.assertEqual(self.texts("t002"), ["现在完成了"])
 
         child = os.path.join(self.tmp.name, "child.jsonl")
         with open(child, "w", encoding="utf-8") as fh:
             for item in [record("session_meta", source={"subagent": "review"}), *lines]:
                 fh.write(json.dumps(item, ensure_ascii=False) + "\n")
         self.assertIsNone(self.mod.parse_codex_super_turn(child, anchor="turn:first")["tid"])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux inotify")
+    def test_stop_waits_for_exact_turn_and_ignores_hook_text(self):
+        import runpy
+        from pathlib import Path
+        hook = runpy.run_path(os.path.join(ENGINE, "scripts", "codex-super-stop.py"))
+        root = Path(self.tmp.name)
+        (root / "state/super-session.json").write_text(json.dumps({"kind": "codex", "session_id": CID_A}))
+        path = root / "rollout.jsonl"
+        lines = [
+            {"type": "session_meta", "payload": {"id": CID_A}},
+            {"type": "event_msg", "payload": {"type": "task_started", "turn_id": CID_B}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user",
+              "content": [{"text": "【看板回复】t002 验证"}]}},
+        ]
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        def completion(turn, text):
+            return json.dumps({"type": "event_msg", "payload": {
+                "type": "task_complete", "turn_id": turn, "last_agent_message": text}})
+        with path.open("rb") as stream:
+            fd = hook["watch"](path)
+            try:
+                events = hook["records"](stream, fd, CID_B, timeout=2)
+                for line in lines:
+                    self.assertEqual(next(events), line)
+                with path.open("a") as writer:
+                    writer.write(completion(CID_W1, "别的轮次") + "\n" + completion(CID_B, "x" * 140000))
+                self.assertEqual(next(events)["payload"]["turn_id"], CID_W1)
+                with path.open("a") as writer:
+                    writer.write("\n")
+                self.assertEqual(next(events)["payload"]["turn_id"], CID_B)
+                for sid in (CID_W1, CID_A, CID_A):
+                    stream.seek(0)
+                    hook["post"](sid, CID_B, stream, fd)
+                self.assertEqual(self.texts("t002"), ["x" * 140000])
+                self.assertEqual(self.texts("t001"), [])
+            finally:
+                os.close(fd)
+
+    def test_legacy_codex_spool_cannot_write(self):
+        s = self.syncer()
+        os.makedirs(s._super_spool_dir(), exist_ok=True)
+        with open(os.path.join(s._super_spool_dir(), "late.json"), "w") as stream:
+            json.dump({"source": "codex", "session_id": CID_A, "anchor": "turn:fresh",
+                       "text": "late variant", "ts": self.now[0]}, stream)
+        s.tick()
+        self.assertEqual(self.texts("t001"), [])
+        self.assertEqual(os.listdir(s._super_spool_dir()), [])
 
 
 if __name__ == "__main__":

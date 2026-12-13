@@ -323,6 +323,12 @@ func TestServerAuthModesLocalFormAndNone(t *testing.T) {
 		}
 
 		// Unauthenticated HTML redirects 303 to /_super/login; API returns 401; manifest is public.
+		loginPage := httptest.NewRecorder()
+		srv.ServeHTTP(loginPage, httptest.NewRequest(http.MethodGet, testOrigin+"/_super/login", nil))
+		if loginPage.Code != http.StatusOK || !strings.Contains(loginPage.Body.String(), `class="sv-edge" aria-hidden="true"`) {
+			t.Fatal("login page is missing the fixed PWA top edge")
+		}
+
 		pageRec := httptest.NewRecorder()
 		srv.ServeHTTP(pageRec, httptest.NewRequest(http.MethodGet, testOrigin+"/_super/", nil))
 		if pageRec.Code != http.StatusSeeOther || pageRec.Header().Get("Location") != "/_super/login" {

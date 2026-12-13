@@ -71,6 +71,12 @@
     detailTitle: $("detail-title"),
     detailStatus: $("detail-status"),
     detailRuntime: $("detail-runtime"),
+    workerMenu: $("worker-menu"),
+    workerToggle: $("worker-toggle"),
+    workerCount: $("worker-count"),
+    workerSummary: $("worker-summary"),
+    workerRows: $("worker-rows"),
+    detailWorkers: $("detail-workers"),
     detailId: $("detail-id"),
     detailFilesBtn: $("detail-files-btn"),
     filesPane: $("files-pane"),
@@ -90,6 +96,12 @@
     terminalLink: $("terminal-link"),
   };
   if (!els.threadList || !els.replyInput) return;
+
+  // iPadOS in desktop mode identifies itself as a touch Mac.
+  const nav = window.navigator;
+  const ipadPwa = (/iPad/i.test(nav.userAgent + " " + nav.platform) ||
+    (/^Mac/i.test(nav.platform) && nav.maxTouchPoints > 1)) && core.isStandaloneApp();
+  if (ipadPwa) els.body.dataset.ipadPwa = "true";
 
   if (core.isIOSDevice?.()) {
     els.replyInput.setAttribute("enterkeyhint", "enter");
@@ -969,6 +981,7 @@
   let needsBottomPin = false;
   let bottomPinRaf = 0;
   let viewportRaf = 0;
+  let viewportSettleTimer = 0;
   let viewportTimers = [];
   let viewportBaseWidth = 0;
   let viewportBaseHeight = 0;
@@ -1291,6 +1304,172 @@
     setSyncState("ok", "已实时同步");
   }
 
+  function installEdgeDiagnostics() {
+    const mark = $("brand-mark");
+    const feedback = $("edge-feedback");
+    const edge = document.querySelector(".sv-edge");
+    const header = document.querySelector(".sv-topbar");
+    const shell = $("super-shell");
+    const build = document.documentElement.dataset.boardBuild;
+    if (!core.isStandaloneApp() || !mark || !feedback || !edge || !header || !build) return;
+
+    // Current document only. Neither storage nor network is touched by sampling.
+    const samples = [];
+    const windowMs = 120000;
+    let expiry = 0;
+    function prune(now) {
+      if (samples.length && samples[samples.length - 1].at > now) samples.length = 0;
+      while (samples.length && samples[0].at < now - windowMs) samples.shift();
+      if (samples.length && !expiry) {
+        expiry = window.setTimeout(() => {
+          expiry = 0;
+          prune(Date.now());
+        }, samples[0].at + windowMs + 1 - now);
+      }
+    }
+    const round = n => Math.round((Number(n) || 0) * 100) / 100;
+    function box(node) {
+      const r = node.getBoundingClientRect();
+      return [r.left, r.top, r.width, r.height].map(round);
+    }
+    function record(event) {
+      const at = Date.now();
+      const vv = window.visualViewport;
+      const style = window.getComputedStyle(edge);
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      prune(at);
+      samples.push({
+        at, event,
+        viewport: [w, h],
+        visual: [vv?.width ?? w, vv?.height ?? h, vv?.offsetLeft, vv?.offsetTop, vv?.scale ?? 1].map(round),
+        scroll: [window.scrollX, window.scrollY, els.threadList.scrollTop, els.detailScroll.scrollTop].map(round),
+        shell: box(shell), header: box(header), edge: box(edge),
+        color: style.backgroundColor, opacity: round(style.opacity), clip: style.backgroundClip || style.webkitBackgroundClip,
+        keyboard: els.body.dataset.keyboardOpen === "true", editing: isEditableFocused(),
+        hidden: document.hidden, portrait: window.matchMedia("(orientation: portrait)").matches,
+      });
+      if (samples.length > 640) samples.shift();
+      if (!expiry) prune(at);
+    }
+
+    // Throttle continuous geometry events. A final read follows viewport settling.
+    let pending = 0;
+    function queue(event) {
+      if (pending || document.hidden) return;
+      pending = window.setTimeout(() => {
+        pending = 0;
+        if (!document.hidden) record(event);
+      }, 250);
+    }
+    for (const target of [window, els.threadList, els.detailScroll]) {
+      target.addEventListener("scroll", () => queue("scroll"), { passive: true });
+    }
+    window.visualViewport?.addEventListener("scroll", () => queue("pan"), { passive: true });
+    window.visualViewport?.addEventListener("resize", () => queue("resize"));
+    window.addEventListener("resize", () => queue("resize"));
+    window.addEventListener("orientationchange", () => { record("rotate"); queue("layout"); });
+    for (const type of ["focusin", "focusout"]) {
+      document.addEventListener(type, e => {
+        if (isEditableNode(e.target)) {
+          record(type === "focusin" ? "focus" : "blur");
+          queue("layout");
+        }
+      });
+    }
+    els.themeBtn?.addEventListener("click", () => record("theme"));
+    themeMedia?.addEventListener?.("change", () => record("theme"));
+
+    let press = null;
+    let sending = false;
+    let dismiss = 0;
+    function cancel() {
+      if (press) window.clearTimeout(press.timer);
+      press = null;
+    }
+    function notify(text, duration) {
+      window.clearTimeout(dismiss);
+      feedback.textContent = text;
+      feedback.hidden = false;
+      if (duration) dismiss = window.setTimeout(() => { feedback.hidden = true; }, duration);
+    }
+    async function submit() {
+      if (!press || sending || document.hidden) return;
+      press = null;
+      sending = true;
+      try {
+        record("submit");
+        notify("正在提交顶栏诊断…");
+        const res = await core.fetchWithTimeout(fetch, API_BASE + "/diagnostics/top-edge", {
+          method: "POST", credentials: "same-origin", redirect: "error", referrerPolicy: "origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ build, samples }),
+        }, 10000);
+        if (!res.ok) throw new Error();
+        const { id } = await res.json();
+        if (!/^[a-f0-9]{8}$/.test(id)) throw new Error();
+        notify("顶栏诊断已提交 · " + id, 8000);
+      } catch {
+        notify("顶栏诊断提交失败，请检查登录和网络后长按重试", 6000);
+      } finally {
+        sending = false;
+      }
+    }
+    // Leave short presses, click propagation and keyboard focus untouched.
+    document.addEventListener("pointerdown", cancel, true);
+    mark.addEventListener("pointerdown", e => {
+      if (!e.isTrusted || !e.isPrimary || e.button !== 0 || sending || document.hidden) return;
+      record("press");
+      press = { id: e.pointerId, x: e.clientX, y: e.clientY, timer: window.setTimeout(submit, 1200) };
+    });
+    document.addEventListener("pointermove", e => {
+      if (press && e.pointerId === press.id && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 10) cancel();
+    }, { passive: true, capture: true });
+    for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+      document.addEventListener(type, cancel, true);
+    }
+    window.addEventListener("blur", cancel);
+    function lifecycle(event) {
+      cancel();
+      window.clearTimeout(pending);
+      pending = 0;
+      record(event);
+    }
+    document.addEventListener("visibilitychange", () => lifecycle(document.hidden ? "hidden" : "visible"));
+    window.addEventListener("pagehide", () => lifecycle("hide"));
+    window.addEventListener("pageshow", e => lifecycle(e.persisted ? "restore" : "show"));
+    // Keep a baseline even when the device is idle. No polling in background.
+    window.setInterval(() => {
+      if (!document.hidden) record("layout");
+    }, 10000);
+    record("load");
+  }
+
+  // A restored document can have identical viewport metrics. Give the fixed
+  // edge a fresh layout without detaching it or moving any visible content.
+  let edgeTimer = 0;
+  let deeperEdge = false;
+  function restoreTopEdge() {
+    if (!core.isIOSDevice() || !core.isStandaloneApp()) return;
+    window.clearTimeout(edgeTimer);
+    if (document.hidden) return;
+    edgeTimer = window.setTimeout(() => {
+      if (document.hidden) return;
+      syncViewportAndPin();
+      if (themePref === "system") syncTheme();
+      deeperEdge = !deeperEdge;
+      document.documentElement.style.setProperty("--pwa-edge-depth", deeperEdge ? "13px" : "12px");
+    }, 360);
+  }
+
+  function suspendViewport() {
+    window.clearTimeout(viewportSettleTimer);
+    window.clearTimeout(edgeTimer);
+    if (viewportRaf) window.cancelAnimationFrame?.(viewportRaf);
+    viewportRaf = 0;
+    clearViewportTimers();
+  }
+
   function clearViewportTimers() {
     for (const id of viewportTimers) window.clearTimeout(id);
     viewportTimers = [];
@@ -1447,6 +1626,16 @@
   }
 
   function scheduleViewportRaf() {
+    if (document.hidden) return;
+    // The final visualViewport values can arrive after the last frame without
+    // another event. Keep this trailing read independent of focus settle timers.
+    if (ipadPwa) {
+      window.clearTimeout(viewportSettleTimer);
+      viewportSettleTimer = window.setTimeout(() => {
+        viewportSettleTimer = 0;
+        if (!document.hidden) syncViewportAndPin();
+      }, 160);
+    }
     if (viewportRaf) return;
     if (typeof window.requestAnimationFrame === "function") {
       viewportRaf = window.requestAnimationFrame(() => {
@@ -1844,6 +2033,11 @@
   }
 
   function renderList(force = false) {
+    if (cardCtxMenu && !cardCtxMenu.hidden) {
+      const th = threads.find((t) => t.id === cardCtxTargetId);
+      if (th) updateCardContextDone(cardCtxMenu, th);
+      else closeCardContextMenu();
+    }
     if (cardSwipe?.state === "locked") {
       deferredListRender = true;
       if (force) deferredListRenderForce = true;
@@ -2131,12 +2325,49 @@
     ].join("|");
   }
 
+  function showWorkers(open) {
+    if (!els.detailWorkers) return;
+    els.detailWorkers.hidden = !open;
+    if (!open) els.detailWorkers.scrollTop = 0;
+    els.workerToggle.setAttribute("aria-expanded", String(open));
+  }
+
+  els.workerToggle?.addEventListener("click", () => showWorkers(els.detailWorkers.hidden));
+  function dismissWorkers(event) {
+    if (els.detailWorkers && !els.detailWorkers.hidden && !els.workerMenu?.contains(event.target)) showWorkers(false);
+  }
+  document.addEventListener("pointerdown", dismissWorkers, true);
+  document.addEventListener("focusin", dismissWorkers);
+
+  function renderWorkerMenu(th) {
+    const menu = els.workerMenu;
+    if (!menu) return;
+    const stats = core.workerSummary(th.runtime);
+    if (!stats || menu.dataset.thread !== th.id) showWorkers(false);
+    menu.dataset.thread = th.id;
+    menu.hidden = !stats;
+    core.renderWorkers(els.workerRows, th.runtime);
+    els.workerCount.textContent = stats?.count || "";
+    els.workerCount.hidden = !stats?.count;
+    els.workerSummary.textContent = stats?.label || "";
+    if (!stats) {
+      els.workerToggle.removeAttribute("title");
+      els.workerToggle.removeAttribute("aria-label");
+      delete els.workerToggle.dataset.state;
+      return;
+    }
+    els.workerToggle.dataset.state = stats.state;
+    els.workerToggle.title = "Worker · " + stats.label;
+    els.workerToggle.setAttribute("aria-label", els.workerToggle.title);
+  }
+
   function renderDetail(force = false) {
     // The composer owns the pane; the thread view catches up when it closes.
     if (composing) return;
     const th = findSelectedThread();
     if (!th) {
       els.detailEmpty.hidden = false;
+      showWorkers(false);
       els.detailView.hidden = true;
       renderedThreadId = "";
       renderedCount = 0;
@@ -2179,6 +2410,7 @@
       els.detailStatus.hidden = !state;
       els.detailStatus.querySelector(".sv-status-label").textContent = state ? core.FILTER_LABELS[state] : "";
       core.renderRuntimeTags(els.detailRuntime, th.runtime);
+      renderWorkerMenu(th);
       if (els.detailId.dataset.id !== th.id) {
         els.detailId.dataset.id = th.id;
         els.detailId.textContent = th.id;
@@ -2285,7 +2517,7 @@
   // sees it.
   async function toggleDoneById(targetId, { keepInList = false } = {}) {
     const th = threads.find((t) => t.id === targetId);
-    if (!th || donePending.has(th.id)) return;
+    if (!th || donePending.has(th.id) || !core.canToggleDone(th)) return;
     const id = th.id;
     const before = core.isDone(th);
     const want = !before;
@@ -2325,7 +2557,7 @@
       threads = withPending(threads);
       counts = pendingCounts(counts);
       if (summaryMode) patchDetailFromMutation(data, id);
-      setFeedback(want ? "已标为 Done，不会打扰 Super" : "已重新打开", "ok", 2400);
+      setFeedback(want ? "已标为 Done，空闲工作窗口将自动关闭" : "已重新打开", "ok", 2400);
     } catch {
       donePending.delete(id);
       mutationSeq += 1;
@@ -2417,7 +2649,7 @@
     return `${THREADS_API}?${params.join("&")}`;
   }
 
-  async function fetchThreadDetail(id, { force = false } = {}) {
+  async function fetchThreadDetail(id, { force = false, reloadLimit = 0 } = {}) {
     if (!summaryMode || !id) return;
     const prev = detailCache.get(id);
     if (prev?.loading) {
@@ -2453,10 +2685,11 @@
     if (controller) detailControllers.set(id, controller);
     const url = useIncremental
       ? `${THREADS_API}/${encodeURIComponent(id)}?after=${encodeURIComponent(prev.latestMsgId)}&limit=${MSG_PAGE_SIZE}`
-      : `${THREADS_API}/${encodeURIComponent(id)}?limit=${MSG_PAGE_SIZE}`;
+      : `${THREADS_API}/${encodeURIComponent(id)}?limit=${reloadLimit || MSG_PAGE_SIZE}`;
     const opts = { cache: "no-store", credentials: "same-origin" };
     if (!force && !useIncremental && entry.etag) opts.headers = { "If-None-Match": entry.etag };
     let rerun = false;
+    let reloadWindow = 0;
     try {
       const resp = await fetchReadWithTimeout(url, opts, {
         timeoutMs: FETCH_TIMEOUT_MS,
@@ -2502,6 +2735,13 @@
 
         const existingIds = new Set(curMsgs.map((m) => m?.id).filter(Boolean));
         const appended = freshMsgs.filter((m) => !m?.id || !existingIds.has(m.id));
+        // An after-cursor response cannot contain historical inserts. Re-read the
+        // loaded window, including the missing rows, before accepting its revision.
+        if (Number.isInteger(data.msg_total) && data.msg_total !== cur.msgTotal + appended.length) {
+          reloadWindow = Math.min(500, Math.max(MSG_PAGE_SIZE, curMsgs.length + data.msg_total - cur.msgTotal));
+          rerun = true;
+          return;
+        }
         const mergedMsgs = appended.length ? [...curMsgs, ...appended] : curMsgs.slice();
         nextThread.messages = mergedMsgs;
 
@@ -2540,7 +2780,7 @@
         let nextBefore = typeof data.next_before === "string" ? data.next_before : "";
 
         // Preserve any older message pages the reader already loaded before this refresh.
-        if (curMsgs.length && freshMsgs.length) {
+        if (!reloadLimit && curMsgs.length && freshMsgs.length) {
           const freshIds = new Set(freshMsgs.map((m) => m?.id).filter(Boolean));
           const firstFreshIdx = curMsgs.findIndex((m) => m?.id && freshIds.has(m.id));
           if (firstFreshIdx > 0) {
@@ -2599,7 +2839,7 @@
             rerun = true;
           }
         }
-        if (rerun && selectedId === id) void fetchThreadDetail(id, { force: true });
+        if (rerun && selectedId === id) void fetchThreadDetail(id, { force: true, reloadLimit: reloadWindow });
       }
     }
   }
@@ -2613,7 +2853,7 @@
       void fetchThreadDetail(selectedId, { force });
       return;
     }
-    if (from304) return;
+    if (from304 && cached.loading) return;
     const sig = summaryFingerprint(listTh);
     if (force || cached.summarySig !== sig) {
       void fetchThreadDetail(selectedId, { force });
@@ -2993,6 +3233,7 @@
       clearSmoothScroll();
       composing = true;
       els.detailEmpty.hidden = true;
+      showWorkers(false);
       els.detailView.hidden = true;
       els.composeView.hidden = false;
       setMobileView("detail");
@@ -3270,6 +3511,7 @@
     armBackGuard();
     resetSwipe();
     scheduleViewportSync([160], { forcePin: true });
+    if (event?.persisted) restoreTopEdge();
     if (event?.persisted && !document.hidden) {
       sseErrorCount = 0;
       void fetchThreads(false);
@@ -3286,7 +3528,7 @@
   });
   window.addEventListener("pagehide", () => {
     flushDraftsNow();
-    clearViewportTimers();
+    suspendViewport();
     closeEventStream({ cancelReconnect: true });
     resetSwipe();
     if (!leavingToTerminal) rememberStandaloneBoard(true);
@@ -3301,6 +3543,7 @@
   });
   window.addEventListener("orientationchange", () => {
     scheduleViewportSync([160, 360]);
+    restoreTopEdge();
   });
   window.addEventListener("scroll", () => {
     syncViewport();
@@ -3719,6 +3962,7 @@
       body,
       tray,
       doneLabel,
+      canToggleDone: !doneBtn?.disabled,
       isDoneCard: card?.dataset?.done === "true",
     };
   }
@@ -3890,8 +4134,9 @@
 
     e.preventDefault?.();
     const metrics = cardSwipe.metrics;
-    const offset = core.clampCardSwipeOffset(cardSwipe.startOffset, dx, metrics.maxPull);
-    const isFull = offset <= -metrics.fullThreshold;
+    const maxPull = cardSwipe.cachedEls.canToggleDone ? metrics.maxPull : CARD_SWIPE_ACTION_WIDTH;
+    const offset = core.clampCardSwipeOffset(cardSwipe.startOffset, dx, maxPull);
+    const isFull = cardSwipe.cachedEls.canToggleDone && offset <= -metrics.fullThreshold;
     cardSwipe.currentOffset = offset;
     cardSwipe.isFull = isFull;
     recordSwipeSample(cardSwipe, t.clientX, now);
@@ -3939,13 +4184,14 @@
       width,
     });
 
-    if (outcome === "full_done") {
+    const allowDone = core.canToggleDone(threads.find((t) => t.id === cur.id));
+    if (outcome === "full_done" && allowDone) {
       delete cur.card.dataset.swipeOpen;
       if (openedCardSwipeId === cur.id) openedCardSwipeId = "";
       applyCardSwipeVisual(cur.card, 0, false, true, cur.cachedEls);
       flushDeferredListRender();
       void toggleDoneById(cur.id, { keepInList: false });
-    } else if (outcome === "open") {
+    } else if (outcome === "open" || outcome === "full_done") {
       openedCardSwipeId = cur.id;
       cur.card.dataset.swipeOpen = "true";
       applyCardSwipeVisual(cur.card, -CARD_SWIPE_ACTION_WIDTH, false, true, cur.cachedEls);
@@ -4005,21 +4251,29 @@
     return menu;
   }
 
+  function updateCardContextDone(menu, th) {
+    const done = core.isDone(th);
+    const doneBtn = menu.querySelector('[data-action="done"]');
+    if (doneBtn) {
+      if (doneBtn.dataset.done !== String(done)) {
+        doneBtn.dataset.done = String(done);
+        doneBtn.innerHTML = `${core.icon(done ? "reopen" : "done")}<span>${done ? "重新打开" : "标为 Done"}</span>`;
+      }
+      doneBtn.disabled = !core.canToggleDone(th);
+      doneBtn.title = doneBtn.disabled ? "进行中，暂不能标为 Done" : "";
+    }
+  }
+
   function openCardContextMenu(th, clientX, clientY) {
     const menu = ensureCardContextMenu();
     cardCtxTargetId = th.id;
     const pinned = core.isPinned(th);
-    const done = core.isDone(th);
     const pinBtn = menu.querySelector('[data-action="pin"]');
-    const doneBtn = menu.querySelector('[data-action="done"]');
     if (pinBtn) {
       pinBtn.setAttribute("aria-pressed", String(pinned));
       pinBtn.innerHTML = `${core.icon("pin")}<span>${pinned ? "取消置顶" : "置顶"}</span>`;
     }
-    if (doneBtn) {
-      doneBtn.dataset.done = String(done);
-      doneBtn.innerHTML = `${core.icon(done ? "reopen" : "done")}<span>${done ? "重新打开" : "标为 Done"}</span>`;
-    }
+    updateCardContextDone(menu, th);
     const rawX = Number(clientX) || 16;
     const rawY = Number(clientY) || 16;
     menu.style.left = `${rawX}px`;
@@ -4081,6 +4335,7 @@
     fileBrowser?.closeExpanded?.();
     if (isNarrowScreen()) fileBrowser?.close?.(false);
     saveCurrentDraft(true);
+    showWorkers(false);
     if (isNarrowScreen()) blurDetailFocus();
     setMobileView("list");
     setPinned(true);
@@ -4167,6 +4422,12 @@
     }
 
     if (key !== "Escape") return;
+    if (els.detailWorkers && !els.detailWorkers.hidden) {
+      event.preventDefault();
+      showWorkers(false);
+      els.workerToggle.focus({ preventScroll: true });
+      return;
+    }
     if (core.isImageViewerOpen?.() || core.isLinkDialogOpen?.() || core.isQuotaPopoverOpen?.()) return;
     if (cardCtxMenu && !cardCtxMenu.hidden) {
       event.preventDefault?.();
@@ -4238,6 +4499,7 @@
   });
 
   document.addEventListener("visibilitychange", () => {
+    restoreTopEdge();
     // Leaving the app: what is on screen now is what a relaunch reopens,
     // and read closed threads go back into the fold.
     resetSwipe();
@@ -4246,7 +4508,7 @@
     closeCardContextMenu();
     if (document.hidden) {
       flushDraftsNow();
-      clearViewportTimers();
+      suspendViewport();
       clearPollTimer();
       clearQuotaTimer();
       closeEventStream({ cancelReconnect: true });
@@ -4288,6 +4550,7 @@
   rememberStandaloneBoard(true);
   armBackGuard();
   syncViewport();
+  installEdgeDiagnostics();
   restoreView = readView();
   if (restoreView) activeFilter = restoreView.filter;
   syncComposerState();

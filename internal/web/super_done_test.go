@@ -68,7 +68,7 @@ func seedDeliveryBoard(t *testing.T, threadsFile string) {
 			Thread: superThread{
 				ID: "th-003", Title: "排查卡顿", Working: true, Source: "看板",
 				CreatedAt: "2026-11-27T06:30:00-08:00", UpdatedAt: "2026-11-27T07:00:00-08:00",
-				Reports: []string{}, Meta: json.RawMessage(`{}`),
+				Reports: []string{}, Meta: json.RawMessage(`{"pane_id":"w1:p3","run_state":"working"}`),
 			},
 		},
 		{
@@ -173,32 +173,83 @@ func TestSuperDoneAndRetryRejectBadRequests(t *testing.T) {
 	}
 }
 
+func TestSuperDoneWaitsForAllWorkers(t *testing.T) {
+	env, post := newSuperWriteHarness(t)
+	for _, tc := range []struct {
+		meta string
+		done bool
+	}{
+		{`{"run_state":"working"}`, false},
+		{`{"run_state":"open","workers":{"a":{"run_state":"idle"}}}`, false},
+		{`{"run_state":"ended","workers":{"a":{"run_state":"idle"},"b":{"run_state":"working"}}}`, false},
+		{`{"workers":{"b":{"run_state":"open"}}}`, true},
+	} {
+		seedSuperStore(t, env.cfg.ThreadsFile, []superThread{{ID: "t001", Done: tc.done, Meta: json.RawMessage(tc.meta)}})
+		before, err := os.ReadFile(env.cfg.ThreadsFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := post(donePath("t001"), `{"done":true}`, nil)
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "进行中") {
+			t.Fatalf("%s: status=%d body=%s", tc.meta, rec.Code, rec.Body.String())
+		}
+		if after, err := os.ReadFile(env.cfg.ThreadsFile); err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("rejected Done changed store: %s", tc.meta)
+		}
+		if tc.done {
+			if resp := decodeAction(t, post(donePath("t001"), `{"done":false}`, nil)); resp.Done {
+				t.Fatal("could not reopen during work")
+			}
+		}
+	}
+}
+
 func TestSuperDoneIsSilent(t *testing.T) {
 	delivered := 0
 	env, post := newSuperWriteHarness(t, func(cfg *Config) {
 		cfg.Deliver = func(string, string) { delivered++ }
 	})
 	seedDeliveryBoard(t, env.cfg.ThreadsFile)
+	store, err := readSuperStoreUnlocked(env.cfg.ThreadsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	th := &store.Threads[findSuperThreadIndex(store.Threads, "th-003")]
+	th.Working = false
+	th.Meta = json.RawMessage(`{"pane_id":"w1:p3","run_state":"idle","workers":{"a":{"run_state":"idle","pane_id":"w1:p4"},"b":{"run_state":"ended"}}}`)
+	if err := writeSuperStoreAtomicUnlocked(env.cfg.ThreadsFile, store); err != nil {
+		t.Fatal(err)
+	}
 	orig := rawStoreThreads(t, env.cfg.ThreadsFile)
 
 	resp := decodeAction(t, post(donePath("th-003"), `{"done":true}`, nil))
 	if !resp.OK || resp.ThreadID != "th-003" || !resp.Done ||
-		resp.Counts != (superCounts{Active: 0, Working: 1, Done: 3, Total: 3, Unread: 0}) {
+		resp.Counts != (superCounts{Active: 0, Working: 0, Done: 3, Total: 3, Unread: 0}) {
 		t.Fatalf("done response = %+v", resp)
 	}
-	if string(resp.Thread["done"]) != "true" || string(resp.Thread["working"]) != "true" ||
+	if string(resp.Thread["done"]) != "true" || string(resp.Thread["working"]) != "false" ||
 		string(resp.Thread["updated_at"]) != `"2026-11-27T07:00:00-08:00"` {
 		t.Fatalf("response thread done=%s working=%s updated=%s", resp.Thread["done"], resp.Thread["working"], resp.Thread["updated_at"])
 	}
 	if _, leaked := resp.Thread["meta"]; leaked {
 		t.Fatal("done response leaked meta")
 	}
+	if _, leaked := resp.Thread["done_pane_id"]; leaked {
+		t.Fatal("done response leaked the internal cleanup request")
+	}
 	stored := rawStoreThreads(t, env.cfg.ThreadsFile)
 	if string(stored["th-003"]["done"]) != "true" {
 		t.Fatalf("stored done=%s", stored["th-003"]["done"])
 	}
-	if !reflect.DeepEqual(withoutKey(stored["th-003"], "done"), withoutKey(orig["th-003"], "done")) {
-		t.Fatalf("done changed more than the flag:\n got %v\nwant %v", stored["th-003"], orig["th-003"])
+	if string(stored["th-003"]["done_pane_id"]) != `"w1:p3"` {
+		t.Fatalf("done cleanup target = %s", stored["th-003"]["done_pane_id"])
+	}
+	var targets map[string]string
+	if err := json.Unmarshal(stored["th-003"]["done_worker_panes"], &targets); err != nil || !reflect.DeepEqual(targets, map[string]string{"a": "w1:p4"}) {
+		t.Fatalf("named cleanup targets = %s", stored["th-003"]["done_worker_panes"])
+	}
+	if !reflect.DeepEqual(withoutKey(withoutKey(withoutKey(stored["th-003"], "done_worker_panes"), "done_pane_id"), "done"), withoutKey(orig["th-003"], "done")) {
+		t.Fatalf("done changed more than the flag and cleanup request:\n got %v\nwant %v", stored["th-003"], orig["th-003"])
 	}
 	for _, id := range []string{"th-001", "th-012"} {
 		if !reflect.DeepEqual(stored[id], orig[id]) {
@@ -214,7 +265,7 @@ func TestSuperDoneIsSilent(t *testing.T) {
 	}
 
 	resp = decodeAction(t, post(donePath("th-003"), `{"done":false}`, nil))
-	if resp.Done || resp.Counts != (superCounts{Active: 1, Working: 1, Done: 2, Total: 3}) || string(resp.Thread["working"]) != "true" {
+	if resp.Done || resp.Counts != (superCounts{Active: 1, Working: 0, Done: 2, Total: 3}) || string(resp.Thread["working"]) != "false" {
 		t.Fatalf("reopen response = %+v", resp)
 	}
 	if got := rawStoreThreads(t, env.cfg.ThreadsFile); !reflect.DeepEqual(got, orig) {
@@ -483,10 +534,11 @@ func TestSuperDeliveryFieldsSurviveServerWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, w := range []struct{ path, body string }{
+		{donePath("th-001"), `{"done":false}`},
+		{donePath("th-001"), `{"done":true}`},
 		{testThreadsAPIPath + "/th-001/reply", `{"text":"再说一句"}`},
 		{pinPath("th-001"), `{"pinned":true}`},
 		{testThreadsAPIPath + "/th-001/read", `{"message_id":"m-006"}`},
-		{donePath("th-001"), `{"done":true}`},
 		{testThreadsAPIPath, `{"text":"新的一条"}`},
 	} {
 		if rec := post(w.path, w.body, nil); rec.Code != http.StatusOK && rec.Code != http.StatusCreated {
@@ -521,11 +573,14 @@ func TestSuperDoneInterleavesWithPanelCLI(t *testing.T) {
 	if out := runPanel("working", "t001", "on"); !strings.HasPrefix(out, "t001 [进行中] ") {
 		t.Fatalf("panel working on = %q", out)
 	}
-	decodeAction(t, post(donePath("t001"), `{"done":true}`, nil))
+	if rec := post(donePath("t001"), `{"done":true}`, nil); rec.Code != http.StatusConflict {
+		t.Fatalf("working thread: status=%d", rec.Code)
+	}
 
 	if out := runPanel("note", "t001", "Super 的整条回复", "--hand-back"); out != "t001 已追加 m-001\n" {
 		t.Fatalf("panel note receipt = %q", out)
 	}
+	decodeAction(t, post(donePath("t001"), `{"done":true}`, nil))
 	th := stored()
 	t001Msgs := readSuperThreadMessagesForTest(t, env.cfg.ThreadsFile, "t001")
 	if string(th["done"]) != "true" || string(th["working"]) != "false" || !strings.Contains(string(th["meta"]), "chat_cli") ||
@@ -565,6 +620,22 @@ func TestSuperDoneInterleavesWithPanelCLI(t *testing.T) {
 	runPanel("note", "t001", "派给执行窗了", "--hand-back")
 	if th := stored(); string(th["working"]) != "true" {
 		t.Fatalf("hand-back with a running pane cleared working: %s", th["working"])
+	}
+	runPanel("update", "t001", "--meta", "pane_id=w1:p1")
+	runPanel("update", "t001", "--meta", "run_state=idle")
+	runPanel("working", "t001", "off")
+	runPanel("done", "t001")
+	if th := stored(); string(th["done"]) != "true" || string(th["done_pane_id"]) != `"w1:p1"` || string(th["working"]) != "false" {
+		t.Fatalf("CLI Done changed working or lost its cleanup target: %v", th)
+	}
+	decodeAction(t, post(donePath("t001"), `{"done":false}`, nil))
+	if th := stored(); string(th["done"]) != "false" || th["done_pane_id"] != nil {
+		t.Fatalf("web reopen did not cancel CLI cleanup: %v", th)
+	}
+	decodeAction(t, post(donePath("t001"), `{"done":true}`, nil))
+	runPanel("reopen", "t001")
+	if th := stored(); string(th["done"]) != "false" || th["done_pane_id"] != nil {
+		t.Fatalf("CLI reopen did not cancel web cleanup: %v", th)
 	}
 }
 
@@ -788,5 +859,18 @@ func TestSuperMutationsReturnSummaryOnlyAndGzipLargeResponses(t *testing.T) {
 	if !retryPayload.OK || !retryPayload.Retried || retryPayload.Message.ID != "m-099" ||
 		retryPayload.MsgTotal != 101 || retryPayload.Thread.MsgCount != 101 {
 		t.Fatalf("unexpected /retry payload: %+v", retryPayload)
+	}
+}
+
+func TestNamedWorkerRuntime(t *testing.T) {
+	rt := superRuntimeFromMeta(json.RawMessage(`{"kind":"codex","run_state":"ended","workers":{
+		"audio":{"kind":"claude","level":"fast","run_state":"working","session_id":"private","pane_id":"private","cwd":"private"},
+		"../bad":{"kind":"private","run_state":"idle"}}}`))
+	if rt == nil || !rt.Active || len(rt.Workers) != 2 || rt.Workers[0].Name != "default" || rt.Workers[1].Name != "audio" || rt.Workers[1].Level != "fast" {
+		t.Fatalf("unexpected runtime %+v", rt)
+	}
+	data, err := json.Marshal(rt)
+	if err != nil || bytes.Contains(data, []byte("private")) {
+		t.Fatalf("runtime leaked private fields %s %v", data, err)
 	}
 }
