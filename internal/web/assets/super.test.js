@@ -2596,7 +2596,7 @@ test("new-thread composer submit: trims, sends the title only when given, clears
   c.form.fire("submit");
   await flush();
   assert.equal(posts.length, 0);
-  assert.equal(c.feedback.textContent, "先写下要交给 Super 的事，或者加张图");
+  assert.equal(c.feedback.textContent, "先写下要交给 Super 的事，或者添加文件");
   assert.equal(c.feedback.dataset.tone, "error");
   assertSameNode(c.document.activeElement, c.text);
   c.text.value = "  导出文件名带上日期 \n";
@@ -2669,6 +2669,48 @@ test("new-thread composer submit: trims, sends the title only when given, clears
   await flush();
   assert.equal(c.calls.created.at(-1), null);
   assert.equal(storage.getItem(DRAFT_KEY), null);
+});
+
+test("AGY activity and update age appear only in the Worker menu", () => {
+  const { core, document } = loadCoreWithDOM();
+  const host = document.createElement("div");
+  const now = Date.parse("2026-12-13T12:10:00Z");
+  const workers = [
+    { name: "build", kind: "agy", state: "working", progress: "等待导出", progress_at: "2026-12-13T04:08:00-08:00" },
+    { name: "review", kind: "agy", state: "working" },
+    { name: "past", kind: "agy", state: "ended" },
+  ];
+  core.renderWorkers(host, { workers });
+  assert.equal(host.children.length, 2);
+  core.refreshProgressTimes(host, now);
+  assert.match(host.textContent, /build.*2分钟前.*等待导出.*review.*等待首次进度/);
+  core.refreshProgressTimes(host, now + 3600000);
+  assert.match(host.textContent, /1小时前/);
+  core.renderWorkers(host, {});
+  assert.equal(host.hidden, true);
+});
+
+test("AGY progress opens in the worker menu and is replaced without adding chat messages", async () => {
+  const board = fakeBoard();
+  const workers = [{ name: "default", kind: "agy", state: "working", progress: "等待导出" }];
+  board.threads[0].runtime = { workers };
+  const app = loadSuperApp("super.js", { html: pageBodyHTML(), bodyData: { mobileView: "list" }, fetch: board.fetch });
+  await flush();
+  assert.equal(app.$("detail-workers").hidden, true);
+  assert.equal(app.$("worker-progress"), null);
+  assert.doesNotMatch(app.$("thread-list").textContent, /等待导出/);
+  app.$("worker-toggle").click();
+  const rows = app.$("worker-rows");
+  assert.equal(app.$("detail-workers").hidden, false);
+  assert.match(rows.textContent, /等待导出/);
+  workers[0].progress = "等待校验";
+  await app.poll();
+  assert.doesNotMatch(rows.textContent, /等待导出/);
+  assert.match(rows.textContent, /等待校验/);
+  assert.doesNotMatch(app.$("detail-messages").textContent, /等待校验/);
+  workers.length = 0;
+  await app.poll();
+  assert.equal(app.$("worker-menu").hidden, true);
 });
 
 test("page: worker count tracks visible workers and the last named worker remains accessible", async () => {
@@ -4600,6 +4642,35 @@ test("code copy and report chip styles: the button sits in the corner out of the
 // Images in messages: paste / drop / pick, upload at once, send with the text.
 // ---------------------------------------------------------------------------
 
+test("the attachment picker and paste share one tray, preserving documents across reloads", async () => {
+  const { core, document } = loadCoreWithDOM();
+  const storage = memoryStorage();
+  const paths = ["调研报告.md", "book.pdf", "photo.heic"].map(name => ROOT + "/threads/uploads/20261213-000001-0123456789abcdef-file-" + name);
+  const calls = [];
+  const opts = { storage, key: "th-001", fetch: async (url, req) => {
+    calls.push(req);
+    return jsonResponse(201, { path: paths[calls.length - 1] });
+  } };
+  const tray = core.createFileTray(opts);
+  tray.input.files = [{ name: "调研报告.md", type: "text/markdown", size: 16 }];
+  tray.input.listeners.change[0]();
+  const field = document.createElement("textarea");
+  tray.bindPaste(field);
+  let prevented = false;
+  field.listeners.paste[0]({ clipboardData: { files: [{ name: "book.pdf", type: "application/pdf", size: 42 }] },
+    preventDefault() { prevented = true; } });
+  tray.add([{ name: "photo.heic", type: "image/heic", size: 123 }]);
+  await tray.settle();
+  assert.ok(prevented);
+  assert.equal(calls[0].headers["Content-Type"], "application/octet-stream");
+  assert.equal(decodeURIComponent(calls[0].headers["X-Super-Filename"]), "调研报告.md");
+  assert.deepEqual([...tray.paths()], paths);
+  const restored = core.createFileTray(opts);
+  assert.deepEqual([...restored.paths()], paths);
+  assert.equal(restored.strip.querySelectorAll("img").length, 0);
+  assert.match(restored.strip.textContent, /调研报告.md.*book.pdf.*photo.heic/);
+});
+
 test("image tray: pasted, dropped and picked images upload at once, show their state, drop with ×, retry on a tap and survive a reload", async () => {
   const { core, document, window } = loadCoreWithDOM();
   const revoked = [];
@@ -4615,7 +4686,7 @@ test("image tray: pasted, dropped and picked images upload at once, show their s
   const feedback = [];
   let unauthorized = 0;
   let changes = 0;
-  const tray = core.createImageTray({
+  const tray = core.createFileTray({
     storage, key: "th-001", fetch,
     onChange: () => { changes += 1; },
     onFeedback: (m, tone) => feedback.push([m, tone]),
@@ -4624,14 +4695,14 @@ test("image tray: pasted, dropped and picked images upload at once, show their s
   const tiles = () => tray.strip.querySelectorAll(".sv-tray-item").map((t) => t.dataset.state);
   const faces = () => tray.strip.querySelectorAll(".sv-tray-face");
   assert.equal(tray.strip.hidden, true, "nothing waiting: no strip");
-  assert.equal(tray.pick.getAttribute("aria-label"), "添加图片");
+  assert.equal(tray.pick.getAttribute("aria-label"), "添加文件");
   assert.equal(tray.pick.type, "button");
   assert.equal(tray.input.type, "file");
-  assert.equal(tray.input.accept, "image/*", "the photo library on iPhone / iPad");
+  assert.ok(!tray.input.accept, "the picker accepts files as well as images");
   assert.equal(tray.input.multiple, true);
   assert.equal(tray.input.hidden, true);
 
-  // Paste: images only; a text paste stays a text paste.
+  // Paste: files only; a text paste stays a text paste.
   const box = document.createElement("textarea");
   tray.bindPaste(box);
   const paste = (clipboardData) => {
@@ -4640,7 +4711,6 @@ test("image tray: pasted, dropped and picked images upload at once, show their s
     return ev.prevented;
   };
   assert.equal(paste({ files: [], items: [{ kind: "string" }] }), false);
-  assert.equal(paste({ files: [{ name: "spec.pdf", type: "application/pdf", size: 9 }] }), false, "other files are left to the browser");
   assert.equal(calls.length, 0);
   assert.equal(paste({ files: [pngFile("a.png")] }), true);
   assert.equal(calls.length, 1);
@@ -4659,15 +4729,13 @@ test("image tray: pasted, dropped and picked images upload at once, show their s
   assert.equal(paste({ files: [], items: [{ kind: "file", getAsFile: () => pngFile("b.png") }] }), true);
   assert.equal(calls.length, 2);
 
-  // Unsupported or oversized images fail at once without an upload; other files are skipped.
-  tray.add([{ name: "c.heic", type: "image/heic", size: 10 }, { name: "big.png", type: "image/png", size: 21 * 1024 * 1024 }, { name: "notes.txt", type: "text/plain", size: 2 }]);
+  // Empty or oversized files fail at once without an upload.
+  tray.add([{ name: "empty.txt", type: "text/plain", size: 0 }, { name: "big.png", type: "image/png", size: 21 * 1024 * 1024 }]);
   assert.equal(calls.length, 2);
   assert.deepEqual(tiles(), ["uploading", "uploading", "failed", "failed"]);
-  assert.equal(faces()[2].title, "只支持 PNG、JPEG、WebP、GIF 图片");
-  assert.equal(faces()[3].title, "图片超过 20 MB 限制");
-  assert.ok(tray.strip.querySelectorAll(".sv-tray-item")[2].querySelector(".sv-tray-ph"), "no local preview for a type the browser may not draw");
-  tray.add([{ name: "notes.txt", type: "text/plain", size: 2 }]);
-  assert.deepEqual(feedback.at(-1), ["只能添加图片", "error"]);
+  assert.equal(faces()[2].title, "文件为空");
+  assert.equal(faces()[3].title, "文件超过 20 MB 限制");
+  assert.ok(tray.strip.querySelectorAll(".sv-tray-item")[2].querySelector(".sv-tray-ph"), "no local preview for an empty file");
 
   // Uploaded: ready; its path goes out with the message and into storage.
   answers[0](jsonResponse(201, { ok: true, path: uploadPath(1) }));
@@ -4723,10 +4791,10 @@ test("image tray: pasted, dropped and picked images upload at once, show their s
   assert.equal(faces()[2].title, "登录已过期（点此重试）");
   tray.strip.querySelectorAll(".sv-tray-x")[2].click();
 
-  // Drop: files light the zone up; images are taken, other files skipped; text drags are left alone.
+  // Drop: files light the zone up; text drags are left alone.
   const zone = document.createElement("form");
   tray.bindDrop(zone);
-  const dt = { types: ["Files"], files: [pngFile("f.png"), { name: "x.pdf", type: "application/pdf", size: 1 }] };
+  const dt = { types: ["Files"], files: [pngFile("f.png")] };
   const ev = () => ({ dataTransfer: dt, prevented: false, preventDefault() { this.prevented = true; } });
   zone.listeners.dragenter[0](ev());
   assert.equal(zone.dataset.drag, "true");
@@ -4768,9 +4836,9 @@ test("image tray: pasted, dropped and picked images upload at once, show their s
   tray.add(Array.from({ length: 7 }, (_, i) => pngFile(`n${i}.png`)));
   const inFlight = calls.at(-1).opts.signal;
   assert.equal(tray.count(), 9);
-  assert.deepEqual(feedback.at(-1), ["一条消息最多 9 张图片，多出的没有加上", "error"]);
+  assert.deepEqual(feedback.at(-1), ["一条消息最多 9 个文件，多出的没有加上", "error"]);
   tray.pick.click();
-  assert.deepEqual(feedback.at(-1), ["一条消息最多 9 张图片", "error"]);
+  assert.deepEqual(feedback.at(-1), ["一条消息最多 9 个文件", "error"]);
 
   // Each key keeps its own; a reload brings back the uploaded ones from storage.
   tray.setKey("th-002");
@@ -4786,7 +4854,7 @@ test("image tray: pasted, dropped and picked images upload at once, show their s
   assert.equal(tray.count(), 9);
   const saved = JSON.parse(storage.getItem("herdr-super-images"));
   storage.setItem("herdr-super-images", JSON.stringify({ ...saved, "th-001": [...saved["th-001"], 42, "/x/notes.txt", null] }));
-  const reloaded = core.createImageTray({ storage, key: "th-001", fetch });
+  const reloaded = core.createFileTray({ storage, key: "th-001", fetch });
   assert.deepEqual([...reloaded.paths()], [uploadPath(1), uploadPath(2), uploadPath(3), uploadPath(4)]);
   assert.equal(reloaded.strip.querySelector(".sv-tray-img").src, THUMB(uploadPath(1), 320), "restored tiles load thumbnails from the gateway");
   assert.deepEqual(reloaded.strip.querySelectorAll(".sv-tray-item").map((t) => t.dataset.state), ["ready", "ready", "ready", "ready"]);
@@ -5395,7 +5463,7 @@ test("page: an image-only reply waits for its upload, a failed one blocks sendin
   // Sent before the upload is done: it waits, then goes with the path.
   app.$("reply-form").fire("submit");
   await flush();
-  assert.equal(app.$("reply-feedback").textContent, "等图片传完…");
+  assert.equal(app.$("reply-feedback").textContent, "等文件传完…");
   assert.equal(app.$("reply-send-btn").disabled, true);
   assert.deepEqual(board.replies, []);
   release();
@@ -5430,7 +5498,7 @@ test("page: an image-only reply waits for its upload, a failed one blocks sendin
   app.$("reply-form").fire("submit");
   await flush();
   assert.equal(board.replies.length, 2, "nothing sent with a failed image");
-  assert.equal(app.$("reply-feedback").textContent, "有图片没传上去：点它重试，或点 × 去掉");
+  assert.equal(app.$("reply-feedback").textContent, "有文件没传上去：点它重试，或点 × 去掉");
   strip.querySelector(".sv-tray-x").click();
   assert.equal(strip.hidden, true);
 
@@ -5499,7 +5567,7 @@ test("new-thread composer: picked images go out with or without text, count as a
   text.fire("input");
   text.fire("keydown", { key: "Enter", metaKey: true });
   await flush();
-  assert.equal(form.querySelector(".sv-new-feedback").textContent, "等图片传完…");
+  assert.equal(form.querySelector(".sv-new-feedback").textContent, "等文件传完…");
   assert.equal(form.querySelector(".sv-new-send").disabled, true);
   text.value = "看图，第二页";
   text.fire("input");
@@ -6671,7 +6739,7 @@ test("page reply input: Enter and ⌘/Ctrl+Enter send, Shift+Enter inserts newli
 
     // Empty submit still displays feedback in #reply-feedback, and stream CSS collapses empty footers.
     app.$("reply-form").fire("submit");
-    assert.equal(app.$("reply-feedback").textContent, "请输入回复内容，或者加张图");
+    assert.equal(app.$("reply-feedback").textContent, "请输入回复内容，或者添加文件");
     assert.equal(app.$("reply-feedback").dataset.tone, "error");
 
     input.value = "第一行";
@@ -10427,7 +10495,7 @@ test("Batch 2C P1-5/P1-13/P1-15/P1-16: native lightbox viewerOpen + zero probe I
   const openDrawerImg = streamBox.querySelectorAll(".sv-report-drawer")[25].querySelector("img.sv-img-el");
   assert.equal(openDrawerImg.attributes.loading, "lazy", "report images use loading=lazy");
 
-  // 4. P1-16: createImageTray pre-blob check, max-2 concurrency queue, post-upload blob revoke & byKey pruning.
+  // 4. P1-16: createFileTray pre-blob check, max-2 concurrency queue, post-upload blob revoke & byKey pruning.
   const createdBlobs = [];
   const revokedBlobs = [];
   window.URL = {
@@ -10441,12 +10509,12 @@ test("Batch 2C P1-5/P1-13/P1-15/P1-16: native lightbox viewerOpen + zero probe I
     return new Promise((resolve) => { resolvers.push(resolve); });
   };
   const trayStore = memoryStorage();
-  const tray = core.createImageTray({ storage: trayStore, key: "th-q", fetch: uploadFetch });
+  const tray = core.createFileTray({ storage: trayStore, key: "th-q", fetch: uploadFetch });
 
-  // Oversized & unsupported rejected BEFORE createObjectURL.
+  // Oversized & empty rejected BEFORE createObjectURL.
   tray.add([
     { name: "huge.png", type: "image/png", size: 25 * 1024 * 1024 },
-    { name: "bad.heic", type: "image/heic", size: 100 },
+    { name: "empty.png", type: "image/png", size: 0 },
   ]);
   assert.deepEqual(createdBlobs, [], "rejected files never call createObjectURL");
   tray.clear();

@@ -371,7 +371,7 @@ def _record_completion(
     exit_code: int,
     error_detail: str = "",
 ) -> tuple[str | None, bool]:
-    """Atomically write `thread_to_super` to `messages.json`, update `threads.json`, and enqueue Super spool."""
+    """Publish a completed turn, or only update progress for an AGY background stop."""
     tid = str(spec["tid"])
     run_id = str(spec.get("run_id") or "")
     threads_file = str(spec["threads_file"])
@@ -381,6 +381,18 @@ def _record_completion(
     card, name = thread_store.split_target(tid)
     peek_target = f"{card} --name {name}" if name else card
     body = thread_store.reply_body(text)
+    progress = None
+    if kind == "partial" and spec.get("cli_kind", "agy") == "agy":
+        # No message ID, unread count, delivery or Super turn for a waiting tool.
+        progress = thread_store.agy_progress_text(body)
+        if not progress:
+            return None, False
+        if not progress.startswith("【需要决策】"):
+            updated = _update_board_meta_fenced(
+                threads_file, tid, run_id, {"agy_progress": progress, "agy_progress_at": thread_store.now_iso()},
+                require_working=True)
+            return None, updated
+        kind = "decision"
     display_label = worker_display_label(spec.get("cli_kind"))
     if kind == "empty":
         archive_text = f"（本轮模型返回空正文：{display_label}）"
@@ -448,7 +460,9 @@ def _record_completion(
             "last_active": stamp_sec,
             "last_report": f"{kind} · {stamp_min} · {first_line}",
         }
-        if kind == "partial":
+        meta_patch["agy_progress"] = progress
+        meta_patch["agy_progress_at"] = msg["ts"] if progress else None
+        if kind in ("partial", "decision"):
             for key in ("run_state", "worker_pid", "worker_pid_token"):
                 meta_patch.pop(key)
         if conversation_id:
@@ -523,8 +537,9 @@ def _run_single_attempt(
         def update(event):
             typ = event.get("sessionUpdate")
             if typ == "super_background" and not cancel_flag["cancelled"]:
+                log("后台进度 " + thread_store.agy_progress_text(event["body"]))
                 _record_completion(spec, kind="partial", conversation_id=event["sid"],
-                                   text="【后台任务仍在运行】\n" + event["body"],
+                                   text=event["body"],
                                    duration_seconds=None, usage=None, exit_code=0)
             elif typ == "tool_call":
                 state["step_count"] += 1
@@ -984,7 +999,7 @@ def run_worker_from_spec(spec_path: str) -> int:
             threads_file,
             tid,
             run_id,
-            {"run_state": "ended", "worker_pid": None, "worker_pid_token": None, "last_active": _stamp_sec()},
+            {"run_state": "ended", "worker_pid": None, "worker_pid_token": None, "last_active": _stamp_sec(), "agy_progress": None, "agy_progress_at": None},
         )
         return 0
 
@@ -1097,6 +1112,8 @@ def format_peek_output(
         f"[{tid} · {runner_label}] status={status} alive={'yes' if alive else 'no'} "
         f"pid={pid} sid={str(cid)[:8]} model={model} steps={steps} last_tool={last_tool}"
     )
+    if (meta or {}).get("run_state") == "working" and meta.get("agy_progress"):
+        header += "\n最新后台进度：" + meta["agy_progress"]
     log_path = worker_progress_path(tid, threads_dir)
     max_lines = 40 if lines is None else max(1, int(lines))
     tail_lines: list[str] = []

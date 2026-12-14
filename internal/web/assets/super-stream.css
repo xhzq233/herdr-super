@@ -2148,6 +2148,9 @@
 .sv-tray-img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .sv-tray-ph { display: grid; width: 100%; height: 100%; place-items: center; }
 .sv-tray-ph .sv-ico { width: 20px; height: 20px; }
+.sv-tray-item.sv-tray-doc { width: 136px; }
+.sv-tray-doc .sv-tray-ph { gap: 3px; align-content: center; padding: 0 8px; box-sizing: border-box; grid-template-columns: minmax(0, 1fr); color: var(--sv-text-2); }
+.sv-tray-name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .sv-tray-mark {
   position: absolute;
   inset: 0;

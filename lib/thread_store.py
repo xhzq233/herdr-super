@@ -128,6 +128,13 @@ def apply_worker_meta(th, target, patch):
     apply_meta(th, {"workers": {**workers, name: worker["meta"]}})
 
 
+def agy_progress_text(text: str) -> str:
+    """Keep the first meaningful lines, without transport labels."""
+    body = str(text or "").strip()
+    body = re.sub(r"^(?:【(?:后台任务仍在运行|阶段汇报)】\s*)+", "", body)
+    return " ".join(body.split())[:240]
+
+
 def worker_message(target, meta):
     _, name = split_target(target)
     return {**meta, "worker_name": name} if name else meta

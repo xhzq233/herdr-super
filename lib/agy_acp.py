@@ -38,7 +38,7 @@ class _Transcript:
             return
         self.path = path
 
-    def answer(self, prompts):
+    def answer(self):
         if self.path is None:
             return None
         try:
@@ -47,7 +47,7 @@ class _Transcript:
                 stream.seek(self.offset - len(self.anchor))
                 if stream.read(len(self.anchor)) != self.anchor:
                     return None
-                inputs = []
+                saw_input = False
                 last = None
                 for line in stream:
                     if not line.endswith(b"\n"):
@@ -57,17 +57,11 @@ class _Transcript:
                         return None
                     if last and row["step_index"] <= last["step_index"]:
                         return None
+                    # Only a turn boundary matters. AGY can omit or rewrite input text.
                     if row.get("type") == "USER_INPUT":
-                        if row.get("source") != "USER_EXPLICIT" or row.get("status") != "DONE":
-                            return None
-                        body = str(row.get("content") or "").strip()
-                        if body.startswith("<USER_REQUEST>"):
-                            body, sep, _ = body[len("<USER_REQUEST>"):].rpartition("</USER_REQUEST>")
-                            if not sep:
-                                return None
-                        inputs.append(body.strip())
+                        saw_input = True
                     last = row
-                if (not last or inputs != prompts or last.get("source") != "MODEL"
+                if (not saw_input or not last or last.get("source") != "MODEL"
                         or last.get("type") != "PLANNER_RESPONSE" or last.get("status") != "DONE"
                         or last.get("tool_calls") or not isinstance(last.get("content"), str)
                         or not last["content"].strip() or self.path.stat().st_mtime_ns != before.st_mtime_ns):
@@ -227,7 +221,7 @@ def _run(spec, executable, cwd, resume_sid, prompt, child_holder, cancel,
          on_ready, on_update, log, path):
     start = time.monotonic()
     proc = subprocess.Popen([executable, "acp", "--stdio", "--dangerously-skip-permissions"],
-                            cwd=cwd, env=dict(os.environ, HERDR_AGY_STOP=path),
+                            cwd=cwd, env=dict(os.environ, HERDR_AGY_STOP=path, HERDR_AGY_STOP_VERSION="2"),
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL)
     child_holder["proc"] = proc
@@ -239,17 +233,19 @@ def _run(spec, executable, cwd, resume_sid, prompt, child_holder, cancel,
             listener.bind(path)
             listener.listen(4)
             sid = client.open_session(spec, cwd, resume_sid)
-            transcript = _Transcript(sid)
-            prompts = []
+            transcript = None
+            turn = 0
             current = None
             pending = set()
 
             def submit(text):
-                nonlocal current
+                nonlocal current, transcript, turn
+                # A late Stop from before a steer must not reuse the previous answer.
+                transcript = _Transcript(sid)
+                turn += 1
                 current = client.request("session/prompt", sessionId=sid, prompt=[{"type": "text", "text": text}])
                 pending.add(current)
-                prompts.append(text.strip())
-                log(f"ACP prompt id={current} turn={len(prompts)}")
+                log(f"ACP prompt id={current} turn={turn}")
 
             def finish(body, usage=None):
                 if cancel["cancelled"]:
@@ -268,10 +264,13 @@ def _run(spec, executable, cwd, resume_sid, prompt, child_holder, cancel,
                 if msg is None:
                     previous = current
                     event = _accept(listener, spec, sid, submit)
-                    if event and event.get("text") == prompts[-1] and not cancel["cancelled"]:
-                        answer = transcript.answer(prompts)
+                    if event and not cancel["cancelled"]:
+                        answer = transcript.answer()
                         if not answer and event["idle"]:
-                            raise RuntimeError("AGY Stop 无法核实本轮原文")
+                            if turn == 1:
+                                raise RuntimeError("AGY Stop 无法取得本轮完整答复")
+                            # An old idle Stop can race with a newly accepted steer.
+                            log(f"ACP Stop id={current} 暂无纠偏后的完整答复，等待当前请求")
                         if answer:
                             step, body = answer
                             log(f"ACP Stop id={current} step={step} idle={event['idle']}")

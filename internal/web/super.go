@@ -216,13 +216,15 @@ type superRuntime struct {
 }
 
 type superWorkerView struct {
-	Name    string `json:"name"`
-	Kind    string `json:"kind"`
-	Level   string `json:"level"`
-	State   string `json:"state"`
-	HasPane bool   `json:"has_pane"`
-	Output  string `json:"output,omitempty"`
-	Status  string `json:"status,omitempty"`
+	Progress   string `json:"progress,omitempty"`
+	ProgressAt string `json:"progress_at,omitempty"`
+	Name       string `json:"name"`
+	Kind       string `json:"kind"`
+	Level      string `json:"level"`
+	State      string `json:"state"`
+	HasPane    bool   `json:"has_pane"`
+	Output     string `json:"output,omitempty"`
+	Status     string `json:"status,omitempty"`
 }
 
 type superStore struct {
@@ -530,16 +532,18 @@ func (s *lenientMetaString) UnmarshalJSON(b []byte) error {
 }
 
 type superRuntimeMetaFields struct {
-	CWD      lenientMetaString `json:"cwd"`
-	Machine  lenientMetaString `json:"machine"`
-	Kind     lenientMetaString `json:"kind"`
-	Level    lenientMetaString `json:"level"`
-	Model    lenientMetaString `json:"model"`
-	PaneID   lenientMetaString `json:"pane_id"`
-	RunState lenientMetaString `json:"run_state"`
-	Output   lenientMetaString `json:"last_output_id"`
-	Status   lenientMetaString `json:"last_output_status"`
-	Workers  json.RawMessage   `json:"workers"`
+	Progress   lenientMetaString `json:"agy_progress"`
+	ProgressAt lenientMetaString `json:"agy_progress_at"`
+	CWD        lenientMetaString `json:"cwd"`
+	Machine    lenientMetaString `json:"machine"`
+	Kind       lenientMetaString `json:"kind"`
+	Level      lenientMetaString `json:"level"`
+	Model      lenientMetaString `json:"model"`
+	PaneID     lenientMetaString `json:"pane_id"`
+	RunState   lenientMetaString `json:"run_state"`
+	Output     lenientMetaString `json:"last_output_id"`
+	Status     lenientMetaString `json:"last_output_status"`
+	Workers    json.RawMessage   `json:"workers"`
 }
 
 func cleanSuperRuntimeStr(raw lenientMetaString, maxBytes int) string {
@@ -576,6 +580,12 @@ func workerView(name string, fields superRuntimeMetaFields) superWorkerView {
 	switch {
 	case fields.running():
 		view.State = "working"
+		if view.Kind == "agy" {
+			view.Progress = cleanSuperRuntimeStr(fields.Progress, 960)
+			if _, err := time.Parse(time.RFC3339, string(fields.ProgressAt)); err == nil && view.Progress != "" {
+				view.ProgressAt = string(fields.ProgressAt)
+			}
+		}
 	case fields.RunState == "idle" || fields.RunState == "ended":
 		view.State = string(fields.RunState)
 	default:
@@ -584,7 +594,7 @@ func workerView(name string, fields superRuntimeMetaFields) superWorkerView {
 	if superMsgIDPattern.MatchString(string(fields.Output)) {
 		view.Output = string(fields.Output)
 		switch fields.Status {
-		case "auto", "partial", "empty", "error":
+		case "auto", "partial", "decision", "empty", "error":
 			view.Status = string(fields.Status)
 		}
 	}
@@ -609,6 +619,11 @@ func superRuntimeFromMeta(meta json.RawMessage) *superRuntime {
 		Running: fields.running(),
 	}
 	workers := namedWorkers(fields)
+	if len(workers) == 0 && fields.Progress != "" {
+		if view := workerView("default", fields); view.Progress != "" {
+			rt.Workers = []superWorkerView{view}
+		}
+	}
 	if len(workers) > 0 {
 		names := make([]string, 0, len(workers))
 		for name := range workers {

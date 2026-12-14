@@ -1884,9 +1884,9 @@
   }
 
   // Keep the last live route accessible on a multi-worker thread. Threads
-  // with only one route still use the compact inline tag.
+  // with one route only need a menu while there is background progress.
   function workerSummary(runtime, workers = visibleWorkers(runtime)) {
-    if (!workers.length || runtime.workers.length < 2) return null;
+    if (!workers.length || (runtime.workers.length < 2 && !workers[0].progress)) return null;
     const running = workers.filter(w => w.state === "working").length;
     const errors = workers.filter(workerFailed).length;
     const state = errors ? "error" : running ? "working" : "idle";
@@ -1916,7 +1916,7 @@
     const model = noVisibleWorkers ? "" : text(runtime.model);
     const active = !noVisibleWorkers && runtime.active === true;
     const dir = shortCwd(cwd, machine);
-    const summary = workerSummary(runtime, workers);
+    const summary = runtime.workers?.length > 1 ? workerSummary(runtime, workers) : null;
     const exec = noVisibleWorkers ? "" : summary
       ? summary.label
       : [workers[0]?.name, text(runtime.level), text(runtime.kind)].filter(Boolean).join(" · ");
@@ -2986,6 +2986,7 @@
     search: '<circle cx="11" cy="11" r="6.5"/><path d="m16.2 16.2 4.3 4.3"/>',
     folder: '<path d="M3.5 6.5A2 2 0 0 1 5.5 4.5h4.2l2 2h6.8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2Z"/>',
     folderOpen: '<path d="M3.5 7A2 2 0 0 1 5.5 5h4l2 2h7a2 2 0 0 1 2 2v1.5H7.2a2 2 0 0 0-1.9 1.4L3.5 18.5Z"/><path d="M5.3 11.9A2 2 0 0 1 7.2 10.5h13.3l-1.9 7.1a2 2 0 0 1-1.9 1.4H5.4a1.9 1.9 0 0 1-1.9-2.4Z"/>',
+    paperclip: '<path d="M21.4 11.6 12.2 21a6.5 6.5 0 0 1-9.2-9.2L13 1.9a4.5 4.5 0 0 1 6.4 6.4l-10 10a2.5 2.5 0 0 1-3.5-3.6l9.2-9.2"/>',
     file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/>',
     code: '<path d="m8.5 8-4 4 4 4M15.5 8l4 4-4 4M13.2 5.5l-2.4 13"/>',
     expand: '<path d="M15 4h5v5M9 20H4v-5M20 4l-6 6M4 20l6-6"/>',
@@ -6215,10 +6216,33 @@
     return dot;
   }
 
+  function progressAge(iso, now) {
+    const age = Math.max(0, Math.floor((now - Date.parse(iso)) / 60000));
+    if (!Number.isFinite(age)) return "";
+    if (!age) return "刚刚";
+    if (age < 60) return age + "分钟前";
+    if (age < 1440) return Math.floor(age / 60) + "小时前";
+    return Math.floor(age / 1440) + "天前";
+  }
+
+  function progressTime(iso, now) {
+    const stamp = el("time", "sv-progress-time", progressAge(iso, now));
+    stamp.dateTime = iso;
+    stamp.title = formatFullTime(iso);
+    return stamp;
+  }
+
+  function refreshProgressTimes(container, now = Date.now()) {
+    for (const stamp of container?.querySelectorAll?.(".sv-progress-time") || []) {
+      const age = progressAge(stamp.dateTime, now);
+      if (stamp.textContent !== age) stamp.textContent = age;
+    }
+  }
+
   function renderWorkers(host, runtime) {
     if (!host) return;
     const workers = visibleWorkers(runtime);
-    host.hidden = !workers.length || runtime.workers.length < 2;
+    host.hidden = !workerSummary(runtime, workers);
     host.textContent = "";
     if (host.hidden) return;
     for (const worker of workers) {
@@ -6229,8 +6253,14 @@
       row.dataset.state = failed ? "error" : worker.state;
       row.appendChild(el("strong", "", worker.name));
       row.appendChild(el("span", "", [worker.kind, worker.level].filter(Boolean).join(" · ")));
-      row.appendChild(el("span", "sv-worker-output", worker.output || ""));
+      const waiting = worker.kind === "agy" && worker.state === "working";
+      row.appendChild(worker.progress && worker.progress_at
+        ? progressTime(worker.progress_at, Date.now())
+        : el("span", "sv-worker-output", waiting ? "" : worker.output || ""));
       row.appendChild(el("span", "sv-worker-state", label || "待确认"));
+      if (worker.progress || waiting) {
+        row.appendChild(el("span", "sv-worker-progress", worker.progress || "等待首次进度"));
+      }
       host.appendChild(row);
     }
   }
@@ -6623,25 +6653,24 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Image tray: images waiting to go out with a message. Pasted (⌘/Ctrl+V),
+  // File tray: attachments waiting to go out with a message. Pasted (⌘/Ctrl+V),
   // dropped or picked, each one uploads at once; the strip above the input
   // shows it uploading, ready or failed (tap to retry), with × to drop it.
   // Items are kept per key (a thread id, or "new" for the new-thread
   // composer) and the uploaded paths survive a reload in `storage`. Sending
   // takes the paths of the ready ones; the gateway turns them into Markdown
-  // image lines at the end of the message.
+  // links at the end of the message.
   // ---------------------------------------------------------------------------
 
   const UPLOAD_API = `${API_BASE}/upload`;
   const UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
-  const UPLOAD_MAX_IMAGES = 9;
+  const UPLOAD_MAX_FILES = 9;
   const UPLOAD_MAX_CONCURRENCY = 2;
   const UPLOAD_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
-  const IMAGE_DRAFT_KEY = "herdr-super-images";
-  const UPLOAD_ONLY = "只支持 PNG、JPEG、WebP、GIF 图片";
+  const FILE_DRAFT_KEY = "herdr-super-images";
 
-  // Image files in a clipboard or drop (DataTransfer), in order.
-  function imageFilesFrom(transfer) {
+  // Files in a clipboard or drop (DataTransfer), in order.
+  function filesFromTransfer(transfer) {
     const files = Array.from(transfer?.files || []);
     if (!files.length) {
       for (const item of Array.from(transfer?.items || [])) {
@@ -6650,46 +6679,49 @@
         if (file) files.push(file);
       }
     }
-    return files.filter(isImageFile);
+    return files;
   }
 
   function isImageFile(file) {
     const type = String(file?.type || "").toLowerCase();
-    return type ? type.startsWith("image/") : IMAGE_EXT_RE.test(String(file?.name || ""));
+    return UPLOAD_TYPES.includes(type) || (!type && IMAGE_EXT_RE.test(String(file?.name || "")));
   }
 
   function hasFiles(transfer) {
     return Array.from(transfer?.types || []).includes("Files");
   }
 
-  function readImageDrafts(storage) {
+  function uploadedFileName(path) {
+    return /\/\d{8}-\d{6}-[0-9a-f]{16}-file-([^/]+)$/.exec(path)?.[1] || "";
+  }
+
+  function readFileDrafts(storage) {
     try {
-      const raw = JSON.parse(storage?.getItem?.(IMAGE_DRAFT_KEY) || "null");
+      const raw = JSON.parse(storage?.getItem?.(FILE_DRAFT_KEY) || "null");
       return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
     } catch {
       return {};
     }
   }
 
-  function createImageTray(opts = {}) {
+  function createFileTray(opts = {}) {
     const storage = opts.storage;
     const send = (...args) => (opts.fetch || fetch)(...args);
     const urls = () => root.URL || {};
     const strip = el("div", "sv-tray");
     strip.hidden = true;
     strip.setAttribute("role", "list");
-    strip.setAttribute("aria-label", "待发送的图片");
+    strip.setAttribute("aria-label", "待发送的文件");
     const input = el("input", "sv-tray-file");
     input.type = "file";
-    input.accept = "image/*";
     input.multiple = true;
     input.hidden = true;
     input.tabIndex = -1;
     const pick = el("button", "sv-attach");
     pick.type = "button";
-    pick.title = "添加图片（也可以粘贴或拖进来）";
-    pick.setAttribute("aria-label", "添加图片");
-    pick.innerHTML = icon("image");
+    pick.title = "添加文件（也可以粘贴或拖进来）";
+    pick.setAttribute("aria-label", "添加文件");
+    pick.innerHTML = icon("paperclip");
     const byKey = new Map();
     const activeUploadsByKey = new Map();
     const uploadQueueByKey = new Map();
@@ -6699,14 +6731,15 @@
     const listFor = (k = key, create = false) => {
       const id = String(k ?? "");
       if (!byKey.has(id)) {
-        const saved = readImageDrafts(storage)[id];
-        const paths = Array.isArray(saved) ? saved.filter((p) => typeof p === "string" && IMAGE_EXT_RE.test(p)) : [];
+        const saved = readFileDrafts(storage)[id];
+        const paths = Array.isArray(saved) ? saved.filter((p) => typeof p === "string" && (IMAGE_EXT_RE.test(p) || uploadedFileName(p))) : [];
         if (!paths.length && !create) return [];
-        byKey.set(id, paths.slice(0, UPLOAD_MAX_IMAGES).map((path) => ({
+        byKey.set(id, paths.slice(0, UPLOAD_MAX_FILES).map((path) => ({
           id: `img-${++seq}`,
           state: "ready",
           path,
-          preview: thumbImageURL(path, 320),
+          name: uploadedFileName(path),
+          preview: IMAGE_EXT_RE.test(path) ? thumbImageURL(path, 320) : "",
           blob: false,
           file: null,
           key: id,
@@ -6716,7 +6749,7 @@
     };
 
     function persist() {
-      const all = readImageDrafts(storage);
+      const all = readFileDrafts(storage);
       for (const [k, list] of [...byKey.entries()]) {
         const paths = list.filter((it) => it.state === "ready").map((it) => it.path);
         if (paths.length) all[k] = paths;
@@ -6724,8 +6757,8 @@
         if (!list.length) byKey.delete(k);
       }
       try {
-        if (Object.keys(all).length) storage?.setItem?.(IMAGE_DRAFT_KEY, JSON.stringify(all));
-        else storage?.removeItem?.(IMAGE_DRAFT_KEY);
+        if (Object.keys(all).length) storage?.setItem?.(FILE_DRAFT_KEY, JSON.stringify(all));
+        else storage?.removeItem?.(FILE_DRAFT_KEY);
       } catch { /* storage full or blocked: the tray still holds them */ }
     }
 
@@ -6752,7 +6785,7 @@
     }
 
     // One tile per item, kept across renders: a finished upload updates its
-    // own tile without reloading the other pictures or replaying their entrance.
+    // own tile without reloading the other attachments or replaying their entrance.
     const tiles = new Map();
 
     function buildTile(item) {
@@ -6767,7 +6800,7 @@
       });
       const x = el("button", "sv-tray-x");
       x.type = "button";
-      x.title = "移除这张图片";
+      x.title = "移除文件";
       x.innerHTML = icon("close");
       x.addEventListener("pointerdown", (event) => event.preventDefault());
       x.addEventListener("click", () => remove(item.id));
@@ -6778,10 +6811,10 @@
 
     function updateTile(t, item, i) {
       t.tile.dataset.state = item.state;
-      const label = item.state === "failed" ? `第 ${i + 1} 张没传上去：${item.error}` : item.state === "uploading" ? `第 ${i + 1} 张正在上传` : `第 ${i + 1} 张图片`;
-      t.face.title = item.state === "failed" ? `${item.error}${item.file ? "（点此重试）" : ""}` : label;
+      const label = item.state === "failed" ? `第 ${i + 1} 个文件没传上去：${item.error}` : item.state === "uploading" ? `第 ${i + 1} 个文件正在上传` : `第 ${i + 1} 个文件`;
+      t.face.title = item.state === "failed" ? `${item.error}${item.file ? "（点此重试）" : ""}` : item.name || label;
       t.face.setAttribute("aria-label", item.state === "failed" && item.file ? `${label}，点此重试` : label);
-      t.x.setAttribute("aria-label", `移除第 ${i + 1} 张图片`);
+      t.x.setAttribute("aria-label", `移除第 ${i + 1} 个文件`);
       const src = item.preview || "";
       if (t.src !== src) {
         t.pic?.remove();
@@ -6800,7 +6833,13 @@
           t.pic = img;
         } else {
           t.pic = el("span", "sv-tray-ph");
-          t.pic.innerHTML = icon("image");
+          if (item.name) {
+            t.tile.classList.add("sv-tray-doc");
+            t.pic.innerHTML = icon("file");
+            t.pic.appendChild(el("span", "sv-tray-name", item.name));
+          } else {
+            t.pic.innerHTML = icon("image");
+          }
         }
         t.face.insertBefore(t.pic, t.face.firstChild || null);
         t.src = src;
@@ -6862,7 +6901,9 @@
           const resp = await fetchWithTimeout(send, UPLOAD_API, {
             method: "POST",
             credentials: "same-origin",
-            headers: { "Content-Type": item.file?.type || "application/octet-stream" },
+            headers: item.name
+              ? { "Content-Type": "application/octet-stream", "X-Super-Filename": encodeURIComponent(item.name) }
+              : { "Content-Type": item.file?.type || "application/octet-stream" },
             body: item.file,
             signal: controller?.signal,
           }, 60000);
@@ -6889,7 +6930,7 @@
         if (!error && item.path) {
           const oldPreview = item.preview;
           const wasBlob = Boolean(item.blob);
-          item.preview = thumbImageURL(item.path, 320);
+          item.preview = IMAGE_EXT_RE.test(item.path) ? thumbImageURL(item.path, 320) : "";
           item.blob = false;
           item.file = null;
           if (wasBlob && oldPreview) urls().revokeObjectURL?.(oldPreview);
@@ -6946,36 +6987,35 @@
       return item.promise;
     }
 
-    // Adds images to the current key; returns how many were taken.
+    // Adds attachments to the current key; returns how many were taken.
     function add(files) {
       const list = listFor(key, true);
-      const images = Array.from(files || []).filter(isImageFile);
-      if (!images.length) {
+      const attachments = Array.from(files || []).filter(Boolean);
+      if (!attachments.length) {
         if (!list.length) byKey.delete(String(key ?? ""));
-        if (Array.from(files || []).length) opts.onFeedback?.("只能添加图片", "error");
         return 0;
       }
-      const room = UPLOAD_MAX_IMAGES - list.length;
+      const room = UPLOAD_MAX_FILES - list.length;
       if (room <= 0) {
-        opts.onFeedback?.(`一条消息最多 ${UPLOAD_MAX_IMAGES} 张图片`, "error");
+        opts.onFeedback?.(`一条消息最多 ${UPLOAD_MAX_FILES} 个文件`, "error");
         return 0;
       }
-      if (images.length > room) opts.onFeedback?.(`一条消息最多 ${UPLOAD_MAX_IMAGES} 张图片，多出的没有加上`, "error");
-      const taken = images.slice(0, room);
+      if (attachments.length > room) opts.onFeedback?.(`一条消息最多 ${UPLOAD_MAX_FILES} 个文件，多出的没有加上`, "error");
+      const taken = attachments.slice(0, room);
       for (const file of taken) {
-        const type = String(file.type || "").toLowerCase();
-        const badType = Boolean(type && !UPLOAD_TYPES.includes(type));
+        const image = isImageFile(file);
+        const empty = file.size === 0;
         const tooBig = Number(file.size) > UPLOAD_MAX_BYTES;
-        const item = { id: `img-${++seq}`, state: "uploading", path: "", file, preview: "", blob: false, error: "", key };
-        if (!badType && !tooBig) {
+        const item = { id: `img-${++seq}`, state: "uploading", path: "", file, name: image ? "" : file.name || "file", preview: "", blob: false, error: "", key };
+        if (image && !empty && !tooBig) {
           const preview = urls().createObjectURL?.(file);
           if (preview) Object.assign(item, { preview, blob: true });
         }
         list.push(item);
-        if (badType) {
-          Object.assign(item, { state: "failed", error: UPLOAD_ONLY, file: null });
+        if (empty) {
+          Object.assign(item, { state: "failed", error: "文件为空", file: null });
         } else if (tooBig) {
-          Object.assign(item, { state: "failed", error: "图片超过 20 MB 限制", file: null });
+          Object.assign(item, { state: "failed", error: "文件超过 20 MB 限制", file: null });
         } else {
           void upload(item);
         }
@@ -7021,7 +7061,7 @@
 
     function bindPaste(field) {
       field?.addEventListener?.("paste", (event) => {
-        const files = imageFilesFrom(event.clipboardData);
+        const files = filesFromTransfer(event.clipboardData);
         if (!files.length) return;
         event.preventDefault();
         add(files);
@@ -7067,8 +7107,8 @@
     }
 
     pick.addEventListener("click", () => {
-      if (listFor().length >= UPLOAD_MAX_IMAGES) {
-        opts.onFeedback?.(`一条消息最多 ${UPLOAD_MAX_IMAGES} 张图片`, "error");
+      if (listFor().length >= UPLOAD_MAX_FILES) {
+        opts.onFeedback?.(`一条消息最多 ${UPLOAD_MAX_FILES} 个文件`, "error");
         return;
       }
       input.value = "";
@@ -7109,7 +7149,7 @@
 
   const THREADS_API = `${API_BASE}/threads`;
   const SEND_LABEL = `${icon("send")}<span>发送</span>`;
-  const TRAY_FAILED = "有图片没传上去：点它重试，或点 × 去掉";
+  const TRAY_FAILED = "有文件没传上去：点它重试，或点 × 去掉";
 
   function createNewThreadComposer(opts = {}) {
     const storage = opts.storage;
@@ -7137,7 +7177,7 @@
     let feedbackTimer = 0;
 
     // Images ride along with the text: the strip sits right above it.
-    const tray = createImageTray({
+    const tray = createFileTray({
       storage,
       key: "new",
       fetch: opts.fetch,
@@ -7222,7 +7262,7 @@
       flushDraftNow();
       let text = textInput.value.trim();
       if (!text && !tray.count()) {
-        setFeedback("先写下要交给 Super 的事，或者加张图", "error", 2400);
+        setFeedback("先写下要交给 Super 的事，或者添加文件", "error", 2400);
         focusText();
         return;
       }
@@ -7234,7 +7274,7 @@
       setSending(true);
       try {
         if (tray.uploading()) {
-          setFeedback("等图片传完…");
+          setFeedback("等文件传完…");
           await tray.settle();
           if (tray.failed()) {
             setFeedback(TRAY_FAILED, "error", 3600);
@@ -7246,7 +7286,7 @@
         }
         const images = tray.paths();
         if (!text && !images.length) {
-          setFeedback("先写下要交给 Super 的事，或者加张图", "error", 2400);
+          setFeedback("先写下要交给 Super 的事，或者添加文件", "error", 2400);
           return;
         }
         setFeedback("正在新建…");
@@ -8566,6 +8606,7 @@
     renderStream,
     renderThreadList,
     refreshListTimes,
+    refreshProgressTimes,
     renderRuntimeTags,
     renderWorkers,
     listSignature,
@@ -8577,8 +8618,8 @@
     isIOSDevice,
     isStandaloneApp,
     createNewThreadComposer,
-    createImageTray,
-    imageFilesFrom,
+    createFileTray,
+    filesFromTransfer,
     fetchWithTimeout,
     TRAY_FAILED,
     FILES_OPEN_STORAGE_KEY,

@@ -1322,6 +1322,20 @@ class TestMigratedPaneCompat(TeamTestBase):
 
 
 class TestWatch(TeamTestBase):
+    def test_worker_list_shows_actual_aged_progress(self):
+        from contextlib import redirect_stdout
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.team.list_workers("t175", {"build": {
+                "kind": "agy", "run_state": "working",
+                "last_report": "partial · 以前 · 【后台任务仍在运行】",
+                "agy_progress": "【后台任务仍在运行】\n等待 Build 9 导出",
+                "agy_progress_at": datetime.datetime.fromtimestamp(time.time()-130).astimezone().isoformat(),
+            }})
+        self.assertIn("2分钟前 · 等待 Build 9 导出", out.getvalue())
+        self.assertNotIn("后台任务仍在运行", out.getvalue())
+
+
     def put(self, tid, meta, updated_at=""):
         threads = list(self.store().values()) if os.path.exists(self.threads_file) else []
         threads = [t for t in threads if t["id"] != tid] + [self.thread(tid, meta=meta, updated_at=updated_at)]

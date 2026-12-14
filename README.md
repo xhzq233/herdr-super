@@ -24,6 +24,7 @@
 - **上下文与会话全落本地私有目录**：`~/super` 独立存放 Super 上下文（`AGENTS.local.md` / `context/`）与全部会话记录（`state/threads.json` + `threads/tNNN.d/messages.json` + `session_id` 断线续聊），与 MIT 开源引擎仓彻底解耦。
 - **看板 + 终端合一**：单二进制同时提供 `/` 看板与 `/terminal`（内置 `ttyd`），统一鉴权与 TLS 热载，零反代套娃。
 - **全端顺手交互**：桌面右键、触屏左滑、iPadOS/iOS 换行发送、安全沙盒 File Browser、服务端 `?w=` 缩略图与流式上传、MD/JSON 全量导出。
+- **文件附件**：在回复或新建卡片时点回形针、拖放或粘贴文件。每条最多 9 个文件，每个不超过 20 MB。PNG、JPEG、WebP、GIF 保留图片预览，其他文件以文件名链接发送。Super 收到本机绝对路径，可转交本机 Worker 读取。
 - **可选飞书接单**：开启后接收他人私聊 / 群 `@` 消息直入 Super 大脑自动分派任务，回复草稿经你拍板再发（跨机对接 [`LarkAgentX`](https://github.com/xhzq233/LarkAgentX)）。
 
 ## 快速上手
@@ -52,7 +53,7 @@ python3 ./scripts/super-trajectory-sync.py &
 用 `team say t001 "先停下改动，只汇报排查结果"` 向同一个 Worker 发送补充指令。空闲时续聊，执行中的行为取决于 CLI。
 
 - AGY 1.5.28 及以上优先用 ACP。在同一进程、同一会话内追加提示，正在执行的工具可能继续完成。旧版本或 ACP 初始化不兼容时使用 print 模式，忙时拒收。已发出任务后不会换通道重发。
-- AGY ACP 必须配置 Stop Hook。运行 `python3 scripts/agy-stop.py --config`，把输出的顶层组并入 `~/.gemini/config/hooks.json`，保留已有组。仅 Super 启动的 ACP 进程设置 `HERDR_AGY_STOP`。后台仍在运行时回传阶段报告，仅完全空闲的 Stop 可确认完成，正文取自本轮会话记录。仅收到 end_turn 时报告缺失 Stop，不以静默时长判断成功。
+- AGY ACP 必须配置 Stop Hook。运行 `python3 scripts/agy-stop.py --config`，把输出的顶层组并入 `~/.gemini/config/hooks.json`，保留已有组。仅 Super 启动的 ACP 进程设置 `HERDR_AGY_STOP`。后台等待时仅更新该路最新进度，点击卡片详情右上角的 Worker 菜单查看每路摘要和更新时间，也可用 `team ls tNNN` 或 `team peek tNNN` 查看。需要立即拍板时，Worker 以 `【需要决策】` 开头明确提问，Super 才会收到中途通知。`team watch --notify` 的静默告警保持独立。仅完全空闲的 Stop 可确认完成，正文取自本轮会话记录。Stop 按进程专属通道和会话 ID 归属，不比较输入正文。派单和每次纠偏前记录会话文件位置，仅取此后新输入对应的完整答复。仅收到 end_turn 时报告缺失 Stop，不以静默时长判断成功。
 - Claude 热窗先正常入队。普通文本投递前输入框为空、投递后能确认同一工作窗口出现新队列时，发送默认的 Send Now 快捷键 `Ctrl+X Ctrl+S`。可后台运行的工具能继续工作，生成中的回复或只能在前台执行的工具可能被中断。自定义快捷键、界面差异或窗口状态变化时可能仍需等待队列。
 - Codex 使用 Herdr 原生 TUI。忙时 `team say` 通过 `herdr agent prompt` 提交 Steer，模型在可接收新输入时处理，已经启动的工具可能继续运行。空闲时直接复用窗口。发给 Super 的消息仍等空闲。
 

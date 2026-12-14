@@ -1066,6 +1066,53 @@ class TestAgyHeadlessSpoolDelivery(SyncTestBase):
         spec.update(extra)
         return spec
 
+    def test_old_agy_partial_spool_and_pending_are_quiet(self):
+        self.set_thread("t001", meta={"run_state": "working", "run_id": "old", "kind": "agy",
+                                      "last_output_id": "m-002"})
+        thread_store.append_message(self.board, "t001", role="thread_to_super", text="【后台任务仍在运行】\n等待旧任务")
+        agy_worker._write_spool_notification(self.events_dir, {
+            "source": "agy-headless", "tid": "t001", "msg_id": "m-002", "run_id": "old",
+            "kind": "partial", "body_short": "等待旧任务"})
+        s = self.syncer(conversation=CID_A)
+        s._enqueue_delivery(key="w:agy-headless|t002|older|m-002", tid="t002", kind="partial",
+                            body_short="等待", now=self.now[0])
+        s.tick()
+        self.assertEqual(self.team.prompted, [])
+        self.assertEqual(self.threads()["t001"]["meta"]["agy_progress"], "等待旧任务")
+        self.assertEqual(os.listdir(self.events_dir), [])
+        self.assertEqual(self.state()["pending_deliveries"], [])
+
+    def test_agy_progress_is_quiet_and_only_explicit_decisions_interrupt(self):
+        self.set_thread("t001", meta={"workers": {"audit": {
+            "kind": "agy", "run_state": "working", "run_id": "current", "worker_pid": 9876}}})
+        target = thread_store.worker_target("t001", "audit")
+        def record(text, kind="partial", run="current"):
+            return agy_worker._record_completion(
+                self._spec(target, run, cli_kind="agy"), kind=kind, text=text,
+                conversation_id=CID_W1, duration_seconds=None, usage=None, exit_code=0)
+        s = self.syncer(conversation=CID_A)
+        for i in range(12):
+            record(f"等待 {i}")
+        record("过期", run="old")
+        s.tick()
+        self.assertEqual(self.team.prompted, [])
+        self.assertEqual(self.worker_outputs("t001"), [])
+        meta = self.threads()["t001"]["meta"]["workers"]["audit"]
+        self.assertEqual(meta["agy_progress"], "等待 11")
+        record("【需要决策】请选择 A 或 B")
+        s.tick()
+        self.assertIn("【t001·audit·需要决策】", self.team.prompted[0][1])
+        self.assertEqual(self.mod.trigger_thread(self.team.prompted[0][1]), "t001")
+        self.assertEqual(self.mod.trigger_worker(self.team.prompted[0][1]), "audit")
+        meta = self.threads()["t001"]["meta"]["workers"]["audit"]
+        self.assertEqual((meta["worker_pid"], meta["run_state"]), (9876, "working"))
+        record("结束", "auto")
+        record("不应回写")
+        s.tick()
+        self.assertEqual(len(self.team.prompted), 2)
+        self.assertIn("【t001·audit·汇报】", self.team.prompted[1][1])
+        self.assertNotIn("agy_progress", self.threads()["t001"]["meta"]["workers"]["audit"])
+
     def test_codex_pty_native_notify_fifo_survives_restart_and_duplicate_spool(self):
         from lib import codex_worker
         self.set_thread("t002", working=True, meta={
@@ -2422,6 +2469,59 @@ class TestClaudeSuperSync(SyncTestBase):
         self.assertEqual(self.texts("t001"), ["回复 1"])
         self.assertEqual(self.texts("t002"), ["回复 2"])
         self.assertEqual(self.texts("t003"), [])
+
+    def test_claude_super_pasted_trigger_and_late_final_flush(self):
+        path = os.path.join(self.tmp.name, "interactive.jsonl")
+        stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        def user(text):
+            return {"type": "user", "timestamp": stamp, "message": {"content": text}}
+        answer = {"type": "assistant", "timestamp": stamp,
+                  "message": {"content": [{"type": "text", "text": "收到"}]}}
+        self._append_jsonl(path, [
+            user("【看板回复】t002"), answer,
+            user('\n\n<pasted_content id="e7f6">\n【看板回复】t001\n正文\n</pasted_content id="e7f6">\n'),
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash"}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}},
+        ])
+        self._run_super_hook({"hook_event_name": "Stop", "session_id": self.CID_SUPER_CLAUDE,
+                              "transcript_path": path, "last_assistant_message": "收到"})
+        s = self.syncer()
+        self.assertEqual(s.tick(), 0)
+        self.assertEqual(len(os.listdir(self.super_events_dir)), 1)
+        self._append_jsonl(path, [answer, user("【看板回复】t003"), answer])
+        self.assertEqual(s.tick(), 1)
+        self.assertEqual(s.tick(), 0)
+        self.assertEqual(self.texts("t001"), ["收到"])
+        self.assertEqual(self.texts("t002"), [])
+        self.assertEqual(self.texts("t003"), [])
+        self.assertEqual(os.listdir(self.super_events_dir), [])
+
+    def test_claude_late_flush_never_crosses_input_or_stop_time(self):
+        path = os.path.join(self.tmp.name, "late.jsonl")
+        user = {"type": "user", "message": {"content": "【看板回复】t001"}}
+        self._append_jsonl(path, [user])
+        self._run_super_hook({"hook_event_name": "Stop", "session_id": self.CID_SUPER_CLAUDE,
+                              "transcript_path": path, "last_assistant_message": "相同"})
+        answer = {"type": "assistant", "message": {"content": "相同"}}
+        self._append_jsonl(path, [
+            dict(answer, isSidechain=True, timestamp="2020-01-01T00:00:00Z"),
+            dict(answer, timestamp="2099-01-01T00:00:00Z"),
+        ])
+        s = self.syncer()
+        self.later(self.mod.CLAUDE_FLUSH_SEC + 2)
+        self.assertEqual(s.tick(), 0)
+        self.assertEqual(os.listdir(self.super_events_dir), [])
+        anchor = f"sz:{os.stat(path).st_size}"
+        self._append_jsonl(path, [
+            {"type": "user", "message": {"content": "【看板回复】t002"}},
+            dict(answer, timestamp="2020-01-01T00:00:00Z", message={"content": "未命中"}),
+        ])
+        result = self.mod.parse_claude_super_turn(path, "未命中", anchor=anchor, match_reply=True,
+                                                 stop_ts=time.time())
+        self.assertIsNone(result["tid"])
+        self._append_jsonl(path, [{"type": "user", "message": {"content":
+            '引用\n<pasted_content id="a">\n【看板回复】t003\n</pasted_content id="a">'}}, answer])
+        self.assertIsNone(self.mod.parse_claude_super_turn(path)["tid"])
 
     def test_parse_claude_super_turn_edge_cases(self):
         tpath = os.path.join(self.tmp.name, "edge.jsonl")

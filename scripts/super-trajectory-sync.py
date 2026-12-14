@@ -77,6 +77,7 @@ RETRY_SEC = 5.0           # 找不到 super 的重试间隔
 SLACK_SEC = 5.0           # 运行中出现会话的时间余量
 FULL_WAIT_SEC = 60.0      # 截断正文等 transcript_full 补齐的最长时间
 STOP_FAILURE_SETTLE_SEC = 5.0  # StopFailure 缓冲期：确认主线程真已停止而非瞬态恢复/继续运行
+CLAUDE_FLUSH_SEC = 6.0  # Interactive Stop can precede the JSONL flush.
 MAX_AGE_SEC = 12 * 3600   # 更早的回复/待投递消息不再补写
 POST_TIMEOUT = 120
 POST_RETRIES = 3
@@ -93,7 +94,7 @@ SUPER_ERROR_SUFFIX = "⚠️（Super 本轮执行异常终止，内容可能不�
 # 触发本轮的输入开头：看板回复（panel-deliver）、自动汇报（阶段汇报/汇报/空回复/异常）及兼容期旧 team report（统一兼容 tNNN / th-NNN）
 TRIGGER_RES = (
     re.compile(r"^【看板回复】(?:th-|t)(\d{1,6})(?=[\s\[]|$)"),
-    re.compile(r"^【(?:th-|t)(\d{1,6})·(?:([a-z][a-z0-9_-]{0,23})·)?(?:阶段汇报|汇报|空回复|异常|ready|waiting|blocked|failed)】"),
+    re.compile(r"^【(?:th-|t)(\d{1,6})·(?:([a-z][a-z0-9_-]{0,23})·)?(?:阶段汇报|需要决策|汇报|空回复|异常|ready|waiting|blocked|failed)】"),
 )
 # panel use 的回执（bin/panel cmd_use）：切换、清空；只查看的「当前工作 Thread：」不算
 USE_SET_RE = re.compile(r"^已切到工作 Thread (?:th-|t)(\d{1,6})(?=\s|$)")
@@ -108,7 +109,7 @@ GENERIC_HEADER_LINE_RE = re.compile(r"^(?:Created At|Completed At):\s*\S+\s*$")
 TASK_START_RE = re.compile(r"^Tool is running as a background task with task id: (\S+)")
 TASK_DONE_RE = re.compile(r"\[Message\][^\n]*\bsender=(\S+/task-[0-9a-zA-Z_-]+)")
 
-WORKER_KIND_TAGS = {"auto": "汇报", "partial": "阶段汇报", "empty": "空回复", "error": "异常"}
+WORKER_KIND_TAGS = {"auto": "汇报", "partial": "阶段汇报", "decision": "需要决策", "empty": "空回复", "error": "异常"}
 WORKING_AGENT_STATUSES = ("working", "running", "busy", "thinking")
 
 OK, FAILED, RETRY = "ok", "failed", "retry"
@@ -307,7 +308,7 @@ def user_text(content):
 
 
 def trigger_thread(content):
-    """触发本轮的输入开头是【看板回复】tNNN 或【tNNN·阶段汇报|汇报|空回复|异常|ready|waiting|blocked|failed】（兼容 th-NNN）时返回该 Thread。"""
+    """触发本轮的输入开头是【看板回复】tNNN 或【tNNN·阶段汇报|需要决策|汇报|空回复|异常|ready|waiting|blocked|failed】（兼容 th-NNN）时返回该 Thread。"""
     first = user_text(content).split("\n", 1)[0].strip()
     for rx in TRIGGER_RES:
         m = rx.match(first)
@@ -351,13 +352,15 @@ def set_route_from_output(turn, chunks):
             turn["use"] = receipt
 
 
-def transcript_records(path, anchor="", *, cutoff=None):
-    """Read the transcript prefix captured by the completion hook."""
+def transcript_records(path, anchor="", *, cutoff=None, claude_stop_ts=None):
+    """Read the hook snapshot, allowing a timestamped Claude final to flush late."""
     limit = int(anchor.split(":")[1]) if re.fullmatch(r"sz:\d+(?::[^:]+)?", anchor) else None
     try:
         with open(path, "rb") as f:
-            while limit is None or f.tell() < limit:
-                raw = f.readline(-1 if limit is None else limit - f.tell())
+            while limit is None or f.tell() < limit or claude_stop_ts:
+                # Claude's interactive Stop may snapshot a partial final line.
+                # Only finish this turn, never consume the next prompt.
+                raw = f.readline(-1 if limit is None or claude_stop_ts else limit - f.tell())
                 if not raw.endswith(b"\n"):
                     break
                 try:
@@ -365,6 +368,16 @@ def transcript_records(path, anchor="", *, cutoff=None):
                 except ValueError:
                     continue
                 if isinstance(rec, dict):
+                    if claude_stop_ts and limit is not None and f.tell() > limit:
+                        if rec.get("isSidechain") or rec.get("isMeta") or rec.get("agentId"):
+                            continue
+                        if rec.get("type") == "user":
+                            break
+                        if rec.get("type") != "assistant":
+                            continue
+                        stamp = parse_ts(rec.get("timestamp"))
+                        if stamp is None or stamp > claude_stop_ts:
+                            break
                     if cutoff is not None:
                         stamp = parse_ts(rec.get("timestamp"))
                         if stamp is None or stamp > cutoff:
@@ -454,7 +467,8 @@ def _claude_tool_result_texts(blk):
     return []
 
 
-def parse_claude_super_turn(transcript_path, fallback_text="", *, anchor="", cutoff=None, match_reply=False):
+def parse_claude_super_turn(transcript_path, fallback_text="", *, anchor="", cutoff=None, match_reply=False,
+                            stop_ts=None):
     """Recover only the main Claude turn visible to this completion hook."""
     turn = new_turn()
     assistant_texts = []
@@ -469,7 +483,8 @@ def parse_claude_super_turn(transcript_path, fallback_text="", *, anchor="", cut
             return parsed_turn(turn, assistant_texts, fallback_text)
         return None
 
-    for rec in transcript_records(transcript_path, anchor, cutoff=cutoff):
+    for rec in transcript_records(transcript_path, anchor, cutoff=cutoff,
+                                  claude_stop_ts=stop_ts if expected else None):
         if rec.get("isSidechain") or rec.get("isMeta") or rec.get("agentId"):
             continue
         rtype = rec.get("type")
@@ -482,9 +497,21 @@ def parse_claude_super_turn(transcript_path, fallback_text="", *, anchor="", cut
                 b["text"] for b in blocks if b.get("type") == "text" and isinstance(b.get("text"), str)
             ]
             user_input = "\n".join(text for text in texts if text.strip()).strip()
+            # Claude Code may wrap an entire bracketed paste, including its
+            # delivery header. Never search arbitrary prose for a thread ID.
+            paste = re.fullmatch(r'<pasted_content id="([\w-]+)">(.*?)</pasted_content id="\1">',
+                                 user_input, re.DOTALL)
+            if paste:
+                user_input = paste.group(2).strip()
             internal_input = user_input.startswith(("<system-reminder", "<task-notification", "<local-command"))
             if user_input and not internal_input:
                 matching_turn = capture_match()
+                # An earlier identical short answer is ambiguous while the
+                # current turn's final line is still pending.
+                if matching_turn and stop_ts:
+                    stamp = parse_ts(rec.get("timestamp"))
+                    if stamp is not None and stamp <= stop_ts:
+                        matching_turn = None
                 turn = new_turn()
                 turn.update(trigger=trigger_thread(user_input), worker_name=trigger_worker(user_input), open=True)
                 assistant_texts = []
@@ -518,7 +545,7 @@ def parse_claude_super_turn(transcript_path, fallback_text="", *, anchor="", cut
                 elif blk.get("type") == "text" and isinstance(blk.get("text"), str):
                     assistant_texts.append(blk["text"])
     if expected:
-        return capture_match() or matching_turn or parsed_turn(new_turn(), [], fallback_text)
+        return capture_match() or matching_turn or parsed_turn(new_turn(), [], fallback_text, ready=False)
     return parsed_turn(turn, assistant_texts, fallback_text)
 
 
@@ -1200,8 +1227,12 @@ class Syncer(PanelWriter):
             cutoff = None if anchor.startswith("sz:") else ev_ts
             parsed = parse_claude_super_turn(
                 tpath, fallback_text=ev.get("text") or "", anchor=anchor, cutoff=cutoff,
-                match_reply=not is_stop_failure,
+                match_reply=not is_stop_failure, stop_ts=ev_ts,
             )
+            if not parsed["ready"] and ev_ts and now - ev_ts < CLAUDE_FLUSH_SEC:
+                continue
+            if not parsed["ready"]:
+                self.log("warning: Claude Super Stop 正文未匹配到本轮会话记录，不推断卡片")
 
             tid = parsed["tid"]
             binding = parsed["binding"]
@@ -1501,6 +1532,31 @@ class Syncer(PanelWriter):
         matches = exact or fallback
         return matches[0] if len(matches) == 1 else None
 
+    def _legacy_agy_progress(self, ev):
+        """Project a pre-upgrade runner's partial into its still-current route."""
+        tid, name = ev["tid"], ev.get("worker_name") or ""
+        bp = self._board_path()
+        target = thread_store.worker_target(tid, name)
+        with thread_store.store_lock(bp, exclusive=True):
+            store = thread_store.read_store_unlocked(bp)
+            th = thread_store.find_thread(store, tid)
+            meta = thread_store.worker_meta(th, target)
+            if (not th or not ev.get("run_id") or meta.get("run_id") != ev["run_id"]
+                    or meta.get("run_state") not in ("working", "open")
+                    or meta.get("last_output_id") != ev.get("msg_id")):
+                return False
+            messages = thread_store.read_thread_messages(tid, bp, threads_dir=self._threads_root())
+            for msg in reversed(messages):
+                if msg.get("id") == ev["msg_id"] and msg.get("role") == "thread_to_super":
+                    text = thread_store.agy_progress_text(msg["text"])
+                    if not text:
+                        return False
+                    thread_store.apply_worker_meta(th, target, {
+                        "agy_progress": text, "agy_progress_at": msg.get("ts")})
+                    thread_store.write_store_atomic_unlocked(bp, store)
+                    return text.startswith("【需要决策】")
+        return False
+
     def _tick_worker_spool(self, now):
         spool = self._spool_dir()
         if not os.path.isdir(spool):
@@ -1559,6 +1615,17 @@ class Syncer(PanelWriter):
                 if self.dry_run:
                     self.log(f"[dry-run] 会入队 {tid} 自动汇报（{ev_source}/{kind}，{len(body_short)} 字）")
                     continue
+                if ev_source == "agy-headless" and kind == "partial":
+                    try:
+                        decision = self._legacy_agy_progress(ev)
+                    except (OSError, ValueError, KeyError) as exc:
+                        self.log(f"warning: {tid} 读取旧版 AGY 进度失败：{exc}")
+                        continue
+                    if not decision:
+                        self._mark(key)
+                        self._unlink_quiet(fpath)
+                        continue
+                    kind = "decision"
                 self._enqueue_delivery(key=key, tid=tid, worker_name=name, msg_id=msg_id,
                                        kind=kind, body_short=body_short, now=now)
                 self._mark(key)
@@ -1962,6 +2029,12 @@ class Syncer(PanelWriter):
 
     def _tick_deliveries(self, now):
         queue = self.state.setdefault("pending_deliveries", [])
+        # Retire pre-upgrade AGY progress already waiting for Super to go idle.
+        keep = [item for item in queue if not (item.get("kind") == "partial"
+                and str(item.get("key", "")).startswith("w:agy-headless|"))]
+        if len(keep) != len(queue):
+            queue[:] = keep
+            self.dirty = True
         if not queue:
             self.deliver_wait = (None, 0.0)
             return 0

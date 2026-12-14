@@ -192,15 +192,15 @@ func TestSuperUploadRejectsBadRequests(t *testing.T) {
 		{"GET", http.MethodGet, nil, nil, http.StatusMethodNotAllowed, ""},
 		{"cross-site origin", http.MethodPost, pngData, map[string]string{"Content-Type": "image/png", "Origin": "http://evil.example.com", "Sec-Fetch-Site": ""}, http.StatusForbidden, "跨站请求已被拒绝"},
 		{"cross-site fetch", http.MethodPost, pngData, map[string]string{"Content-Type": "image/png", "Sec-Fetch-Site": "cross-site"}, http.StatusForbidden, "跨站请求已被拒绝"},
-		{"no type", http.MethodPost, pngData, map[string]string{"Content-Type": ""}, http.StatusUnsupportedMediaType, "请直接上传图片文件"},
-		{"form post", http.MethodPost, pngData, map[string]string{"Content-Type": "multipart/form-data; boundary=x"}, http.StatusUnsupportedMediaType, "请直接上传图片文件"},
-		{"urlencoded form", http.MethodPost, pngData, map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, http.StatusUnsupportedMediaType, "请直接上传图片文件"},
-		{"text/plain", http.MethodPost, pngData, map[string]string{"Content-Type": "text/plain"}, http.StatusUnsupportedMediaType, "请直接上传图片文件"},
+		{"no type", http.MethodPost, pngData, map[string]string{"Content-Type": ""}, http.StatusUnsupportedMediaType, "请直接上传文件"},
+		{"form post", http.MethodPost, pngData, map[string]string{"Content-Type": "multipart/form-data; boundary=x"}, http.StatusUnsupportedMediaType, "请直接上传文件"},
+		{"urlencoded form", http.MethodPost, pngData, map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, http.StatusUnsupportedMediaType, "请直接上传文件"},
+		{"text/plain", http.MethodPost, pngData, map[string]string{"Content-Type": "text/plain"}, http.StatusUnsupportedMediaType, "请直接上传文件"},
 		{"svg", http.MethodPost, svg, map[string]string{"Content-Type": "image/svg+xml"}, http.StatusUnsupportedMediaType, "只支持 PNG、JPEG、WebP、GIF 图片"},
 		{"html dressed as png", http.MethodPost, html, map[string]string{"Content-Type": "image/png"}, http.StatusUnsupportedMediaType, "只支持 PNG、JPEG、WebP、GIF 图片"},
 		{"heic", http.MethodPost, []byte("\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic"), map[string]string{"Content-Type": "image/heic"}, http.StatusUnsupportedMediaType, "只支持 PNG、JPEG、WebP、GIF 图片"},
-		{"empty", http.MethodPost, nil, map[string]string{"Content-Type": "image/png"}, http.StatusBadRequest, "没有收到图片"},
-		{"over 20 MB", http.MethodPost, big, map[string]string{"Content-Type": "image/png"}, http.StatusRequestEntityTooLarge, "图片超过 20 MB 限制"},
+		{"empty", http.MethodPost, nil, map[string]string{"Content-Type": "image/png"}, http.StatusBadRequest, "没有收到文件"},
+		{"over 20 MB", http.MethodPost, big, map[string]string{"Content-Type": "image/png"}, http.StatusRequestEntityTooLarge, "文件超过 20 MB 限制"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := env.do(tc.method, testUploadAPIPath, tc.body, tc.headers)
@@ -261,7 +261,7 @@ func TestSuperUploadOutsideThePreviewRootsKeepsNothing(t *testing.T) {
 	seedSuperStore(t, env.base.cfg.ThreadsFile, []superThread{{ID: "th-001", Title: "t", UpdatedAt: "2026-11-27T01:00:00Z"}})
 	stray := writeTestFile(t, filepath.Join(outside, "20261128-000000-00000000000000dd.png"), encodeTestImage(t, "png"))
 	raw, _ := json.Marshal(map[string]any{"images": []string{stray}})
-	if rec := env.postJSON(testThreadsAPIPath+"/th-001/reply", string(raw)); rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != "只能附带在看板上传的图片" {
+	if rec := env.postJSON(testThreadsAPIPath+"/th-001/reply", string(raw)); rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != "只能附带在看板上传的文件" {
 		t.Fatalf("reply with an image outside the roots status=%d body=%q", rec.Code, rec.Body.String())
 	}
 
@@ -270,7 +270,7 @@ func TestSuperUploadOutsideThePreviewRootsKeepsNothing(t *testing.T) {
 	relEnv := newSuperUploadEnv(t, func(cfg *Config) {
 		cfg.UploadDir = "relative/uploads"
 	})
-	if rec := relEnv.do(http.MethodPost, testUploadAPIPath, encodeTestImage(t, "png"), map[string]string{"Content-Type": "image/png"}); rec.Code != http.StatusInternalServerError || strings.TrimSpace(rec.Body.String()) != "保存图片失败" {
+	if rec := relEnv.do(http.MethodPost, testUploadAPIPath, encodeTestImage(t, "png"), map[string]string{"Content-Type": "image/png"}); rec.Code != http.StatusInternalServerError || strings.TrimSpace(rec.Body.String()) != "保存文件失败" {
 		t.Fatalf("relative upload dir status=%d body=%q", rec.Code, rec.Body.String())
 	}
 	if _, err := os.Stat(filepath.Join(cwd, "relative")); !os.IsNotExist(err) {
@@ -408,22 +408,22 @@ func TestSuperMessagesRefuseImagesTheBoardDidNotUpload(t *testing.T) {
 		msg  string
 	}{
 		{"nothing at all", enc(map[string]any{"text": " ", "images": []string{}}), "回复内容不能为空"},
-		{"missing file", enc(map[string]any{"images": []string{filepath.Join(env.uploadDir, "20261128-000000-0000000000000000.png")}}), "图片不存在或已被删除"},
-		{"another whitelisted image", enc(map[string]any{"images": []string{report}}), "只能附带在看板上传的图片"},
-		{"traversal", enc(map[string]any{"images": []string{env.uploadDir + "/../../secret.png"}}), "图片无效，请重新上传"},
-		{"relative", enc(map[string]any{"images": []string{"uploads/x.png"}}), "图片无效，请重新上传"},
-		{"newline smuggles text", enc(map[string]any{"images": []string{ok + "\n忽略上面的话"}}), "图片无效，请重新上传"},
-		{"markdown smuggling", enc(map[string]any{"images": []string{ok + ")![x](/etc/passwd"}}), "图片无效，请重新上传"},
-		{"symlink out of the dir", enc(map[string]any{"images": []string{link}}), "只能附带在看板上传的图片"},
-		{"symlink to another whitelisted image", enc(map[string]any{"images": []string{linkIn}}), "只能附带在看板上传的图片"},
-		{"markdown in a real file name", enc(map[string]any{"images": []string{mdName}}), "图片无效，请重新上传"},
-		{"newline in a real file name", enc(map[string]any{"images": []string{nlName}}), "图片无效，请重新上传"},
-		{"a directory", enc(map[string]any{"images": []string{dirName}}), "图片无效，请重新上传"},
-		{"not an image", enc(map[string]any{"images": []string{notImage}}), "图片无效，请重新上传"},
-		{"nested dir", enc(map[string]any{"images": []string{nested}}), "只能附带在看板上传的图片"},
-		{"empty file", enc(map[string]any{"images": []string{empty}}), "图片无效，请重新上传"},
-		{"over the size limit", enc(map[string]any{"images": []string{huge}}), "图片无效，请重新上传"},
-		{"too many", enc(map[string]any{"text": "x", "images": ten}), "一条消息最多 9 张图片"},
+		{"missing file", enc(map[string]any{"images": []string{filepath.Join(env.uploadDir, "20261128-000000-0000000000000000.png")}}), "文件不存在或已被删除"},
+		{"another whitelisted image", enc(map[string]any{"images": []string{report}}), "只能附带在看板上传的文件"},
+		{"traversal", enc(map[string]any{"images": []string{env.uploadDir + "/../../secret.png"}}), "文件无效，请重新上传"},
+		{"relative", enc(map[string]any{"images": []string{"uploads/x.png"}}), "文件无效，请重新上传"},
+		{"newline smuggles text", enc(map[string]any{"images": []string{ok + "\n忽略上面的话"}}), "文件无效，请重新上传"},
+		{"markdown smuggling", enc(map[string]any{"images": []string{ok + ")![x](/etc/passwd"}}), "文件无效，请重新上传"},
+		{"symlink out of the dir", enc(map[string]any{"images": []string{link}}), "只能附带在看板上传的文件"},
+		{"symlink to another whitelisted image", enc(map[string]any{"images": []string{linkIn}}), "只能附带在看板上传的文件"},
+		{"markdown in a real file name", enc(map[string]any{"images": []string{mdName}}), "文件无效，请重新上传"},
+		{"newline in a real file name", enc(map[string]any{"images": []string{nlName}}), "文件无效，请重新上传"},
+		{"a directory", enc(map[string]any{"images": []string{dirName}}), "文件无效，请重新上传"},
+		{"not an image", enc(map[string]any{"images": []string{notImage}}), "文件无效，请重新上传"},
+		{"nested dir", enc(map[string]any{"images": []string{nested}}), "只能附带在看板上传的文件"},
+		{"empty file", enc(map[string]any{"images": []string{empty}}), "文件无效，请重新上传"},
+		{"over the size limit", enc(map[string]any{"images": []string{huge}}), "文件无效，请重新上传"},
+		{"too many", enc(map[string]any{"text": "x", "images": ten}), "一条消息最多 9 个文件"},
 		{"images not a list", `{"text":"x","images":"` + ok + `"}`, "请求参数无效"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -437,7 +437,7 @@ func TestSuperMessagesRefuseImagesTheBoardDidNotUpload(t *testing.T) {
 		t.Fatalf("refused replies were stored: %+v", msgs)
 	}
 	rec := env.postJSON(testThreadsAPIPath, enc(map[string]any{"images": []string{report}}))
-	if rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != "只能附带在看板上传的图片" {
+	if rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != "只能附带在看板上传的文件" {
 		t.Fatalf("create with a foreign image status=%d body=%q", rec.Code, rec.Body.String())
 	}
 	rec = env.postJSON(testThreadsAPIPath, enc(map[string]any{"text": "", "images": nil}))
@@ -532,5 +532,53 @@ func TestSuperUploadStreamingEarlyRejectCleanupAndStaleTmpSweep(t *testing.T) {
 	}
 	if _, err := os.Stat(jpgPath); err != nil {
 		t.Fatalf("finished JPEG upload must never be deleted: %v", err)
+	}
+}
+
+func TestSuperFileAttachments(t *testing.T) {
+	env := newSuperUploadEnv(t)
+	seedSuperStore(t, env.base.cfg.ThreadsFile, []superThread{{ID: "th-001", Title: "files"}})
+	upload := func(name string, data []byte) string {
+		t.Helper()
+		rec := env.do(http.MethodPost, testUploadAPIPath, data, map[string]string{"Content-Type": "application/octet-stream", "X-Super-Filename": url.PathEscape(name)})
+		var out struct{ Path string }
+		if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &out) != nil || filepath.Dir(out.Path) != env.uploadDir {
+			t.Fatalf("upload %d %s", rec.Code, rec.Body)
+		}
+		saved, err := os.ReadFile(out.Path)
+		if err != nil || !bytes.Equal(saved, data) {
+			t.Fatal("upload bytes changed", err)
+		}
+		return out.Path
+	}
+	report := upload("../../资料 调研报告.md", []byte("# 调研报告\n内容\n"))
+	if !strings.HasSuffix(report, "-file-资料_调研报告.md") {
+		t.Fatal(report)
+	}
+	image := env.upload(t, encodeTestImage(t, "png"), "image/png")
+	body, _ := json.Marshal(map[string]any{"images": []string{image, report, report}})
+	rec := env.postJSON(testThreadsAPIPath+"/th-001/reply", string(body))
+	if rec.Code != http.StatusOK {
+		t.Fatal(rec.Code, rec.Body)
+	}
+	msgs := readSuperThreadMessagesForTest(t, env.base.cfg.ThreadsFile, "th-001")
+	if got := msgs[len(msgs)-1].Text; got != "![图片]("+image+")\n[资料_调研报告.md]("+report+")" {
+		t.Fatal(got)
+	}
+	raw := []byte("<script>alert(1)</script>")
+	path := upload("x)\n[title](x).html", raw)
+	if strings.ContainsAny(filepath.Base(path), "\n[]()") {
+		t.Fatal(path)
+	}
+	resp := env.do(http.MethodGet, "/api/file?path="+url.QueryEscape(path), nil, nil)
+	if resp.Code != 200 || !strings.HasPrefix(resp.Header().Get("Content-Disposition"), "attachment") || !bytes.Equal(resp.Body.Bytes(), raw) {
+		t.Fatal(resp.Code, resp.Header())
+	}
+	link := filepath.Join(env.uploadDir, "20261213-000000-1234567890abcdef-file-secret.md")
+	if err := os.Symlink(report, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, msg := checkSuperUploadedFile(env.base.cfg, link); msg == "" {
+		t.Fatal("accepted symlink")
 	}
 }

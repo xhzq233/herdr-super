@@ -948,7 +948,7 @@ if sys.argv[1:] == ["--version"]:
 with open(os.environ["FAKE_AGY_LOG"], "a") as log:
     print(json.dumps(sys.argv[1:]), file=log)
 assert sys.argv[1] == "acp"
-sid = "5aa48210-b51b-46ec-bb76-236a622f6305"
+sid = os.environ.get("FAKE_ACP_SID", "5aa48210-b51b-46ec-bb76-236a622f6305")
 pending = None
 resumed = False
 def emit(**msg):
@@ -964,6 +964,15 @@ def stop(text, body):
                                   status="DONE", content=value)), file=out)
         print(json.dumps(dict(step_index=len(inputs), type="PLANNER_RESPONSE", source="MODEL",
                               status="DONE", content=body)), file=out)
+    if "FAKE_ACP_HOOK" in os.environ:
+        import subprocess
+        for owner in ("foreign", sid):
+            event = dict(hookEventName="Stop", conversationId=owner, rootConversationId=owner,
+                         terminationReason="NO_TOOL_CALL", continuationActive=False,
+                         fullyIdle=True, lastUserInput="")
+            subprocess.run([sys.executable, os.environ["FAKE_ACP_HOOK"]], input=json.dumps(event),
+                           text=True, stdout=subprocess.PIPE, check=True)
+        return
     with socket.socket(socket.AF_UNIX) as sock:
         sock.connect(os.environ["HERDR_AGY_STOP"])
         sock.sendall((json.dumps(dict(stop=sid, idle=True, text=text))+"\n").encode())
@@ -988,6 +997,16 @@ for line in sys.stdin:
         if text == "end-only":
             emit(id=req["id"], result={"stopReason":"end_turn"})
             continue
+        if text.startswith("empty-echo-"):
+            if text == "empty-echo-rewritten":
+                inputs[-1] = "unrelated"
+            stop(text, "answer-" + sid)
+            emit(id=req["id"], result={"stopReason":"end_turn"})
+            continue
+        if text.startswith("board-"):
+            stop(text.replace("A  B", "A B"), "board-answer")
+            emit(id=req["id"], result={"stopReason":"end_turn"})
+            continue
         if text == "long-stream":
             for chunk in ("首", "长" * 80000, "尾"):
                 emit(method="session/update", params={"sessionId":sid, "update":{
@@ -1001,6 +1020,15 @@ for line in sys.stdin:
             path = Path(os.environ["AGY_HOME"], "brain", sid, ".system_generated", "logs",
                         "transcript_full.jsonl")
             path.parent.mkdir(parents=True, exist_ok=True)
+            if text == "silent-new":
+                # Delayed idle Stop for the old turn, before the steer reaches disk.
+                import socket
+                with socket.socket(socket.AF_UNIX) as sock:
+                    sock.connect(os.environ["HERDR_AGY_STOP"])
+                    sock.sendall((json.dumps(dict(stop=sid, idle=True))+"\n").encode())
+                    sock.recv(1)
+                import time
+                time.sleep(0.1)
             step = 764 if pending else 605
             with path.open("a") as out:
                 print(json.dumps(dict(step_index=step, type="USER_INPUT", source="USER_EXPLICIT",
@@ -1062,6 +1090,51 @@ for line in sys.stdin:
         self.assertEqual(proc.wait(timeout=5), 1)
         self.assertEqual(self.read_thread()["meta"]["last_output_status"], "error")
 
+    def test_acp_stop_echo_preserves_trailing_newline_from_stdin(self):
+        proc = self.start_test_acp("board-task\n第二行\n")
+        self.assertEqual(proc.wait(timeout=5), 0)
+        self.assertEqual(self.read_thread()["meta"]["run_state"], "idle")
+        events = self.read_spool_events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["kind"], "auto")
+        msgs = thread_store.read_thread_messages("t001", data_path=self.threads_file,
+                                                 threads_dir=self.threads_dir, scope="all")
+        self.assertEqual([(m["id"], m["text"]) for m in msgs], [(events[0]["msg_id"], "board-answer")])
+
+    def test_parallel_named_empty_stop_echo_uses_only_own_transcript(self):
+        self.install_acp()
+        names = ("one", "two", "rewritten")
+        self.seed_working_thread(extra_meta={"workers": {
+            name: dict(run_id=name, run_state="working", kind="agy") for name in names}})
+        procs = []
+        for name in names:
+            prompt = "empty-echo-" + name
+            if name != "rewritten":
+                prompt += "\n「多段派单」\n\n" + "任务" * 800 + "\n"
+            spec = self.make_spec(tid="t001-" + name, run_id=name, use_acp=True, prompt=prompt)
+            path = os.path.join(self.root, name + ".json")
+            with open(path, "w") as file:
+                json.dump(spec, file)
+            env = dict(os.environ, FAKE_ACP_SID=name,
+                       FAKE_ACP_HOOK=os.path.join(REPO_ROOT, "scripts", "agy-stop.py"))
+            procs.append(subprocess.Popen([sys.executable, agy_worker.__file__, "--spec", path], env=env))
+        self.assertEqual([p.wait(timeout=10) for p in procs], [0, 0, 0])
+        events = self.read_spool_events()
+        self.assertCountEqual([(e["tid"], e["worker_name"], e["kind"]) for e in events],
+                              [("t001", "one", "auto"), ("t001", "two", "auto"), ("t001", "rewritten", "auto")])
+        msgs = thread_store.read_thread_messages("t001", data_path=self.threads_file,
+                                                 threads_dir=self.threads_dir, scope="all")
+        self.assertEqual(len(msgs), 3)
+        for msg in msgs:
+            name = msg["meta"]["worker_name"]
+            self.assertEqual(msg["text"], "answer-" + name)
+            self.assertEqual(msg["meta"]["session_id"], name)
+
+    def test_acp_stop_ignores_inner_whitespace_changes(self):
+        proc = self.start_test_acp("board-A  B\n")
+        self.assertEqual(proc.wait(timeout=5), 0)
+        self.assertEqual([e["kind"] for e in self.read_spool_events()], ["auto"])
+
     def test_acp_stream_long_chunks_duplicate_end(self):
         proc = self.start_test_acp("long-stream")
         self.assertEqual(proc.wait(timeout=5), 0)
@@ -1101,13 +1174,16 @@ for line in sys.stdin:
 
     def test_background_stop_is_progress_only(self):
         proc = self.start_test_acp("silent-background")
-        self.assertTrue(wait_until(lambda: len(self.read_spool_events()) == 1))
-        self.assertEqual(self.read_thread()["meta"]["run_state"], "working")
+        self.assertTrue(wait_until(lambda: self.read_thread()["meta"].get("agy_progress")))
+        meta = self.read_thread()["meta"]
+        self.assertEqual(meta["run_state"], "working")
         self.assertIsNone(proc.poll())
-        self.assertEqual(self.read_spool_events()[0]["kind"], "partial")
+        self.assertEqual(self.read_spool_events(), [])
+        self.assertIn("silent-background", agy_worker.format_peek_output("t001", self.threads_dir, meta=meta))
         proc.terminate()
         self.assertEqual(proc.wait(timeout=5), 0)
-        self.assertEqual(len(self.read_spool_events()), 1)
+        self.assertEqual(self.read_spool_events(), [])
+        self.assertNotIn("agy_progress", self.read_thread()["meta"])
 
     def test_acp_cancel_before_recovery(self):
         proc = self.start_test_acp("silent-cancel")
@@ -1118,7 +1194,7 @@ for line in sys.stdin:
         self.assertEqual(self.read_thread()["meta"]["run_state"], "ended")
         self.assertEqual(self.read_spool_events(), [])
 
-    def test_acp_recovery_requires_new_matching_input_and_complete_tail(self):
+    def test_acp_recovery_requires_new_turn_and_complete_tail(self):
         acp = agy_worker.agy_acp
         path = acp._Transcript("local").path
         path.parent.mkdir(parents=True)
@@ -1133,15 +1209,13 @@ for line in sys.stdin:
         append(2, answer)
         transcript = acp._Transcript("local")
         append(3, answer)
-        self.assertIsNone(transcript.answer(["same"]))
-        append(4, user)
+        self.assertIsNone(transcript.answer())
+        append(4, dict(user, content=""))
         append(5, answer)
-        self.assertIsNone(transcript.answer(["other"]))
-        self.assertIsNone(transcript.answer(["same", "same"]))
-        self.assertEqual(transcript.answer(["same"]), (5, "answer"))
+        self.assertEqual(transcript.answer(), (5, "answer"))
         with path.open("a") as out:
             out.write("{")
-        self.assertIsNone(transcript.answer(["same"]))
+        self.assertIsNone(transcript.answer())
 
     def test_acp_disconnect_after_resume_prompt_never_replays_task(self):
         self.install_acp()

@@ -2390,6 +2390,8 @@ def _launch_agy_headless_turn(
     meta_patch = {
         **cfg,
         "runner": runner_name,
+        "agy_progress": None,
+        "agy_progress_at": None,
         "run_id": run_id,
         "pane": None,
         "pane_id": None,
@@ -3270,12 +3272,30 @@ def _card_workers(tid):
     return dict(thread_store.worker_items(th))
 
 
+def _progress_age(stamp):
+    ts = _parse_time(stamp)
+    if ts is None:
+        return ""
+    seconds = max(0, int(time.time() - ts))
+    if seconds < 60:
+        return "刚刚"
+    if seconds < 3600:
+        return f"{seconds // 60}分钟前"
+    if seconds < 86400:
+        return f"{seconds // 3600}小时前"
+    return f"{seconds // 86400}天前"
+
+
 def list_workers(tid, workers):
     for name, meta in workers.items():
         status = meta.get("run_state") or "未派单"
         print(f"{tid} {name or 'default'}  {meta.get('kind') or '-'}  {meta.get('level') or '-'}  "
               f"{status}  {meta.get('model') or '-'}  {meta.get('cwd') or '-'}")
-        if meta.get("last_report"):
+        if meta.get("kind") == "agy" and status in ("working", "open"):
+            progress = thread_store.agy_progress_text(meta.get("agy_progress"))
+            age = _progress_age(meta.get("agy_progress_at")) if progress else ""
+            print("  " + " · ".join(filter(None, [age, progress or "等待首次进度"])))
+        elif meta.get("last_report"):
             print(f"  {meta['last_report']}")
 
 

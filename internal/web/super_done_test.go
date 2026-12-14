@@ -874,3 +874,14 @@ func TestNamedWorkerRuntime(t *testing.T) {
 		t.Fatalf("runtime leaked private fields %s %v", data, err)
 	}
 }
+
+func TestWorkerProgressOnlyOnRunningAGY(t *testing.T) {
+	rt := superRuntimeFromMeta(json.RawMessage(`{"kind":"agy","run_state":"working","agy_progress":"等待导出"}`))
+	if len(rt.Workers) != 1 || rt.Workers[0].Progress != "等待导出" {
+		t.Fatal(rt)
+	}
+	rt = superRuntimeFromMeta(json.RawMessage(`{"kind":"agy","run_state":"idle","agy_progress":"已过期","workers":{"build":{"kind":"agy","run_state":"working","agy_progress":"等待校验"},"test":{"kind":"codex","run_state":"working","agy_progress":"旧进度"}}}`))
+	if len(rt.Workers) != 3 || rt.Workers[0].Progress != "" || rt.Workers[1].Progress != "等待校验" || rt.Workers[2].Progress != "" {
+		t.Fatal(rt)
+	}
+}

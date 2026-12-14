@@ -1169,7 +1169,7 @@
   try { sessionStore = window.sessionStorage; } catch { sessionStore = null; }
 
   // Images for the reply box, kept per thread like the text drafts.
-  const replyTray = core.createImageTray({
+  const replyTray = core.createFileTray({
     storage: sessionStore,
     onChange: () => syncComposerState(true),
     onFeedback: (msg, tone) => setFeedback(msg, tone, 3200),
@@ -1299,6 +1299,7 @@
   function refreshSyncLabel() {
     if (document.hidden) return;
     renderStatusline();
+    if (!els.detailWorkers?.hidden) core.refreshProgressTimes(els.workerRows);
     core.refreshListTimes?.(els.threadList, threads);
     if (els.syncStatus.dataset.state !== "ok" || !lastSyncAt) return;
     setSyncState("ok", "已实时同步");
@@ -2329,6 +2330,7 @@
     if (!els.detailWorkers) return;
     els.detailWorkers.hidden = !open;
     if (!open) els.detailWorkers.scrollTop = 0;
+    else core.refreshProgressTimes(els.workerRows);
     els.workerToggle.setAttribute("aria-expanded", String(open));
   }
 
@@ -3117,7 +3119,7 @@
     let text = els.replyInput.value.trim();
     const targetId = selectedId;
     if (!text && !replyTray.count(targetId)) {
-      setFeedback("请输入回复内容，或者加张图", "error", 2400);
+      setFeedback("请输入回复内容，或者添加文件", "error", 2400);
       return;
     }
     if (replyTray.failed(targetId)) {
@@ -3130,9 +3132,9 @@
     syncComposerState();
 
     try {
-      // Pasted a moment ago: the reply waits for its images.
+      // Pasted a moment ago: the reply waits for its attachments.
       if (replyTray.uploading(targetId)) {
-        setFeedback("等图片传完…");
+        setFeedback("等文件传完…");
         await replyTray.settle(targetId);
         if (replyTray.failed(targetId)) {
           setFeedback(core.TRAY_FAILED, "error", 3600);
@@ -3143,7 +3145,7 @@
       }
       const images = replyTray.paths(targetId);
       if (!text && !images.length) {
-        setFeedback("请输入回复内容，或者加张图", "error", 2400);
+        setFeedback("请输入回复内容，或者添加文件", "error", 2400);
         return;
       }
       setFeedback("正在提交…");
@@ -3310,7 +3312,7 @@
       if (ttl) emptyFeedbackTimer = window.setTimeout(() => setEmptyFeedback(""), ttl);
     }
 
-    const emptyTray = core.createImageTray({
+    const emptyTray = core.createFileTray({
       storage: sessionStore,
       key: "empty-new",
       onChange: () => syncEmptyComposer(),
@@ -3349,7 +3351,7 @@
       if (sendingEmpty) return;
       let text = els.emptyBodyInput.value.trim();
       if (!text && !emptyTray.count()) {
-        setEmptyFeedback("先写下要交给 Super 的事，或者加张图", "error", 2400);
+        setEmptyFeedback("先写下要交给 Super 的事，或者添加文件", "error", 2400);
         els.emptyBodyInput.focus?.({ preventScroll: true });
         return;
       }
@@ -3361,7 +3363,7 @@
       setEmptySending(true);
       try {
         if (emptyTray.uploading()) {
-          setEmptyFeedback("等图片传完…");
+          setEmptyFeedback("等文件传完…");
           await emptyTray.settle();
           if (emptyTray.failed()) {
             setEmptyFeedback(core.TRAY_FAILED, "error", 3600);
@@ -3375,7 +3377,7 @@
           ? core.buildCreateThreadPayload({ title, text, images, autoTitle: true })
           : (text || images.length ? { text, ...(title ? { title } : {}), ...(images.length ? { images } : {}) } : null);
         if (!payload) {
-          setEmptyFeedback("先写下要交给 Super 的事，或者加张图", "error", 2400);
+          setEmptyFeedback("先写下要交给 Super 的事，或者添加文件", "error", 2400);
           return;
         }
         setEmptyFeedback("正在新建…");

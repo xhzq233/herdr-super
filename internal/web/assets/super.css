@@ -463,6 +463,8 @@ body[data-viewer-open="true"] .sv-edge { background-color: #06080b; }
 }
 .sv-worker-row + .sv-worker-row { border-top: 1px solid var(--sv-hairline); }
 .sv-worker-row strong { color: var(--sv-text); font-weight: 600; }
+.sv-progress-time { color: var(--sv-text-3); font-size: 11px; white-space: nowrap; }
+.sv-worker-progress { grid-column: 1 / -1; color: var(--sv-text-2); line-height: 1.5; white-space: normal; }
 .sv-worker-output { font: 11px var(--sv-mono); color: var(--sv-text-3); min-width: 5ch; }
 .sv-worker-state { min-width: 3em; text-align: right; }
 .sv-worker-row[data-state="working"] .sv-worker-state { color: var(--sv-green); }
