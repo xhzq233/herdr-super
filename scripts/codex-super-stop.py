@@ -16,9 +16,68 @@ sync = runpy.run_path(str(Path(__file__).with_name("super-trajectory-sync.py")))
 HOME = Path(sync["SUPER"])
 
 
-def active(sid):
-    info = json.loads((HOME / "state/super-session.json").read_text())
-    return info.get("kind") == "codex" and info.get("session_id") == sid
+def _session_files():
+    files = [HOME / "state/super-session.json"]
+    sess_dir = HOME / "state/super-sessions"
+    if sess_dir.is_dir():
+        files.extend(
+            sorted(p for p in sess_dir.iterdir() if p.suffix == ".json" and not p.name.startswith("."))
+        )
+    return files
+
+
+def _matches_recorded_codex_super(want):
+    for path in _session_files():
+        try:
+            info = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (
+            isinstance(info, dict)
+            and info.get("kind") == "codex"
+            and str(info.get("session_id") or "").strip().lower() == want
+        ):
+            return True
+    return False
+
+
+def active(sid, *, allow_capture=False):
+    want = str(sid or "").strip().lower()
+    if not want:
+        return False
+    if _matches_recorded_codex_super(want):
+        return True
+    if not allow_capture:
+        return False
+    pane_id = (os.environ.get("HERDR_PANE_ID") or "").strip()
+    if not pane_id:
+        return False
+    try:
+        team_mod = sync["load_team"]()
+        sc = sync["super_config"]
+        cfg = sc.load_config(str(HOME))
+        live = team_mod.live_agents()
+        for sname in sc.all_super_names(cfg):
+            agent = live.get(sname)
+            if isinstance(agent, dict) and agent.get("pane_id") == pane_id and agent.get("agent") == "codex":
+                team_mod.capture_super_session(pane_id, kind="codex", via="stop-hook", super_name=sname)
+                if _matches_recorded_codex_super(want):
+                    return True
+                scfg = sc.super_profile_config(cfg, super_name=sname)
+                team_mod.write_super_session(
+                    want,
+                    pane_id,
+                    "stop-hook",
+                    kind="codex",
+                    model=str(scfg.get("model") or ""),
+                    effort=str(scfg.get("effort") or ""),
+                    super_name=sname,
+                    cfg=cfg,
+                )
+                return True
+    except Exception:
+        return False
+    return False
 
 
 def watch(path):
@@ -85,7 +144,7 @@ def main():
     if event.get("hook_event_name") != "Stop" or not all(
             isinstance(v, str) and sync["UUID_RE"].fullmatch(v) for v in (sid, turn)):
         return
-    if not active(sid):
+    if not active(sid, allow_capture=True):
         return
     path = event.get("transcript_path")
     if not path or os.path.realpath(path) != os.path.realpath(sync["codex_rollout_path"](sid)):

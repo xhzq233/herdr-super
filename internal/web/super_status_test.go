@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -107,5 +108,153 @@ func TestParseCodexTerminalStatus(t *testing.T) {
 	}
 	if got := parseCodexTerminalStatus("the report says weekly 12% left\nContext 101% used · 5h 101% left"); got != nil {
 		t.Fatalf("not a valid status line: %+v", got)
+	}
+}
+
+func TestMultiSuperThreadsQuotaAndAssignEndpoint(t *testing.T) {
+	home := t.TempDir()
+	state := filepath.Join(home, "state")
+	const sid1 = "019357c0-0000-7000-8000-000000000011"
+	const sid2 = "019357c0-0000-7000-8000-000000000022"
+	const ts = "2026-01-02T03:04:05Z"
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		writeAtomicTestFile(t, path, content)
+	}
+	write(filepath.Join(home, "super.json"), `{
+		"super_agent_name": "super",
+		"default_super": "super2",
+		"super": {"kind": "claude", "model": "opus", "effort": ""},
+		"supers": {"super2": {"kind": "codex", "model": "gpt-6.3-astra", "effort": "medium"}}
+	}`)
+	write(filepath.Join(state, "super-session.json"), `{"kind":"claude","session_id":"`+sid1+`","pane_id":"w1:p1"}`)
+	write(filepath.Join(state, "super-sessions", "super2.json"), `{"kind":"codex","session_id":"`+sid2+`","pane_id":"w2:p2"}`)
+	write(filepath.Join(state, "super-status", "claude-"+sid1+".json"), `{"session_id":"`+sid1+`","ctx_pct":55,"updated_at":"`+ts+`"}`)
+
+	herdr := filepath.Join(home, "herdr")
+	write(herdr, `#!/bin/sh
+case "$*" in
+  "agent get super2") printf '%s\n' '{"result":{"agent":{"agent":"codex","pane_id":"w2:p2"}}}' ;;
+  "pane read --source visible --lines 5 w2:p2") printf '%s\n' 'Context 20% used · 5h 88% left · weekly 91% left · 258K window' ;;
+  *) exit 1 ;;
+esac
+`)
+	if err := os.Chmod(herdr, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	threadsFile := filepath.Join(state, "threads.json")
+	seedSuperStore(t, threadsFile, []superThread{
+		{ID: "t001", Title: "隔离卡", UpdatedAt: "2026-12-06T00:00:00Z", Meta: json.RawMessage(`{"super":"super"}`)},
+		{ID: "t002", Title: "默认卡", UpdatedAt: "2026-12-06T00:01:00Z", Meta: json.RawMessage(`{}`)},
+	})
+
+	cfg := Config{
+		SuperHome:   home,
+		ThreadsFile: threadsFile,
+		Herdr:       herdr,
+		AuthMode:    "none",
+		NoDeliver:   true,
+	}
+	srv, err := NewServer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+
+	// 1. /api/quota resolves default Super (super2 Codex via `agent get super2`) + all profiles/statuses.
+	qRec := httptest.NewRecorder()
+	srv.ServeHTTP(qRec, httptest.NewRequest(http.MethodGet, "/api/quota", nil))
+	if qRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/quota=%d %s", qRec.Code, qRec.Body.String())
+	}
+	var qResp struct {
+		DefaultSuper  string                        `json:"default_super"`
+		SuperProfile  *superProfile                 `json:"super_profile"`
+		SuperProfiles []superProfile                `json:"super_profiles"`
+		ActiveStatus  *activeSuperStatus            `json:"active_status"`
+		SuperStatuses map[string]*activeSuperStatus `json:"super_statuses"`
+	}
+	if err := json.Unmarshal(qRec.Body.Bytes(), &qResp); err != nil {
+		t.Fatal(err)
+	}
+	if qResp.DefaultSuper != "super2" || qResp.SuperProfile == nil || qResp.SuperProfile.Kind != "codex" || qResp.SuperProfile.Name != "super2" {
+		t.Fatalf("unexpected default super profile: %+v", qResp)
+	}
+	if len(qResp.SuperProfiles) != 2 {
+		t.Fatalf("want 2 super_profiles, got %d", len(qResp.SuperProfiles))
+	}
+	if qResp.ActiveStatus == nil || qResp.ActiveStatus.Kind != "codex" || qResp.ActiveStatus.CtxPct == nil || *qResp.ActiveStatus.CtxPct != 20 {
+		t.Fatalf("secondary Codex terminal status failed (agent get super2): %+v", qResp.ActiveStatus)
+	}
+	if qResp.SuperStatuses["super"] == nil || qResp.SuperStatuses["super"].CtxPct == nil || *qResp.SuperStatuses["super"].CtxPct != 55 {
+		t.Fatalf("missing primary claude status in super_statuses: %+v", qResp.SuperStatuses)
+	}
+
+	// 2. /api/threads returns super & super_explicit on every card.
+	tRec := httptest.NewRecorder()
+	srv.ServeHTTP(tRec, httptest.NewRequest(http.MethodGet, "/api/threads", nil))
+	if tRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/threads=%d %s", tRec.Code, tRec.Body.String())
+	}
+	var tResp struct {
+		DefaultSuper  string                   `json:"default_super"`
+		SuperProfiles []superProfile           `json:"super_profiles"`
+		Threads       []superThreadSummaryView `json:"threads"`
+	}
+	if err := json.Unmarshal(tRec.Body.Bytes(), &tResp); err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]superThreadSummaryView{}
+	for _, th := range tResp.Threads {
+		byID[th.ID] = th
+	}
+	if byID["t001"].Super != "super" || !byID["t001"].SuperExplicit {
+		t.Fatalf("t001 ownership wrong: %+v", byID["t001"])
+	}
+	if byID["t002"].Super != "super2" || byID["t002"].SuperExplicit {
+		t.Fatalf("t002 ownership wrong: %+v", byID["t002"])
+	}
+
+	// 3. POST /api/threads/t002/super pins t002 to `super` without changing updated_at, then clears back to default.
+	post := func(path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, testOrigin+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", testOrigin)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+	badRec := post("/api/threads/t002/super", `{"super":"unknown"}`)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown super must return 400, got %d", badRec.Code)
+	}
+	assignRec := post("/api/threads/t002/super", `{"super":"super"}`)
+	if assignRec.Code != http.StatusOK {
+		t.Fatalf("assign super failed: %d %s", assignRec.Code, assignRec.Body.String())
+	}
+	var assignResp struct {
+		Super         string                 `json:"super"`
+		SuperExplicit bool                   `json:"super_explicit"`
+		Thread        superThreadSummaryView `json:"thread"`
+	}
+	if err := json.Unmarshal(assignRec.Body.Bytes(), &assignResp); err != nil {
+		t.Fatal(err)
+	}
+	if assignResp.Super != "super" || !assignResp.SuperExplicit || assignResp.Thread.UpdatedAt != "2026-12-06T00:01:00Z" {
+		t.Fatalf("unexpected assign response: %+v", assignResp)
+	}
+	clearRec := post("/api/threads/t002/super", `{"super":""}`)
+	if clearRec.Code != http.StatusOK {
+		t.Fatalf("clear super failed: %d %s", clearRec.Code, clearRec.Body.String())
+	}
+	if err := json.Unmarshal(clearRec.Body.Bytes(), &assignResp); err != nil {
+		t.Fatal(err)
+	}
+	if assignResp.Super != "super2" || assignResp.SuperExplicit {
+		t.Fatalf("clear super did not restore default_super: %+v", assignResp)
 	}
 }

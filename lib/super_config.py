@@ -9,6 +9,7 @@ import contextlib
 import copy
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -207,6 +208,189 @@ def load_config(super_home: str | None = None) -> dict[str, Any]:
     return cfg
 
 
+SUPER_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+_THREAD_OR_WORKER_NAME_RE = re.compile(r"^(?:th-?|t)\d+(?:-[a-z][a-z0-9_-]{0,23})?$", re.I)
+_THREAD_ID_NUM_RE = re.compile(r"^(?:th-?|t)(\d+)$", re.I)
+
+
+def is_valid_super_name(name: Any) -> bool:
+    s = str(name or "").strip()
+    return bool(SUPER_NAME_RE.fullmatch(s)) and not bool(_THREAD_OR_WORKER_NAME_RE.fullmatch(s))
+
+
+def _norm_route_tid(raw: Any) -> str:
+    m = _THREAD_ID_NUM_RE.fullmatch(str(raw or "").strip())
+    return f"t{int(m.group(1)):03d}" if m else ""
+
+
+def primary_super_name(
+    cfg: dict[str, Any] | None = None,
+    *,
+    super_home: str | None = None,
+) -> str:
+    resolved = cfg if cfg is not None else load_config(super_home)
+    name = str(resolved.get("super_agent_name") or "super").strip()
+    return name if is_valid_super_name(name) else "super"
+
+
+def default_super_name(
+    cfg: dict[str, Any] | None = None,
+    *,
+    super_home: str | None = None,
+) -> str:
+    resolved = cfg if cfg is not None else load_config(super_home)
+    raw = str(resolved.get("default_super") or "").strip()
+    return raw if is_valid_super_name(raw) else primary_super_name(resolved)
+
+
+def _merge_super_entry(base_super: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = _deep_merge(base_super, override)
+    if "kind" in override:
+        base_kind = str(base_super.get("kind") or "agy").strip().lower()
+        new_kind = str(override.get("kind") or "").strip().lower()
+        if new_kind in SUPPORTED_KINDS and new_kind != base_kind:
+            if "model" not in override:
+                merged["model"] = ""
+            if "effort" not in override:
+                merged["effort"] = ""
+    return merged
+
+
+def configured_supers(
+    cfg: dict[str, Any] | None = None,
+    *,
+    super_home: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    resolved = cfg if cfg is not None else load_config(super_home)
+    base_super = resolved.get("super") if isinstance(resolved.get("super"), dict) else {}
+    primary = primary_super_name(resolved)
+    out: dict[str, dict[str, Any]] = {primary: copy.deepcopy(base_super)}
+    raw_supers = resolved.get("supers")
+    if isinstance(raw_supers, dict):
+        for raw_name, raw_prof in raw_supers.items():
+            name = str(raw_name or "").strip()
+            if not is_valid_super_name(name) or not isinstance(raw_prof, dict):
+                continue
+            out[name] = _merge_super_entry(base_super, raw_prof)
+    default_name = default_super_name(resolved)
+    if default_name not in out:
+        out[default_name] = copy.deepcopy(base_super)
+    return out
+
+
+def all_super_names(
+    cfg: dict[str, Any] | None = None,
+    *,
+    super_home: str | None = None,
+) -> tuple[str, ...]:
+    return tuple(configured_supers(cfg, super_home=super_home).keys())
+
+
+def is_multi_super(
+    cfg: dict[str, Any] | None = None,
+    *,
+    super_home: str | None = None,
+) -> bool:
+    return len(all_super_names(cfg, super_home=super_home)) > 1
+
+
+def is_super_name(
+    name: Any,
+    cfg: dict[str, Any] | None = None,
+    *,
+    super_home: str | None = None,
+) -> bool:
+    s = str(name or "").strip()
+    return bool(s) and s in configured_supers(cfg, super_home=super_home)
+
+
+def super_profile_config(
+    cfg: dict[str, Any] | None = None,
+    super_name: str | None = None,
+    *,
+    super_home: str | None = None,
+) -> dict[str, Any]:
+    resolved = cfg if cfg is not None else load_config(super_home)
+    supers = configured_supers(resolved)
+    target = str(super_name or "").strip() or default_super_name(resolved)
+    if target in supers:
+        return copy.deepcopy(supers[target])
+    base_super = resolved.get("super") if isinstance(resolved.get("super"), dict) else {}
+    return copy.deepcopy(base_super)
+
+
+def super_routes(
+    cfg: dict[str, Any] | None = None,
+    *,
+    super_home: str | None = None,
+) -> dict[str, str]:
+    resolved = cfg if cfg is not None else load_config(super_home)
+    raw = resolved.get("super_routes")
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for raw_tid, raw_super in raw.items():
+        tid = _norm_route_tid(raw_tid)
+        sname = str(raw_super or "").strip()
+        if tid and is_valid_super_name(sname):
+            out[tid] = sname
+    return out
+
+
+def resolve_thread_super_with_source(
+    thread: dict[str, Any] | None = None,
+    *,
+    thread_id: str = "",
+    cfg: dict[str, Any] | None = None,
+    super_home: str | None = None,
+) -> tuple[str, str]:
+    resolved = cfg if cfg is not None else load_config(super_home)
+    meta = thread.get("meta") if isinstance(thread, dict) and isinstance(thread.get("meta"), dict) else {}
+    meta_super = str(meta.get("super") or "").strip()
+    if is_valid_super_name(meta_super):
+        return meta_super, "thread"
+    tid = _norm_route_tid(thread_id or (thread.get("id") if isinstance(thread, dict) else ""))
+    if tid:
+        route_super = super_routes(resolved).get(tid)
+        if route_super:
+            return route_super, "route"
+    return default_super_name(resolved), "default"
+
+
+def resolve_thread_super(
+    thread: dict[str, Any] | None = None,
+    *,
+    thread_id: str = "",
+    cfg: dict[str, Any] | None = None,
+    super_home: str | None = None,
+) -> str:
+    return resolve_thread_super_with_source(
+        thread,
+        thread_id=thread_id,
+        cfg=cfg,
+        super_home=super_home,
+    )[0]
+
+
+def _is_primary_super(
+    super_name: str | None,
+    *,
+    super_home: str | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> bool:
+    if super_name is None:
+        return True
+    s = str(super_name).strip()
+    if not s:
+        return True
+    return s == primary_super_name(cfg, super_home=super_home)
+
+
+def _suffixed_path(base_path: str, super_name: str) -> str:
+    stem, ext = os.path.splitext(base_path)
+    return f"{stem}-{super_name}{ext}"
+
+
 def is_local_machine(machine: str | None, cfg: dict[str, Any] | None = None) -> bool:
     """Return True when `machine` refers to the local host."""
     m = str(machine or "").strip().lower()
@@ -229,13 +413,60 @@ def threads_file(super_home: str | None = None) -> str:
     return os.path.join(get_super_home(super_home), "state", "threads.json")
 
 
-def active_thread_file(super_home: str | None = None, threads_path: str | None = None) -> str:
+def active_thread_file(
+    super_home: str | None = None,
+    threads_path: str | None = None,
+    *,
+    super_name: str | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> str:
     tp = os.path.abspath(os.path.expanduser(threads_path)) if threads_path else threads_file(super_home)
-    return os.path.join(os.path.dirname(tp), "active-thread.json")
+    base = os.path.join(os.path.dirname(tp), "active-thread.json")
+    if _is_primary_super(super_name, super_home=super_home, cfg=cfg):
+        return base
+    name = str(super_name).strip()
+    if not is_valid_super_name(name):
+        raise ValueError(f"Invalid super name: {super_name!r}")
+    return _suffixed_path(base, name)
 
 
-def super_session_file(super_home: str | None = None) -> str:
-    return os.path.join(get_super_home(super_home), "state", "super-session.json")
+def super_session_file(
+    super_home: str | None = None,
+    *,
+    super_name: str | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> str:
+    home = get_super_home(super_home)
+    if _is_primary_super(super_name, super_home=home, cfg=cfg):
+        return os.path.join(home, "state", "super-session.json")
+    name = str(super_name).strip()
+    if not is_valid_super_name(name):
+        raise ValueError(f"Invalid super name: {super_name!r}")
+    return os.path.join(home, "state", "super-sessions", f"{name}.json")
+
+
+def list_super_session_files(
+    super_home: str | None = None,
+    *,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    home = get_super_home(super_home)
+    resolved = cfg if cfg is not None else load_config(home)
+    out: dict[str, str] = {}
+    for name in all_super_names(resolved):
+        out[name] = super_session_file(home, super_name=name, cfg=resolved)
+    sess_dir = os.path.join(home, "state", "super-sessions")
+    if os.path.isdir(sess_dir):
+        try:
+            for fn in sorted(os.listdir(sess_dir)):
+                if not fn.endswith(".json") or fn.startswith("."):
+                    continue
+                stem = fn[:-5]
+                if is_valid_super_name(stem) and stem not in out:
+                    out[stem] = os.path.join(sess_dir, fn)
+        except OSError:
+            pass
+    return out
 
 
 def threads_dir(super_home: str | None = None) -> str:
@@ -266,24 +497,52 @@ def super_events_dir(super_home: str | None = None) -> str:
     return os.path.join(jobs_dir(super_home), "super-events")
 
 
-def prompt_lock_file(super_home: str | None = None, threads_path: str | None = None) -> str:
+def prompt_lock_file(
+    super_home: str | None = None,
+    threads_path: str | None = None,
+    *,
+    super_name: str | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> str:
+    base = ""
     for key in ("SUPER_PROMPT_LOCK", "PANEL_PROMPT_LOCK_FILE"):
         env_val = (os.environ.get(key) or "").strip()
         if env_val:
-            return os.path.abspath(os.path.expanduser(env_val))
-    if super_home is None and not _has_explicit_home_env():
+            base = os.path.abspath(os.path.expanduser(env_val))
+            break
+    if not base and super_home is None and not _has_explicit_home_env():
         tp = threads_path or (os.environ.get("SUPER_THREADS_FILE") or "").strip()
         if tp:
-            return os.path.join(os.path.dirname(os.path.abspath(os.path.expanduser(tp))), "super-prompt.lock")
-    return os.path.join(jobs_dir(super_home), "super-prompt.lock")
+            base = os.path.join(os.path.dirname(os.path.abspath(os.path.expanduser(tp))), "super-prompt.lock")
+    if not base:
+        base = os.path.join(jobs_dir(super_home), "super-prompt.lock")
+    if _is_primary_super(super_name, super_home=super_home, cfg=cfg):
+        return base
+    name = str(super_name).strip()
+    if not is_valid_super_name(name):
+        raise ValueError(f"Invalid super name: {super_name!r}")
+    return _suffixed_path(base, name)
 
 
-def deliver_lock_file(super_home: str | None = None, threads_path: str | None = None) -> str:
+def deliver_lock_file(
+    super_home: str | None = None,
+    threads_path: str | None = None,
+    *,
+    super_name: str | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> str:
     env_lock = (os.environ.get("PANEL_DELIVER_LOCK_FILE") or "").strip()
     if env_lock:
-        return os.path.abspath(os.path.expanduser(env_lock))
-    tp = os.path.abspath(os.path.expanduser(threads_path)) if threads_path else threads_file(super_home)
-    return os.path.join(os.path.dirname(tp), "panel-deliver.lock")
+        base = os.path.abspath(os.path.expanduser(env_lock))
+    else:
+        tp = os.path.abspath(os.path.expanduser(threads_path)) if threads_path else threads_file(super_home)
+        base = os.path.join(os.path.dirname(tp), "panel-deliver.lock")
+    if _is_primary_super(super_name, super_home=super_home, cfg=cfg):
+        return base
+    name = str(super_name).strip()
+    if not is_valid_super_name(name):
+        raise ValueError(f"Invalid super name: {super_name!r}")
+    return _suffixed_path(base, name)
 
 
 def registry_file(super_home: str | None = None) -> str:
@@ -951,7 +1210,15 @@ def _statusline_override(kind: str, home: str, engine_dir: str, settings: dict[s
         settings["statusLine"]["enabled"] = True
 
 
-def prepare_super_statusline_args(kind: str, home: str, engine_dir: str, args: list[str]) -> list[str]:
+def prepare_super_statusline_args(
+    kind: str,
+    home: str,
+    engine_dir: str,
+    args: list[str],
+    *,
+    super_name: str | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> list[str]:
     """Wrap the effective statusLine in session settings, preserving user settings files."""
     args = list(args)
     index = next((i for i in range(len(args)-1, -1, -1)
@@ -981,7 +1248,14 @@ def prepare_super_statusline_args(kind: str, home: str, engine_dir: str, args: l
     if settings.get("statusLine") == old:
         return args
     # Keep CLI values with secrets in a private file, never on the command line.
-    path = os.path.join(jobs_dir(home), f"{kind}-super-status-settings.json")
+    if _is_primary_super(super_name, super_home=home, cfg=cfg):
+        fname = f"{kind}-super-status-settings.json"
+    else:
+        name = str(super_name).strip()
+        if not is_valid_super_name(name):
+            raise ValueError(f"Invalid super name: {super_name!r}")
+        fname = f"{kind}-super-status-settings-{name}.json"
+    path = os.path.join(jobs_dir(home), fname)
     _write_text_atomic(path, json.dumps(settings, ensure_ascii=False, indent=2) + "\n", mode=0o600, dir_mode=0o700)
     if index is None:
         return [*args, "--settings", path]
@@ -992,8 +1266,11 @@ def prepare_claude_super_hooks(
     super_home: str | None = None,
     engine_dir: str | None = None,
     python_exe: str | None = None,
+    *,
+    super_name: str | None = None,
+    cfg: dict[str, Any] | None = None,
 ) -> str:
-    """Dynamically write `$SUPER_HOME/jobs/claude-super-hooks.json` for Claude Super.
+    """Dynamically write `$SUPER_HOME/jobs/claude-super-hooks[-<name>].json` for Claude Super.
 
     Points both `Stop` and `StopFailure` async hooks to `scripts/claude-stop-hook.py`
     using the active Python interpreter, prefixing `SUPER_HOOK_ROLE=super` and
@@ -1005,6 +1282,12 @@ def prepare_claude_super_hooks(
     hook_script = os.path.join(eng, "scripts", "claude-stop-hook.py")
 
     env_prefix = ["SUPER_HOOK_ROLE=super"]
+    is_primary = _is_primary_super(super_name, super_home=home, cfg=cfg)
+    if not is_primary:
+        name = str(super_name).strip()
+        if not is_valid_super_name(name):
+            raise ValueError(f"Invalid super name: {super_name!r}")
+        env_prefix.append(f"SUPER_AGENT_NAME={shlex.quote(name)}")
     default_home = os.path.abspath(os.path.expanduser("~/super"))
     if home != default_home:
         env_prefix.append(f"SUPER_HOME={shlex.quote(home)}")
@@ -1026,7 +1309,8 @@ def prepare_claude_super_hooks(
             "StopFailure": [copy.deepcopy(hook_entry)],
         }
     }
-    out_path = os.path.join(jobs_dir(home), "claude-super-hooks.json")
+    fname = "claude-super-hooks.json" if is_primary else f"claude-super-hooks-{str(super_name).strip()}.json"
+    out_path = os.path.join(jobs_dir(home), fname)
     _write_text_atomic(out_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", mode=0o600, dir_mode=0o700)
     return out_path
 
@@ -1093,20 +1377,7 @@ def prepare_agy_super_hooks(
     return out_path
 
 
-def save_super_runtime_config(
-    kind: str,
-    model: str,
-    effort: str = "",
-    super_home: str | None = None,
-) -> dict[str, Any]:
-    """Atomically update `$SUPER_HOME/super.json` `super.{kind,model,effort}` while preserving all other fields."""
-    norm_kind = str(kind or "").strip().lower()
-    if norm_kind not in SUPPORTED_KINDS:
-        raise ValueError(f"Unsupported super kind: {kind!r}")
-    norm_model = str(model or "").strip()
-    norm_effort = str(effort or "").strip()
-
-    home = get_super_home(super_home)
+def _read_raw_super_json(home: str) -> tuple[str, dict[str, Any]]:
     cfg_path = os.path.join(home, "super.json")
     data: dict[str, Any] = {}
     if os.path.isfile(cfg_path):
@@ -1115,14 +1386,116 @@ def save_super_runtime_config(
         if not isinstance(loaded, dict):
             raise ValueError(f"Invalid super.json root (expected object): {cfg_path}")
         data = loaded
+    return cfg_path, data
+
+
+def save_super_runtime_config(
+    kind: str,
+    model: str,
+    effort: str = "",
+    super_home: str | None = None,
+    *,
+    super_name: str | None = None,
+) -> dict[str, Any]:
+    """Atomically update `$SUPER_HOME/super.json` runtime config for primary or named Super."""
+    norm_kind = str(kind or "").strip().lower()
+    if norm_kind not in SUPPORTED_KINDS:
+        raise ValueError(f"Unsupported super kind: {kind!r}")
+    norm_model = str(model or "").strip()
+    norm_effort = str(effort or "").strip()
+
+    home = get_super_home(super_home)
+    cfg_path, data = _read_raw_super_json(home)
     if norm_kind not in enabled_kinds(data):
         raise ValueError(f"{norm_kind} 不可用，请检查 super.json 的 disabled_kinds")
-    existing_super = data.get("super")
-    super_obj = dict(existing_super) if isinstance(existing_super, dict) else {}
-    super_obj["kind"] = norm_kind
-    super_obj["model"] = norm_model
-    super_obj["effort"] = norm_effort
-    data["super"] = super_obj
+
+    primary = str(data.get("super_agent_name") or "super").strip() or "super"
+    target = str(super_name or "").strip() or primary
+    if not is_valid_super_name(target):
+        raise ValueError(f"Invalid super name: {super_name!r}")
+
+    if target == primary:
+        existing_super = data.get("super")
+        super_obj = dict(existing_super) if isinstance(existing_super, dict) else {}
+        super_obj["kind"] = norm_kind
+        super_obj["model"] = norm_model
+        super_obj["effort"] = norm_effort
+        data["super"] = super_obj
+        existing_supers = data.get("supers")
+        if isinstance(existing_supers, dict) and isinstance(existing_supers.get(primary), dict):
+            p_obj = dict(existing_supers[primary])
+            p_obj["kind"] = norm_kind
+            p_obj["model"] = norm_model
+            p_obj["effort"] = norm_effort
+            existing_supers[primary] = p_obj
+    else:
+        existing_supers = data.get("supers")
+        supers_obj = dict(existing_supers) if isinstance(existing_supers, dict) else {}
+        existing_entry = supers_obj.get(target)
+        entry = dict(existing_entry) if isinstance(existing_entry, dict) else {}
+        entry["kind"] = norm_kind
+        entry["model"] = norm_model
+        entry["effort"] = norm_effort
+        supers_obj[target] = entry
+        data["supers"] = supers_obj
+
+    _write_text_atomic(
+        cfg_path,
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+        mode=0o600,
+        dir_mode=0o700,
+    )
+    return data
+
+
+def save_default_super(
+    super_name: str,
+    super_home: str | None = None,
+) -> dict[str, Any]:
+    """Atomically update `default_super` in `$SUPER_HOME/super.json`."""
+    target = str(super_name or "").strip()
+    if not is_valid_super_name(target):
+        raise ValueError(f"Invalid super name: {super_name!r}")
+    home = get_super_home(super_home)
+    cfg_path, data = _read_raw_super_json(home)
+    primary = str(data.get("super_agent_name") or "super").strip() or "super"
+    if target == primary:
+        data.pop("default_super", None)
+    else:
+        data["default_super"] = target
+    _write_text_atomic(
+        cfg_path,
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+        mode=0o600,
+        dir_mode=0o700,
+    )
+    return data
+
+
+def remove_super_config(
+    super_name: str,
+    super_home: str | None = None,
+) -> dict[str, Any]:
+    """Atomically remove a secondary Super entry from `$SUPER_HOME/super.json`."""
+    target = str(super_name or "").strip()
+    if not is_valid_super_name(target):
+        raise ValueError(f"Invalid super name: {super_name!r}")
+    home = get_super_home(super_home)
+    cfg_path, data = _read_raw_super_json(home)
+    primary = str(data.get("super_agent_name") or "super").strip() or "super"
+    cur_default = str(data.get("default_super") or "").strip() or primary
+    if target == primary:
+        raise ValueError(f"不能移除主 Super：{primary}")
+    if target == cur_default:
+        raise ValueError(f"不能移除当前默认 Super：{target}，请先切换默认 Super")
+    existing_supers = data.get("supers")
+    if isinstance(existing_supers, dict) and target in existing_supers:
+        supers_obj = dict(existing_supers)
+        supers_obj.pop(target, None)
+        if supers_obj:
+            data["supers"] = supers_obj
+        else:
+            data.pop("supers", None)
     _write_text_atomic(
         cfg_path,
         json.dumps(data, ensure_ascii=False, indent=2) + "\n",

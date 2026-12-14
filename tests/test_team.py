@@ -3074,6 +3074,60 @@ class TestTeamInitAndContext(TeamTestBase):
         self.assertNotIn("legacy-model", self.fake.started[-1][2])
         self.assertEqual(self.messages()[0]["text"], "线上报错了")
 
+    def test_multi_super_up_switch_default_rm_and_watch_routing(self):
+        t = self.team
+        t.CODEX_HOME = os.path.join(self.tmp.name, "codex")
+        self.policy([], "agy")
+        # Primary super already running as Claude in w1:p1
+        self.fake.agents["super"] = {"name": "super", "agent": "claude", "pane_id": "w1:p1", "agent_status": "idle"}
+        t.write_super_session(str(uuid.uuid4()), "w1:p1", via="up", kind="claude", model="opus", super_name="super")
+        t.super_config.save_super_runtime_config("claude", "opus", "", super_home=self.super, super_name="super")
+
+        # Bring up a second Codex Super and set it as default_super without touching primary `super`.
+        self.quiet(t.up, kind="codex", model="gpt-6.3-astra", effort="medium", super_name="super2", set_default=True)
+        self.assertIn("super2", self.fake.agents)
+        self.assertEqual(self.fake.agents["super2"]["agent"], "codex")
+        self.assertEqual(self.fake.agents["super"]["pane_id"], "w1:p1")
+        cfg = t.super_config.load_config(self.super)
+        self.assertEqual(t.super_config.default_super_name(cfg), "super2")
+        self.assertEqual(t.super_config.super_profile_config(cfg, "super")["kind"], "claude")
+        self.assertEqual(t.super_config.super_profile_config(cfg, "super2")["kind"], "codex")
+
+        # `team super ls --json` and `team super owner` reflect bindings.
+        self.seed([
+            self.thread(tid="t001", title="隔离卡", meta={"super": "super", "pane_id": "w2:p2", "run_state": "working"}),
+            self.thread(tid="t002", title="默认卡", meta={"pane_id": "w2:p3", "run_state": "working"}),
+        ])
+        out_ls, _ = self.quiet(t.super_ls, json_out=True)
+        info = json.loads(out_ls)
+        self.assertEqual(info["default_super"], "super2")
+        self.assertEqual([x["name"] for x in info["supers"]], ["super", "super2"])
+        self.assertEqual(self.quiet(t.super_owner, "t001")[0].strip(), "super")
+        self.assertEqual(self.quiet(t.super_owner, "t002")[0].strip(), "super2")
+
+        # `watch --notify` routes thread alerts to each thread's owning Super independently.
+        t.sync_service_status = lambda: ("active", "running")
+        with self.assertRaises(SystemExit) as watch_exc:
+            self.quiet(t.watch, notify=True)
+        self.assertEqual(watch_exc.exception.code, 1)
+        prompted_by = {target: msg for target, msg in self.fake.prompts}
+        self.assertIn("super", prompted_by)
+        self.assertIn("super2", prompted_by)
+        self.assertIn("t001", prompted_by["super"])
+        self.assertNotIn("t002", prompted_by["super"])
+        self.assertIn("t002", prompted_by["super2"])
+        self.assertNotIn("t001", prompted_by["super2"])
+
+        # Stop, switch default back to primary, and remove super2 cleanly.
+        self.quiet(t.down, ["super2"])
+        self.assertNotIn("super2", self.fake.agents)
+        self.assertIn("super", self.fake.agents)
+        self.quiet(t.super_set_default, "super")
+        self.quiet(t.super_rm, "super2")
+        cfg_after = t.super_config.load_config(self.super)
+        self.assertEqual(t.super_config.default_super_name(cfg_after), "super")
+        self.assertFalse(t.super_config.is_multi_super(cfg_after))
+
 
 if __name__ == "__main__":
     unittest.main()

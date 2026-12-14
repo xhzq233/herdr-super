@@ -511,8 +511,9 @@ def load_config(
     cfg["super_dir"] = resolved_super_dir
     cfg["herdr_bin"] = str(ws_cfg.get("herdr_bin") or "herdr").strip() or "herdr"
     cfg["herdr_session"] = str(ws_cfg.get("herdr_session") or "").strip()
-    cfg["agent_name"] = str(ws_cfg.get("super_agent_name") or "super").strip() or "super"
+    cfg["agent_name"] = super_config.default_super_name(ws_cfg)
     cfg["team_bin"] = _resolve_team_bin(resolved_super_dir)
+    base_agent_name = cfg["agent_name"]
 
     state = {"url_explicit": False}
 
@@ -604,6 +605,19 @@ def load_config(
     bs["command"] = _as_str_list(bs.get("command"))
 
     # Keep flat compatibility aliases strictly synchronized
+    cfg["_agent_name_explicit"] = (
+        any(k in lg_from_json for k in ("agent_name", "lark_super_agent_name", "super_agent_name"))
+        or any(k in ovr for k in ("agent_name", "lark_super_agent_name", "super_agent_name"))
+        or any(
+            (env.get(ek) or dotenv_vals.get(ek) or "").strip()
+            for ek in (
+                "SUPER_LARK_AGENT_NAME",
+                "SUPER_LARK_LARK_SUPER_AGENT_NAME",
+                "SUPER_LARK_SUPER_AGENT_NAME",
+            )
+        )
+        or cfg["agent_name"] != base_agent_name
+    )
     cfg["gateway_url"] = bridge["url"]
     cfg["gateway_token"] = bridge["token"]
     cfg["gateway_token_file"] = bridge["token_file"]

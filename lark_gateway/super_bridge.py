@@ -269,21 +269,52 @@ class SuperDeliveryBridge:
 
     @property
     def agent_name(self) -> str:
+        if self.cfg.get("_agent_name_explicit") is False:
+            super_dir = str(self.cfg.get("super_dir") or "").strip()
+            if super_dir and os.path.isfile(os.path.join(super_dir, "super.json")):
+                return super_config.default_super_name(super_config.load_config(super_dir))
         raw = self.cfg.get("agent_name") or self.cfg.get("lark_super_agent_name") or "super"
         return str(raw).strip() or "super"
 
-    def get_status(self) -> str:
+    def _resolve_thread_agent(self, tid: str) -> str:
+        if not tid or self.cfg.get("_agent_name_explicit") is True:
+            return self.agent_name
+        super_dir = str(self.cfg.get("super_dir") or "").strip()
+        threads_path = (
+            str(self.cfg.get("threads_file") or "").strip()
+            or os.environ.get("SUPER_THREADS_FILE")
+            or (super_config.threads_file(super_dir) if super_dir else "")
+        )
+        ws_cfg = super_config.load_config(super_dir) if super_dir else super_config.load_config()
+        th = None
+        if threads_path and os.path.isfile(threads_path):
+            try:
+                from lib import thread_store
+                with thread_store.store_lock(threads_path, exclusive=False):
+                    th = thread_store.find_thread(thread_store.read_store_unlocked(threads_path), tid)
+            except Exception:
+                th = None
+        return super_config.resolve_thread_super(th, thread_id=tid, cfg=ws_cfg)
+
+    def get_status(self, agent_name: str | None = None) -> str:
         if self._status_fn is not None:
             return self._status_fn()
         env = _build_herdr_env(self.cfg)
         return _query_herdr_status(
             str(self.cfg.get("herdr_bin") or "herdr"),
-            self.agent_name,
+            agent_name or self.agent_name,
             super_dir=str(self.cfg.get("super_dir") or ""),
             env=env,
         )
 
-    def _ask_sync(self, prompt: str, timeout_sec: int, *, no_read: bool = False) -> tuple[bool, str]:
+    def _ask_sync(
+        self,
+        prompt: str,
+        timeout_sec: int,
+        *,
+        no_read: bool = False,
+        agent_name: str | None = None,
+    ) -> tuple[bool, str]:
         if self._ask_fn is not None:
             return self._ask_fn(prompt, timeout_sec)
         env = _build_herdr_env(self.cfg)
@@ -291,7 +322,7 @@ class SuperDeliveryBridge:
         team_bin = str(self.cfg.get("team_bin") or "").strip() or _default_team_bin(super_dir)
         return _invoke_team_ask(
             team_bin,
-            self.agent_name,
+            agent_name or self.agent_name,
             prompt,
             timeout_sec,
             cwd=super_dir or None,
@@ -453,20 +484,25 @@ class SuperDeliveryBridge:
 
                 self.storage.lark_req_update(req_id, "running")
                 prompt_to_send = req["prompt"]
+                target_agent = self.agent_name
                 if kind == "triage":
-                    prompt_to_send = self._capture_and_tag_triage(ev, prompt_to_send)
+                    prompt_to_send, matched_tid = self._capture_and_tag_triage(ev, prompt_to_send)
+                    if matched_tid:
+                        target_agent = self._resolve_thread_agent(matched_tid)
+                ev["_delivered_agent"] = target_agent
                 ok, reply_text = await asyncio.to_thread(
                     self._ask_sync,
                     prompt_to_send,
                     ask_timeout,
                     no_read=(kind == "triage"),
+                    agent_name=target_agent,
                 )
                 if not ok:
                     self.storage.lark_req_update(req_id, "failed", error=reply_text)
                     if kind in ("owner_ai", "self_chat"):
                         await self._send_notice(
                             chat_id,
-                            f"❌ 飞书助手 {self.agent_name} 执行 #{req_id} 未完成：{reply_text}",
+                            f"❌ 飞书助手 {target_agent} 执行 #{req_id} 未完成：{reply_text}",
                             root_id=anchor,
                         )
                     else:
@@ -487,10 +523,10 @@ class SuperDeliveryBridge:
             finally:
                 self._busy = False
 
-    def _capture_and_tag_triage(self, ev: dict[str, Any], prompt: str) -> str:
+    def _capture_and_tag_triage(self, ev: dict[str, Any], prompt: str) -> tuple[str, str]:
         payload = ev.get("inbox_payload")
         if not isinstance(payload, dict):
-            return prompt
+            return prompt, ""
 
         super_home = str(self.cfg.get("super_dir") or "").strip() or None
         threads_file = str(self.cfg.get("threads_file") or "").strip() or os.environ.get("SUPER_THREADS_FILE") or None
@@ -508,16 +544,18 @@ class SuperDeliveryBridge:
             )
         except Exception as exc:
             self._log(f"收件箱记录/自动归档失败: {exc}")
-            return prompt
+            return prompt, ""
 
+        matched_tid = ""
         suffix = f" | ev={ev_id}" if ev_id else ""
         if auto_hit:
             tid, msg_id, _added = auto_hit
+            matched_tid = str(tid or "").strip()
             suffix += f" | 已自动归入 {tid} ({msg_id})" if msg_id else f" | 已自动归入 {tid}"
         if not suffix:
-            return prompt
+            return prompt, matched_tid
         head, sep, rest = prompt.partition("\n")
-        return f"{head}{suffix}{sep}{rest}"
+        return f"{head}{suffix}{sep}{rest}", matched_tid
 
 
 # Compatibility alias

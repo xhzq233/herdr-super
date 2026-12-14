@@ -33,13 +33,28 @@ var (
 		"max":    true,
 	}
 	superProfileModelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,115}(?:\[[A-Za-z0-9._-]{1,12}\])?$`)
+	superNamePattern         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`)
+	superReservedNames       = map[string]bool{"default": true, "all": true, "none": true, "auto": true}
 )
 
 type superProfile struct {
+	Name     string `json:"name,omitempty"`
+	Default  bool   `json:"default,omitempty"`
 	Disabled bool   `json:"disabled,omitempty"`
 	Kind     string `json:"kind"`
 	Model    string `json:"model"`
 	Effort   string `json:"effort"`
+}
+
+type superRoutingState struct {
+	Primary      string
+	DefaultSuper string
+	Profiles     []superProfile
+	ProfileByKey map[string]superProfile
+	Routes       map[string]string
+	MultiSuper   bool
+	HasConfig    bool
+	ConfigErr    error
 }
 
 type superSessionSnapshot struct {
@@ -122,6 +137,71 @@ func isValidSuperProfileModel(model string) bool {
 		return false
 	}
 	return superProfileModelPattern.MatchString(model)
+}
+
+func isValidSuperName(name string) bool {
+	s := strings.TrimSpace(name)
+	if s == "" || superReservedNames[strings.ToLower(s)] {
+		return false
+	}
+	return superNamePattern.MatchString(s)
+}
+
+func canonicalSuperThreadID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if m := superThreadNumPattern.FindStringSubmatch(s); m != nil {
+		var n int
+		for _, ch := range m[1] {
+			n = n*10 + int(ch-'0')
+		}
+		if n > 0 {
+			if n < 10 {
+				return "t00" + string(rune('0'+n))
+			}
+			if n < 100 {
+				return "t0" + string(rune('0'+n/10)) + string(rune('0'+n%10))
+			}
+			// Fall back to standard formatting via decimal digits.
+			digits := make([]byte, 0, 12)
+			for v := n; v > 0; v /= 10 {
+				digits = append(digits, byte('0'+v%10))
+			}
+			for i, j := 0, len(digits)-1; i < j; i, j = i+1, j-1 {
+				digits[i], digits[j] = digits[j], digits[i]
+			}
+			return "t" + string(digits)
+		}
+	}
+	return s
+}
+
+func primarySuperNameFromDoc(doc map[string]any) string {
+	if doc != nil {
+		if raw, ok := doc["super_agent_name"].(string); ok {
+			if s := strings.TrimSpace(raw); isValidSuperName(s) {
+				return s
+			}
+		}
+	}
+	return "super"
+}
+
+func superSessionFilePath(superHome, superName, primary string) string {
+	home := strings.TrimSpace(superHome)
+	if home == "" {
+		return ""
+	}
+	name := strings.TrimSpace(superName)
+	if primary == "" {
+		primary = "super"
+	}
+	if name == "" || name == primary {
+		return filepath.Join(home, "state", "super-session.json")
+	}
+	if !isValidSuperName(name) {
+		return ""
+	}
+	return filepath.Join(home, "state", "super-sessions", name+".json")
 }
 
 func cloneJSONMap(in map[string]any) map[string]any {
@@ -225,13 +305,45 @@ func sortedProfileLevelKeys(levels map[string]any) []string {
 
 func readSuperConfiguredFromDoc(doc map[string]any) superProfile {
 	superObj, _ := doc["super"].(map[string]any)
+	return readSuperConfiguredFromObj(doc, superObj)
+}
 
+func readSuperConfiguredForFromDoc(doc map[string]any, superName, primary string) superProfile {
+	var superObj map[string]any
+	if superName == "" || superName == primary {
+		base, _ := doc["super"].(map[string]any)
+		if supersMap, ok := doc["supers"].(map[string]any); ok {
+			if override, ok := supersMap[primary].(map[string]any); ok {
+				merged := make(map[string]any, len(base)+len(override))
+				for k, v := range base {
+					merged[k] = v
+				}
+				for k, v := range override {
+					merged[k] = v
+				}
+				superObj = merged
+			}
+		}
+		if superObj == nil {
+			superObj = base
+		}
+	} else {
+		if supersMap, ok := doc["supers"].(map[string]any); ok {
+			superObj, _ = supersMap[superName].(map[string]any)
+		}
+	}
+	return readSuperConfiguredFromObj(doc, superObj)
+}
+
+func readSuperConfiguredFromObj(doc map[string]any, superObj map[string]any) superProfile {
 	kind := "agy"
-	if raw, exists := superObj["kind"]; exists {
-		value, _ := raw.(string)
-		kind = strings.ToLower(strings.TrimSpace(value))
-		if !isValidSuperProfileKind(kind) {
-			return superProfile{}
+	if superObj != nil {
+		if raw, exists := superObj["kind"]; exists {
+			value, _ := raw.(string)
+			kind = strings.ToLower(strings.TrimSpace(value))
+			if !isValidSuperProfileKind(kind) {
+				return superProfile{}
+			}
 		}
 	}
 
@@ -304,7 +416,22 @@ func readSuperSessionSnapshot(superHome string) superSessionSnapshot {
 	if strings.TrimSpace(superHome) == "" {
 		return superSessionSnapshot{}
 	}
-	clean := filepath.Clean(filepath.Join(superHome, "state", "super-session.json"))
+	return readSuperSessionSnapshotAt(filepath.Join(superHome, "state", "super-session.json"))
+}
+
+func readSuperSessionSnapshotFor(superHome, superName, primary string) superSessionSnapshot {
+	path := superSessionFilePath(superHome, superName, primary)
+	if path == "" {
+		return superSessionSnapshot{}
+	}
+	return readSuperSessionSnapshotAt(path)
+}
+
+func readSuperSessionSnapshotAt(path string) superSessionSnapshot {
+	if strings.TrimSpace(path) == "" {
+		return superSessionSnapshot{}
+	}
+	clean := filepath.Clean(path)
 	info, err := os.Stat(clean)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -410,22 +537,9 @@ func readSuperSessionSnapshot(superHome string) superSessionSnapshot {
 	return snap
 }
 
-// readSuperProfileSummary returns a lightweight local-only Super profile for
-// GET /api/threads and GET /api/quota (reads super.json + super-session.json
-// with zero subprocesses). Returns nil when neither file exists.
-func readSuperProfileSummary(cfg Config) *superProfile {
-	if strings.TrimSpace(cfg.SuperHome) == "" {
-		return nil
-	}
-	superJSONPath := filepath.Join(cfg.SuperHome, "super.json")
-	doc, hasSuperJSON, err := readSuperJSONRawExists(superJSONPath)
-	sess := readSuperSessionSnapshot(cfg.SuperHome)
-	if err == nil && !hasSuperJSON && !sess.Exists {
-		return nil
-	}
-
-	out := readSuperConfiguredFromDoc(doc)
-	if err != nil {
+func buildSuperProfileWithSession(doc map[string]any, configErr error, name, primary string, isDefault bool, sess superSessionSnapshot, includeMeta bool) superProfile {
+	out := readSuperConfiguredForFromDoc(doc, name, primary)
+	if configErr != nil {
 		out = superProfile{}
 	}
 	if sess.Exists && sess.Kind != "" {
@@ -443,11 +557,138 @@ func readSuperProfileSummary(cfg Config) *superProfile {
 		}
 	}
 	// A saved session is still real even if the next launch would be blocked.
-	out.Disabled = err != nil || !slices.Contains(enabledKinds(doc), out.Kind)
+	out.Disabled = configErr != nil || !slices.Contains(enabledKinds(doc), out.Kind)
 	if out.Disabled && !sess.Exists {
-		return &superProfile{Disabled: true}
+		out = superProfile{Disabled: true}
 	}
-	return &out
+	if includeMeta {
+		out.Name = name
+		out.Default = isDefault
+	}
+	return out
+}
+
+func readSuperRoutingState(cfg Config) superRoutingState {
+	home := strings.TrimSpace(cfg.SuperHome)
+	if home == "" {
+		return superRoutingState{
+			Primary:      "super",
+			DefaultSuper: "super",
+			ProfileByKey: map[string]superProfile{},
+			Routes:       map[string]string{},
+		}
+	}
+	superJSONPath := filepath.Join(home, "super.json")
+	doc, hasSuperJSON, err := readSuperJSONRawExists(superJSONPath)
+	primary := primarySuperNameFromDoc(doc)
+	names := []string{primary}
+	seen := map[string]bool{primary: true}
+
+	if err == nil {
+		if supersMap, ok := doc["supers"].(map[string]any); ok {
+			extra := make([]string, 0, len(supersMap))
+			for k := range supersMap {
+				name := strings.TrimSpace(k)
+				if isValidSuperName(name) && !seen[name] {
+					seen[name] = true
+					extra = append(extra, name)
+				}
+			}
+			sort.Strings(extra)
+			names = append(names, extra...)
+		}
+	}
+
+	defaultSuper := primary
+	if err == nil {
+		if rawDef, ok := doc["default_super"].(string); ok {
+			cand := strings.TrimSpace(rawDef)
+			if isValidSuperName(cand) && seen[cand] {
+				defaultSuper = cand
+			}
+		}
+	}
+
+	routes := map[string]string{}
+	if err == nil {
+		if rawRoutes, ok := doc["super_routes"].(map[string]any); ok {
+			for k, v := range rawRoutes {
+				tid := canonicalSuperThreadID(k)
+				if tid == "" {
+					continue
+				}
+				target, _ := v.(string)
+				target = strings.TrimSpace(target)
+				if isValidSuperName(target) && seen[target] {
+					routes[tid] = target
+				}
+			}
+		}
+	}
+
+	multi := len(names) > 1
+	profiles := make([]superProfile, 0, len(names))
+	profileByKey := make(map[string]superProfile, len(names))
+	for _, name := range names {
+		sess := readSuperSessionSnapshotFor(home, name, primary)
+		prof := buildSuperProfileWithSession(doc, err, name, primary, name == defaultSuper, sess, true)
+		profiles = append(profiles, prof)
+		profileByKey[name] = prof
+	}
+
+	return superRoutingState{
+		Primary:      primary,
+		DefaultSuper: defaultSuper,
+		Profiles:     profiles,
+		ProfileByKey: profileByKey,
+		Routes:       routes,
+		MultiSuper:   multi,
+		HasConfig:    hasSuperJSON,
+		ConfigErr:    err,
+	}
+}
+
+func resolveThreadSuperFromState(state superRoutingState, threadID, metaSuper string) (string, bool) {
+	if s := strings.TrimSpace(metaSuper); isValidSuperName(s) {
+		return s, true
+	}
+	canon := canonicalSuperThreadID(threadID)
+	if r, ok := state.Routes[canon]; ok && isValidSuperName(r) {
+		return r, true
+	}
+	if r, ok := state.Routes[threadID]; ok && isValidSuperName(r) {
+		return r, true
+	}
+	if state.DefaultSuper != "" {
+		return state.DefaultSuper, false
+	}
+	if state.Primary != "" {
+		return state.Primary, false
+	}
+	return "super", false
+}
+
+// readSuperProfileSummary returns a lightweight local-only Super profile for
+// GET /api/threads and GET /api/quota (reads super.json + super-session.json
+// with zero subprocesses). Returns nil when neither file exists.
+func readSuperProfileSummary(cfg Config) *superProfile {
+	if strings.TrimSpace(cfg.SuperHome) == "" {
+		return nil
+	}
+	state := readSuperRoutingState(cfg)
+	sess := readSuperSessionSnapshotFor(cfg.SuperHome, state.DefaultSuper, state.Primary)
+	if state.ConfigErr == nil && !state.HasConfig && !sess.Exists {
+		return nil
+	}
+	prof, ok := state.ProfileByKey[state.DefaultSuper]
+	if !ok {
+		return nil
+	}
+	if !state.MultiSuper {
+		prof.Name = ""
+		prof.Default = false
+	}
+	return &prof
 }
 
 type apiErrorResponse struct {

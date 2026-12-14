@@ -2255,6 +2255,94 @@
     return raw;
   }
 
+  const SUPER_KIND_LABELS = Object.freeze({ agy: "AGY", claude: "Claude", codex: "Codex" });
+  const SUPER_KIND_SHORT = Object.freeze({ agy: "agy", claude: "claude", codex: "codex" });
+
+  let superDirectory = {
+    profiles: [],
+    byName: new Map(),
+    defaultSuper: "",
+    routes: {},
+    multi: false,
+    sig: "",
+  };
+
+  function setSuperDirectory(input) {
+    const rawProfiles = Array.isArray(input?.profiles) ? input.profiles : [];
+    const profiles = [];
+    const byName = new Map();
+    for (const p of rawProfiles) {
+      if (!p || typeof p !== "object") continue;
+      const name = String(p.name ?? "").trim();
+      if (!name || byName.has(name)) continue;
+      const entry = {
+        name,
+        kind: normalizeSuperKind(p.kind),
+        model: String(p.model ?? "").trim(),
+        effort: normalizeSuperEffort(p.effort),
+        default: p.default === true,
+        disabled: p.disabled === true,
+      };
+      profiles.push(entry);
+      byName.set(name, entry);
+    }
+    const rawDef = String(input?.defaultSuper ?? "").trim();
+    const defaultSuper = (rawDef && byName.has(rawDef))
+      ? rawDef
+      : (profiles.find((p) => p.default)?.name || profiles[0]?.name || "");
+    const routes = {};
+    if (input?.routes && typeof input.routes === "object") {
+      for (const [k, v] of Object.entries(input.routes)) {
+        const tid = String(k ?? "").trim();
+        const target = String(v ?? "").trim();
+        if (tid && target) routes[tid] = target;
+      }
+    }
+    const multi = profiles.length > 1;
+    const sig = JSON.stringify({
+      defaultSuper,
+      profiles: profiles.map((p) => [p.name, p.kind, p.model, p.effort, p.default, p.disabled]),
+      routes,
+    });
+    const changed = sig !== superDirectory.sig;
+    superDirectory = { profiles, byName, defaultSuper, routes, multi, sig };
+    return changed;
+  }
+
+  function getSuperDirectory() {
+    return {
+      profiles: superDirectory.profiles.slice(),
+      defaultSuper: superDirectory.defaultSuper,
+      routes: { ...superDirectory.routes },
+      multi: superDirectory.multi,
+    };
+  }
+
+  function superDirectorySignature() {
+    return superDirectory.sig;
+  }
+
+  function resolveThreadSuperInfo(th) {
+    if (!th || typeof th !== "object") return null;
+    const explicitName = typeof th.super === "string" ? th.super.trim() : "";
+    const routeName = th.id && superDirectory.routes[th.id] ? superDirectory.routes[th.id] : "";
+    const hasExplicitFlag = Boolean(th.super_explicit);
+    const name = explicitName || routeName || (superDirectory.multi ? superDirectory.defaultSuper : "");
+    if (!name) return null;
+    const prof = superDirectory.byName.get(name) || null;
+    const kind = prof?.kind || "";
+    const isDefault = Boolean(superDirectory.defaultSuper && name === superDirectory.defaultSuper);
+    const explicit = hasExplicitFlag || Boolean(routeName) || Boolean(explicitName && superDirectory.defaultSuper && explicitName !== superDirectory.defaultSuper);
+    if (!superDirectory.multi && !explicit && !explicitName) return null;
+    const isolated = Boolean(superDirectory.multi && !isDefault);
+    const kindShort = kind ? (SUPER_KIND_SHORT[kind] || kind) : "";
+    const label = kindShort ? `${name} · ${kindShort}` : name;
+    const kindFull = kind ? (SUPER_KIND_LABELS[kind] || kind) : "";
+    const roleHint = explicit ? (isDefault ? "固定绑定默认 Super" : "专属隔离 Super") : "默认 Super";
+    const title = `归属 Super：${name}${kindFull ? ` (${kindFull})` : ""} · ${roleHint}`;
+    return { name, kind, label, isDefault, explicit, isolated, title };
+  }
+
   function resolveSuperSummary(superProfile, agy) {
     const prof = superProfile && typeof superProfile === "object" ? superProfile : null;
     const profKind = normalizeSuperKind(prof?.kind);
@@ -2275,6 +2363,8 @@
     }
 
     return {
+      name: String(prof?.name ?? "").trim(),
+      isDefault: prof?.default === true,
       kind,
       model,
       shortModel: shortSuperModel(model, kind),
@@ -2286,7 +2376,7 @@
 
   function normalizeQuotaBundle(input) {
     if (!input || typeof input !== "object") {
-      return { statusline: null, claude: null, cache: null, superProfile: null, agyAccounts: null };
+      return { statusline: null, claude: null, cache: null, superProfile: null, superProfiles: null, defaultSuper: "", superStatuses: null, agyAccounts: null };
     }
     const hasBundleKey =
       "statusline" in input ||
@@ -2296,20 +2386,28 @@
       "quota_cache" in input ||
       "superProfile" in input ||
       "super_profile" in input ||
+      "superProfiles" in input ||
+      "super_profiles" in input ||
       "agyAccounts" in input;
     if (hasBundleKey) {
       const rawCl = input.claude || input.claude_statusline;
       const rawQc = input.cache || input.quota_cache;
       const rawProf = input.superProfile || input.super_profile;
+      const rawProfs = input.superProfiles || input.super_profiles;
+      const rawStatuses = input.superStatuses || input.super_statuses;
+      const rawDef = input.defaultSuper || input.default_super;
       return {
         statusline: input.statusline && typeof input.statusline === "object" ? input.statusline : null,
         claude: rawCl && typeof rawCl === "object" ? rawCl : null,
         cache: rawQc && typeof rawQc === "object" ? rawQc : null,
         superProfile: rawProf && typeof rawProf === "object" ? rawProf : null,
+        superProfiles: Array.isArray(rawProfs) ? rawProfs : null,
+        defaultSuper: typeof rawDef === "string" ? rawDef.trim() : "",
+        superStatuses: rawStatuses && typeof rawStatuses === "object" ? rawStatuses : null,
         agyAccounts: input.agyAccounts && typeof input.agyAccounts === "object" ? input.agyAccounts : null,
       };
     }
-    return { statusline: input, claude: null, cache: null, superProfile: null, agyAccounts: null };
+    return { statusline: input, claude: null, cache: null, superProfile: null, superProfiles: null, defaultSuper: "", superStatuses: null, agyAccounts: null };
   }
 
   function currentSuperStatusView(input, now) {
@@ -2337,9 +2435,15 @@
     const claude = kind === "claude" && hasQuota
       ? { ...active, q7d: active.qWeek } : claudeQuotaView(input.claude, now);
     const agyAccounts = currentAgyAccountsView(input.agyAccounts, cache, agy, now);
+    const superProfiles = Array.isArray(input.superProfiles || input.super_profiles)
+      ? (input.superProfiles || input.super_profiles)
+      : null;
+    const superStatuses = (input.superStatuses || input.super_statuses) && typeof (input.superStatuses || input.super_statuses) === "object"
+      ? (input.superStatuses || input.super_statuses)
+      : null;
     if (!sup && !claude && agyAccounts.readonly && !agyAccounts.slots.length) return null;
     return {
-      current: true, super: sup, active, tone, ctxStale, quotaStale, claude, agyAccounts,
+      current: true, super: sup, superProfiles, superStatuses, active, tone, ctxStale, quotaStale, claude, agyAccounts,
       tooltip: `${ctxStale || quotaStale ? "部分读数超过 15 分钟未更新\n" : ""}点击查看 Super 上下文、账号额度与 AGY Switch`,
     };
   }
@@ -2379,7 +2483,19 @@
     }
     tip.push("点击查看额度与 AGY 账号");
 
-    return { agy, claude, cache, agyAccounts, super: superInfo, active, tone, stale, tooltip: tip.join("\n") };
+    return {
+      agy,
+      claude,
+      cache,
+      agyAccounts,
+      super: superInfo,
+      superProfiles: bundle.superProfiles,
+      superStatuses: bundle.superStatuses,
+      active,
+      tone,
+      stale,
+      tooltip: tip.join("\n"),
+    };
   }
 
   function pairHTML(prefix, a, b, cls) {
@@ -2400,9 +2516,14 @@
     if (sup?.disabled) parts.push('<span class="sv-agy-item">已禁用新启动</span>');
     const label = { agy: "AGY", claude: "Claude", codex: "Codex" }[kind];
     if (label) {
+      const multiCount = Array.isArray(view.superProfiles) ? view.superProfiles.length : 0;
       const slot = kind === "agy" ? active?.slot : "";
-      const slotPart = slot ? `<span class="sv-agy-slot">(${escapeHTML(slot)})</span>` : "";
+      const namePart = multiCount > 1 && sup?.name ? `(${escapeHTML(sup.name)})` : "";
+      const slotPart = slot ? `<span class="sv-agy-slot">(${escapeHTML(slot)})</span>` : (namePart ? `<span class="sv-agy-slot">${namePart}</span>` : "");
       const profileSegs = [`<span class="sv-agy-item sv-agy-head sv-agy-head-${kind}">${label}${slotPart}</span>`];
+      if (multiCount > 1) {
+        profileSegs.push(`<span class="sv-agy-item sv-agy-multi" title="共配置 ${multiCount} 个 Super">+${multiCount - 1}</span>`);
+      }
       if (sup.shortModel && !(kind === "agy" && active)) {
         profileSegs.push(`<span class="sv-agy-item sv-agy-model">${escapeHTML(sup.shortModel)}</span>`);
       }
@@ -2538,6 +2659,36 @@
     return `<span class="sv-qp-pair">${popoverMetricHTML("5h", a, stale)}${popoverMetricHTML(weekLabel, b, stale)}</span>`;
   }
 
+  function multiSuperSectionHTML(view) {
+    const profiles = Array.isArray(view?.superProfiles) ? view.superProfiles : [];
+    if (profiles.length <= 1) return "";
+    const statuses = view?.superStatuses && typeof view.superStatuses === "object" ? view.superStatuses : {};
+    const rows = profiles.map((p) => {
+      const name = String(p?.name ?? "").trim();
+      if (!name) return "";
+      const kind = normalizeSuperKind(p.kind);
+      const kindLabel = SUPER_KIND_LABELS[kind] || kind || "--";
+      const model = shortSuperModel(p.model, kind);
+      const effort = normalizeSuperEffort(p.effort);
+      const meta = [model, effort].filter(Boolean).join(" · ");
+      const defBadge = p.default ? '<span class="sv-qp-badge is-soft">默认</span>' : '<span class="sv-qp-badge">隔离</span>';
+      const st = statuses[name];
+      let ctxText = "";
+      if (st && typeof st.ctx_pct === "number" && Number.isFinite(st.ctx_pct)) {
+        ctxText = `<span class="sv-qp-time">ctx ${Math.round(st.ctx_pct)}%</span>`;
+      }
+      return `<div class="sv-qp-row sv-qp-super-row" data-super-name="${escapeHTML(name)}">` +
+        `<span class="sv-qp-label"><strong class="sv-qp-super-name">${escapeHTML(name)}</strong>${defBadge}</span>` +
+        `<span class="sv-qp-super-meta"><span class="sv-qp-super-kind" data-kind="${escapeHTML(kind)}">${escapeHTML(kindLabel)}</span>${meta ? `<span class="sv-qp-dim">${escapeHTML(meta)}</span>` : ""}${ctxText}</span>` +
+      `</div>`;
+    }).filter(Boolean).join("");
+    if (!rows) return "";
+    return `<section class="sv-qp-sec" data-section="multi-super">` +
+      `<div class="sv-qp-head"><span class="sv-qp-title">多 Super 实例</span><span class="sv-qp-time">${profiles.length} 个</span></div>` +
+      rows +
+    `</section>`;
+  }
+
   function currentSuperPopoverHTML(view) {
     const { super: sup, active, ctxStale, claude } = view;
     const kind = sup?.kind;
@@ -2550,17 +2701,18 @@
     const contextWindow = kind === "codex"
       ? `<div class="sv-qp-row"><span class="sv-qp-label">窗口</span><span class="sv-qp-ctx">${escapeHTML(active?.ctxWindow || "--")}</span></div>` : "";
     const current = kind ? `<section class="sv-qp-sec" data-section="current-super" data-kind="${kind}">` +
-      `<div class="sv-qp-head"><span class="sv-qp-title">当前 ${label}</span></div>` +
+      `<div class="sv-qp-head"><span class="sv-qp-title">当前 ${label}${sup?.name ? ` (${escapeHTML(sup.name)})` : ""}</span></div>` +
       `<div class="sv-qp-row"><span class="sv-qp-label">上下文 ${quotaReadingTime(active?.updatedFull, ctxStale)}</span>${ctxReading}</div>` +
       contextWindow + "</section>" : "";
 
+    const multiSuper = multiSuperSectionHTML(view);
     const codexQuota = `<section class="sv-qp-sec" data-section="codex">` +
       `<div class="sv-qp-head"><span class="sv-qp-title">Codex 额度</span>${kind === "codex" ? '<span class="sv-qp-time">终端状态栏</span>' : ""}</div>` +
       `<div class="sv-qp-row"><span class="sv-qp-label">订阅池</span>${accountQuotaPairHTML(kind === "codex" ? active?.q5h : null, kind === "codex" ? active?.qWeek : null, false)}</div></section>`;
     const claudeQuota = `<section class="sv-qp-sec" data-section="claude">` +
       `<div class="sv-qp-head"><span class="sv-qp-title">个人 Claude Code</span>${quotaReadingTime(claude?.updatedFull, claude?.stale)}</div>` +
       `<div class="sv-qp-row"><span class="sv-qp-label">订阅池</span>${accountQuotaPairHTML(claude?.q5h, claude?.q7d, claude?.stale, "7d")}</div></section>`;
-    return current + codexQuota + claudeQuota + agyAccountsSectionHTML(view.agyAccounts);
+    return current + multiSuper + codexQuota + claudeQuota + agyAccountsSectionHTML(view.agyAccounts);
   }
 
   function quotaPopoverHTML(view) {
@@ -2615,6 +2767,8 @@
       "</section>"
     );
 
+    const multiSection = multiSuperSectionHTML(view);
+    if (multiSection) sections.push(multiSection);
     sections.push(agySlotSectionHTML(view));
     return sections.join("");
   }
@@ -2729,10 +2883,14 @@
   function threadSearchHaystack(thread) {
     if (!thread || typeof thread !== "object") return "";
     const rt = thread.runtime && typeof thread.runtime === "object" ? thread.runtime : null;
+    const supInfo = resolveThreadSuperInfo(thread);
     const rawPreview = typeof thread.preview === "string" ? thread.preview : "";
     const parts = [
       thread.title,
       thread.id,
+      thread.super,
+      supInfo?.name,
+      supInfo?.kind,
       rt?.cwd,
       rt?.machine,
       thread.source,
@@ -6134,6 +6292,15 @@
       if (th.source) idTag.title = `来源：${th.source}`;
       meta.appendChild(idTag);
     }
+    const supInfo = resolveThreadSuperInfo(th);
+    if (supInfo) {
+      const supTag = el("span", "sv-card-super", supInfo.label);
+      if (supInfo.kind) supTag.dataset.kind = supInfo.kind;
+      if (supInfo.isolated) supTag.dataset.isolated = "true";
+      if (supInfo.explicit) supTag.dataset.explicit = "true";
+      supTag.title = supInfo.title;
+      meta.appendChild(supTag);
+    }
     const rt = runtimeView(th.runtime);
     if (rt?.exec && th.runtime?.workers?.length > 1) {
       meta.appendChild(el("span", "sv-card-dir", rt.exec));
@@ -6170,14 +6337,19 @@
     return card;
   }
 
+  function cardSuperKey(t) {
+    const info = resolveThreadSuperInfo(t);
+    return info ? [info.name, info.kind, info.explicit, info.isolated] : null;
+  }
+
   function cardSignature(t) {
-    return JSON.stringify([t.id, t.title, isWorking(t), isDone(t), t.source, threadPreviewText(t), t.updated_at, pendingReplyCount(t), failedReplyCount(t), Boolean(latestDraft(t)), t.runtime || null, isPinned(t), unreadCount(t)]);
+    return JSON.stringify([t.id, t.title, isWorking(t), isDone(t), t.source, threadPreviewText(t), t.updated_at, pendingReplyCount(t), failedReplyCount(t), Boolean(latestDraft(t)), t.runtime || null, isPinned(t), unreadCount(t), cardSuperKey(t)]);
   }
 
   function listSignature(threads, extra) {
     return JSON.stringify({
       extra,
-      items: threads.map((t) => [t.id, t.title, isWorking(t), isDone(t), t.source, threadPreviewText(t), t.updated_at, pendingReplyCount(t), failedReplyCount(t), Boolean(latestDraft(t)), t.runtime || null, isPinned(t), unreadCount(t)]),
+      items: threads.map((t) => [t.id, t.title, isWorking(t), isDone(t), t.source, threadPreviewText(t), t.updated_at, pendingReplyCount(t), failedReplyCount(t), Boolean(latestDraft(t)), t.runtime || null, isPinned(t), unreadCount(t), cardSuperKey(t)]),
     });
   }
 
@@ -8601,6 +8773,10 @@
     confirmDiscardReportEdits,
     cancelActiveReportEditor,
     closeActiveReportDrawer,
+    setSuperDirectory,
+    getSuperDirectory,
+    superDirectorySignature,
+    resolveThreadSuperInfo,
     createThreadCard,
     createMessageNode,
     renderStream,

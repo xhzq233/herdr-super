@@ -48,6 +48,8 @@ type superThreadSummaryView struct {
 	UpdatedAt     string              `json:"updated_at"`
 	Pinned        bool                `json:"pinned,omitempty"`
 	ReadMsgID     string              `json:"read_msg_id,omitempty"`
+	Super         string              `json:"super,omitempty"`
+	SuperExplicit bool                `json:"super_explicit,omitempty"`
 	Runtime       *superRuntime       `json:"runtime,omitempty"`
 	MsgCount      int                 `json:"msg_count"`
 	TotalMsgCount int                 `json:"total_msg_count,omitempty"`
@@ -131,6 +133,7 @@ type superStoreCacheEntry struct {
 	updatedAt          string
 	sortedThreads      []superThread
 	runtimes           map[string]*superRuntime
+	threadSupers       map[string]string
 	counts             superCounts
 	hasPendingDelivery bool
 }
@@ -180,10 +183,14 @@ func buildSuperStoreCacheEntry(store superStore, info os.FileInfo) *superStoreCa
 	sorted := sortSuperThreadsForDisplay(store.Threads)
 	counts := computeSuperCounts(sorted)
 	runtimes := make(map[string]*superRuntime, len(store.Threads))
+	threadSupers := make(map[string]string)
 	hasPending := false
 	for _, th := range store.Threads {
 		if rt := superRuntimeFromMeta(th.Meta); rt != nil {
 			runtimes[th.ID] = rt
+		}
+		if sup := superThreadSuperFromMeta(th.Meta); sup != "" {
+			threadSupers[th.ID] = sup
 		}
 		if len(th.PendingMsgs) > 0 || th.PendingCount > 0 {
 			hasPending = true
@@ -194,6 +201,7 @@ func buildSuperStoreCacheEntry(store superStore, info os.FileInfo) *superStoreCa
 		updatedAt:          storeRevisionTimestamp(store, info),
 		sortedThreads:      sorted,
 		runtimes:           runtimes,
+		threadSupers:       threadSupers,
 		counts:             counts,
 		hasPendingDelivery: hasPending,
 	}
@@ -214,6 +222,7 @@ func emptySuperStoreCacheEntry() *superStoreCacheEntry {
 		store:         superStore{Version: superStoreVersion, NextID: 1, Threads: []superThread{}},
 		sortedThreads: []superThread{},
 		runtimes:      map[string]*superRuntime{},
+		threadSupers:  map[string]string{},
 	}
 }
 
@@ -488,10 +497,42 @@ func publicSuperThreadSummaries(threads []superThread, now time.Time) []superThr
 	return out
 }
 
+func applySuperOwnershipSummary(view *superThreadSummaryView, routing superRoutingState, threadID, metaSuper string) {
+	superName, explicit := resolveThreadSuperFromState(routing, threadID, metaSuper)
+	if routing.MultiSuper || explicit {
+		view.Super = superName
+		view.SuperExplicit = explicit
+	}
+}
+
+func applySuperOwnershipView(view *superThreadView, routing superRoutingState, threadID, metaSuper string) {
+	superName, explicit := resolveThreadSuperFromState(routing, threadID, metaSuper)
+	if routing.MultiSuper || explicit {
+		view.Super = superName
+		view.SuperExplicit = explicit
+	}
+}
+
+func publicSuperThreadSummaryWithRouting(th superThread, routing superRoutingState, now time.Time) superThreadSummaryView {
+	view := publicSuperThreadSummary(th, now)
+	applySuperOwnershipSummary(&view, routing, th.ID, superThreadSuperFromMeta(th.Meta))
+	return view
+}
+
 func publicSuperThreadSummariesWithRuntimes(threads []superThread, runtimes map[string]*superRuntime, now time.Time) []superThreadSummaryView {
 	out := make([]superThreadSummaryView, len(threads))
 	for i, th := range threads {
 		out[i] = publicSuperThreadSummaryWithRuntime(th, runtimes[th.ID], now)
+	}
+	return out
+}
+
+func publicSuperThreadSummariesWithRouting(threads []superThread, runtimes map[string]*superRuntime, threadSupers map[string]string, routing superRoutingState, now time.Time) []superThreadSummaryView {
+	out := make([]superThreadSummaryView, len(threads))
+	for i, th := range threads {
+		view := publicSuperThreadSummaryWithRuntime(th, runtimes[th.ID], now)
+		applySuperOwnershipSummary(&view, routing, th.ID, threadSupers[th.ID])
+		out[i] = view
 	}
 	return out
 }
@@ -829,11 +870,14 @@ func serveSuperThreadDetail(w http.ResponseWriter, r *http.Request, cfg Config, 
 	if msgEntry.hasPendingUndelivered {
 		staleBucket = strconv.FormatInt(time.Now().Unix()/60, 10)
 	}
+	superJSONKey, superSessionKey := superProfileStatKeys(cfg)
 	fastETag := hashSuperETag(
 		"detail",
 		storeEntry.statKeyStr,
 		target.ID,
 		msgEntry.statKeyStr,
+		superJSONKey,
+		superSessionKey,
 		strconv.Itoa(limit),
 		strconv.Itoa(offset),
 		before,
@@ -843,6 +887,7 @@ func serveSuperThreadDetail(w http.ResponseWriter, r *http.Request, cfg Config, 
 
 	writeSuperJSONWithFastETag(w, r, fastETag, func() (any, error) {
 		now := time.Now()
+		routing := readSuperRoutingState(cfg)
 		sliced := publicSuperMessages(visibleRaw[start:end], now)
 		if len(sliced) == 0 {
 			sliced = []superMessage{}
@@ -868,6 +913,7 @@ func serveSuperThreadDetail(w http.ResponseWriter, r *http.Request, cfg Config, 
 			ReadMsgID: target.ReadMsgID,
 			Runtime:   storeEntry.runtimes[target.ID],
 		}
+		applySuperOwnershipView(&view, routing, target.ID, storeEntry.threadSupers[target.ID])
 
 		nextBefore := ""
 		if start > 0 && len(sliced) > 0 {
@@ -887,6 +933,13 @@ func serveSuperThreadDetail(w http.ResponseWriter, r *http.Request, cfg Config, 
 			"unread_count":    unreadCount,
 			"first_unread_id": firstUnreadID,
 			"latest_msg_id":   superThreadLatestMsgID(visibleRaw),
+		}
+		if routing.MultiSuper {
+			resp["super_profiles"] = routing.Profiles
+			resp["default_super"] = routing.DefaultSuper
+			if len(routing.Routes) > 0 {
+				resp["super_routes"] = routing.Routes
+			}
 		}
 		if useAfter {
 			resp["incremental"] = incremental

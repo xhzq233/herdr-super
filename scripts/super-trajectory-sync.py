@@ -352,6 +352,16 @@ def set_route_from_output(turn, chunks):
             turn["use"] = receipt
 
 
+def _is_claude_ignored_record(rec):
+    return bool(
+        rec.get("isSidechain")
+        or rec.get("isMeta")
+        or rec.get("agentId")
+        or rec.get("isCompactSummary")
+        or rec.get("isVisibleInTranscriptOnly")
+    )
+
+
 def transcript_records(path, anchor="", *, cutoff=None, claude_stop_ts=None):
     """Read the hook snapshot, allowing a timestamped Claude final to flush late."""
     limit = int(anchor.split(":")[1]) if re.fullmatch(r"sz:\d+(?::[^:]+)?", anchor) else None
@@ -369,7 +379,7 @@ def transcript_records(path, anchor="", *, cutoff=None, claude_stop_ts=None):
                     continue
                 if isinstance(rec, dict):
                     if claude_stop_ts and limit is not None and f.tell() > limit:
-                        if rec.get("isSidechain") or rec.get("isMeta") or rec.get("agentId"):
+                        if _is_claude_ignored_record(rec):
                             continue
                         if rec.get("type") == "user":
                             break
@@ -485,9 +495,17 @@ def parse_claude_super_turn(transcript_path, fallback_text="", *, anchor="", cut
 
     for rec in transcript_records(transcript_path, anchor, cutoff=cutoff,
                                   claude_stop_ts=stop_ts if expected else None):
-        if rec.get("isSidechain") or rec.get("isMeta") or rec.get("agentId"):
+        if _is_claude_ignored_record(rec):
             continue
         rtype = rec.get("type")
+        if rtype == "system" and rec.get("subtype") == "compact_boundary":
+            meta = rec.get("compactMetadata")
+            if isinstance(meta, dict) and meta.get("trigger") == "manual":
+                matching_turn = capture_match()
+                turn = new_turn()
+                assistant_texts = []
+                route_calls.clear()
+            continue
         msg = rec.get("message")
         content = msg.get("content") if isinstance(msg, dict) else rec.get("content")
         blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
@@ -900,6 +918,10 @@ class Syncer(PanelWriter):
         self.full_wait = {}       # (会话, 行号) -> 开始等 transcript_full 的时间
         self.attempts = {}        # 去重键 -> 写入失败次数
         self.deliver_wait = (None, 0.0)  # (上次等待原因, 上次打日志时间)
+        self.deliver_wait_by_target = {} # super_name -> (上次等待原因, 上次打日志时间)
+        self._super_trackers = {}        # super_name -> {current, pid, pid_token, pid_start, confirmed_at, idle_reason}
+        self._cfg_cache_key = None
+        self._cfg_cache_val = None
         self._board_cache_key = None     # (path, st_mtime_ns, st_size, st_ino)
         self._board_cache_threads = []
         self.dirty = False
@@ -940,24 +962,112 @@ class Syncer(PanelWriter):
             return os.path.join(os.path.dirname(sp), "super-events")
         return DEFAULT_SUPER_EVENTS_DIR
 
-    def _prompt_lock_path(self):
+    def _super_home(self):
+        bp = os.path.abspath(self._board_path())
+        parent = os.path.dirname(bp)
+        if os.path.basename(parent) == "state":
+            return os.path.dirname(parent)
+        return super_config.get_super_home()
+
+    def _load_cfg(self):
+        home = self._super_home()
+        cfg_path = os.path.join(home, "super.json")
+        try:
+            st = os.stat(cfg_path)
+            key = (cfg_path, st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            key = (cfg_path, None)
+        if key == self._cfg_cache_key and self._cfg_cache_val is not None:
+            return self._cfg_cache_val
+        cfg = super_config.load_config(home)
+        self._cfg_cache_key = key
+        self._cfg_cache_val = cfg
+        return cfg
+
+    def _super_names(self):
+        cfg = self._load_cfg()
+        names = list(super_config.all_super_names(cfg))
+        if SUPER_AGENT_NAME and SUPER_AGENT_NAME not in names:
+            names.insert(0, SUPER_AGENT_NAME)
+        return tuple(names)
+
+    def _prompt_lock_path(self, super_name=None):
+        cfg = self._load_cfg()
+        is_primary = super_config._is_primary_super(super_name, super_home=self._super_home(), cfg=cfg)
         if self._prompt_lock:
-            return self._prompt_lock
-        env_lock = os.environ.get("SUPER_PROMPT_LOCK") or os.environ.get("PANEL_PROMPT_LOCK_FILE")
-        if env_lock:
-            return env_lock
-        sp = os.path.abspath(self.state_path)
-        if sp != os.path.abspath(DEFAULT_STATE):
-            return os.path.join(os.path.dirname(sp), "super-prompt.lock")
-        return DEFAULT_PROMPT_LOCK
+            base = self._prompt_lock
+        else:
+            env_lock = os.environ.get("SUPER_PROMPT_LOCK") or os.environ.get("PANEL_PROMPT_LOCK_FILE")
+            if env_lock:
+                base = env_lock
+            else:
+                sp = os.path.abspath(self.state_path)
+                if sp != os.path.abspath(DEFAULT_STATE):
+                    base = os.path.join(os.path.dirname(sp), "super-prompt.lock")
+                else:
+                    base = DEFAULT_PROMPT_LOCK
+        if is_primary:
+            return base
+        return super_config._suffixed_path(base, str(super_name).strip())
 
     # ---- 找 super 的会话
 
-    def _idle(self, reason):
-        if reason != self.idle_reason:
+    def _idle(self, reason, super_name=None):
+        if super_name is None or super_name == SUPER_AGENT_NAME:
+            if reason != self.idle_reason:
+                self.log(f"等待：{reason}")
+                self.idle_reason = reason
+            self.current = None
+            return
+        tr = self._super_trackers.setdefault(super_name, {})
+        if reason != tr.get("idle_reason"):
             self.log(f"等待：{reason}")
-            self.idle_reason = reason
-        self.current = None
+            tr["idle_reason"] = reason
+        tr["current"] = None
+
+    @staticmethod
+    def _read_super_session_for(team_mod, super_name):
+        fn = getattr(team_mod, "read_super_session_info", None)
+        if not callable(fn):
+            return {}
+        try:
+            return fn(super_name=super_name) or {}
+        except TypeError:
+            return fn() or {}
+
+    @staticmethod
+    def _capture_super_session_for(team_mod, pane, *, kind, via, super_name):
+        fn = getattr(team_mod, "capture_super_session", None)
+        if not callable(fn):
+            return None
+        try:
+            return fn(pane, kind=kind, via=via, super_name=super_name)
+        except TypeError:
+            return fn(pane, kind=kind, via=via)
+
+    def _lookup_agent(self, t, sname, agent):
+        if not agent:
+            return None, f"没有名为 {sname} 的 pane"
+        if agent.get("agent") == "claude":
+            return None, f"{sname} 运行在 claude，改由 Claude Stop Hook 同步"
+        if agent.get("agent") == "codex":
+            pane = agent.get("pane_id")
+            if pane and not self.dry_run:
+                info = self._read_super_session_for(t, sname)
+                if info.get("kind") != "codex" or info.get("pane_id") != pane:
+                    self._capture_super_session_for(t, pane, kind="codex", via="sync", super_name=sname)
+            return None, f"{sname} 运行在 codex，由项目 Stop Hook 同步"
+        if agent.get("agent") != "agy":
+            return None, f"{sname} 不是 agy（{agent.get('agent') or '未知'}），不跟踪"
+        proc = t._find_pane_agent_proc(agent.get("pane_id"), "agy")
+        pid = (proc or {}).get("pid")
+        if not pid:
+            return None, f"{sname} pane 里没有 agy 进程"
+        cid = t._agy_session_from_pid(pid) or t._session_id_from_argv(
+            proc.get("argv"), ("--conversation", "--resume", "-r"))
+        if not cid:
+            return None, f"{sname} 的 agy 还没打开会话"
+        return (int(pid), cid.lower()), ""
 
     def _lookup(self):
         t = self.team()
@@ -966,28 +1076,7 @@ class Syncer(PanelWriter):
             agent = t.live_agents().get(SUPER_AGENT_NAME)
         except (herdr_error, OSError, ValueError, KeyError, TypeError) as e:
             return None, f"herdr 暂时不可用（{e}）"
-        if not agent:
-            return None, f"没有名为 {SUPER_AGENT_NAME} 的 pane"
-        if agent.get("agent") == "claude":
-            return None, f"{SUPER_AGENT_NAME} 运行在 claude，改由 Claude Stop Hook 同步"
-        if agent.get("agent") == "codex":
-            pane = agent.get("pane_id")
-            if pane and not self.dry_run:
-                info = t.read_super_session_info() or {}
-                if info.get("kind") != "codex" or info.get("pane_id") != pane:
-                    t.capture_super_session(pane, kind="codex", via="sync")
-            return None, f"{SUPER_AGENT_NAME} 运行在 codex，由项目 Stop Hook 同步"
-        if agent.get("agent") != "agy":
-            return None, f"{SUPER_AGENT_NAME} 不是 agy（{agent.get('agent') or '未知'}），不跟踪"
-        proc = t._find_pane_agent_proc(agent.get("pane_id"), "agy")
-        pid = (proc or {}).get("pid")
-        if not pid:
-            return None, f"{SUPER_AGENT_NAME} pane 里没有 agy 进程"
-        cid = t._agy_session_from_pid(pid) or t._session_id_from_argv(
-            proc.get("argv"), ("--conversation", "--resume", "-r"))
-        if not cid:
-            return None, f"{SUPER_AGENT_NAME} 的 agy 还没打开会话"
-        return (int(pid), cid.lower()), ""
+        return self._lookup_agent(t, SUPER_AGENT_NAME, agent)
 
     def discover(self, now):
         """返回 (会话 ID, agy 进程启动时间)，找不到返回 None。"""
@@ -1016,6 +1105,67 @@ class Syncer(PanelWriter):
         self.next_lookup = 0.0
         self.idle_reason = None
         return cid, self.pid_start
+
+    def _discover_all(self, now):
+        """发现全部已配置 Super 的活跃 AGY 会话，同时自动捕获所有 Codex Super 的会话。"""
+        if self.fixed:
+            return [(SUPER_AGENT_NAME, self.fixed, None)]
+        names = self._super_names()
+        if len(names) == 1 and names[0] == SUPER_AGENT_NAME:
+            found = self.discover(now)
+            return [(SUPER_AGENT_NAME, found[0], found[1])] if found else []
+
+        results = []
+        need_lookup = []
+        t = self.team()
+        for sname in names:
+            tr = self._super_trackers.setdefault(sname, {
+                "current": None, "pid": None, "pid_token": None, "pid_start": None,
+                "confirmed_at": 0.0, "next_lookup": 0.0, "idle_reason": None,
+            })
+            pid = tr.get("pid")
+            cur_token = _proc_identity(pid) if pid else None
+            alive = bool(pid) and cur_token is not None and cur_token == tr.get("pid_token")
+            if alive and now - float(tr.get("confirmed_at") or 0.0) < CONFIRM_SEC:
+                cid = t._agy_session_from_pid(pid)
+                if cid:
+                    results.append((sname, cid.lower(), tr.get("pid_start")))
+                    continue
+            if now >= float(tr.get("next_lookup") or 0.0):
+                need_lookup.append(sname)
+
+        if not need_lookup:
+            return results
+
+        herdr_error = getattr(t, "HerdrError", RuntimeError)
+        try:
+            agents = t.live_agents()
+        except (herdr_error, OSError, ValueError, KeyError, TypeError) as e:
+            why = f"herdr 暂时不可用（{e}）"
+            for sname in need_lookup:
+                tr = self._super_trackers[sname]
+                tr["pid"] = tr["pid_token"] = tr["pid_start"] = None
+                tr["next_lookup"] = now + RETRY_SEC
+                self._idle(why, super_name=sname)
+            return results
+
+        for sname in need_lookup:
+            tr = self._super_trackers[sname]
+            found, why = self._lookup_agent(t, sname, agents.get(sname))
+            if not found:
+                tr["pid"] = tr["pid_token"] = tr["pid_start"] = None
+                tr["next_lookup"] = now + RETRY_SEC
+                self._idle(why, super_name=sname)
+                continue
+            pid, cid = found
+            token = _proc_identity(pid)
+            if pid != tr.get("pid") or token != tr.get("pid_token"):
+                tr["pid"], tr["pid_token"], tr["pid_start"] = pid, token, _proc_start(pid)
+            tr["confirmed_at"] = now
+            tr["next_lookup"] = 0.0
+            tr["idle_reason"] = None
+            results.append((sname, cid, tr.get("pid_start")))
+        return results
 
     def _start(self, cid, proc_start):
         """为没记录过的 Super 会话定起点。"""
@@ -1047,18 +1197,25 @@ class Syncer(PanelWriter):
 
     def _tick_super(self, now):
         posted = 0
-        found = self.discover(now)
-        if found:
-            cid, proc_start = found
+        seen_cids = set()
+        for sname, cid, proc_start in self._discover_all(now):
+            if cid in seen_cids:
+                continue
+            seen_cids.add(cid)
             conv = self.state["conversations"].get(cid)
+            tr = self._super_trackers.get(sname)
+            prev_cur = self.current if sname == SUPER_AGENT_NAME and tr is None else (tr or {}).get("current")
             if conv is None:
                 conv = self._start(cid, proc_start)
-            elif cid != self.current:
+            elif cid != prev_cur:
                 self.log(f"继续跟踪 {cid}：从上次的位置（第 {conv['lines']} 行之后）接着读")
             if "turn" not in conv:
                 self._rebuild(cid, conv)
             self.first_found = False
-            self.current = cid
+            if sname == SUPER_AGENT_NAME:
+                self.current = cid
+            if tr is not None:
+                tr["current"] = cid
             conv["touched"] = now
             posted += self._read(cid, conv, now)
         posted += self._tick_claude_super(now)
@@ -1211,14 +1368,15 @@ class Syncer(PanelWriter):
                 if ev_ts > 0 and self.stop_failure_settle_sec > 0 and (now - ev_ts) < self.stop_failure_settle_sec:
                     continue
                 tpath = self._resolve_claude_transcript(ev)
+                ev_super = str(ev.get("super_name") or "").strip() or SUPER_AGENT_NAME
                 if self._is_claude_agent_still_working(
-                    agent_name=SUPER_AGENT_NAME,
+                    agent_name=ev_super,
                     pane_id=pane_id,
                     transcript_path=tpath,
                     ev_ts=ev_ts,
                     anchor=anchor,
                 ):
-                    self.log(f"忽略非终态 Claude Super StopFailure 事件 {fn}：{SUPER_AGENT_NAME} 仍在运行或持续产出")
+                    self.log(f"忽略非终态 Claude Super StopFailure 事件 {fn}：{ev_super} 仍在运行或持续产出")
                     if not self.dry_run:
                         self._unlink_quiet(fpath)
                     continue
@@ -1990,26 +2148,48 @@ class Syncer(PanelWriter):
         )
         return OK
 
-    # ---- Stage 3：非阻塞投递 Super（FIFO 队列）
+    # ---- Stage 3：非阻塞投递 Super（按目标 Super 独立 FIFO，互不阻塞）
 
-    def _super_status(self):
+    def _target_super_for_thread(self, tid):
+        cfg = self._load_cfg()
+        card_id = thread_store.split_target(tid)[0]
+        th = None
+        for cand in self._read_board_threads():
+            if cand.get("id") == card_id or cand.get("id") == tid:
+                th = cand
+                break
+        owner, src = super_config.resolve_thread_super_with_source(th, thread_id=card_id, cfg=cfg)
+        if src == "default" and SUPER_AGENT_NAME != str(CFG.get("super_agent_name") or "super"):
+            return SUPER_AGENT_NAME
+        return owner
+
+    def _super_status(self, target=None):
+        eff = str(target or "").strip() or SUPER_AGENT_NAME
         t = self.team()
         fn = getattr(t, "_agent_status", None)
         if callable(fn):
-            return fn(SUPER_AGENT_NAME)
+            return fn(eff)
         herdr_error = getattr(t, "HerdrError", RuntimeError)
         try:
-            a = t.live_agents().get(SUPER_AGENT_NAME)
+            a = t.live_agents().get(eff)
             return a.get("agent_status") if isinstance(a, dict) else None
         except (herdr_error, OSError, ValueError, KeyError, TypeError):
             return None
 
-    def _log_deliver_wait(self, reason, now):
-        prev_reason, prev_ts = self.deliver_wait
+    def _log_deliver_wait(self, reason, now, target=None, count=None):
+        eff = str(target or "").strip() or SUPER_AGENT_NAME
+        prev_reason, prev_ts = self.deliver_wait_by_target.get(eff, (None, 0.0))
         if reason != prev_reason or now - prev_ts >= DELIVER_LOG_INTERVAL:
-            n = len(self.state.get("pending_deliveries") or [])
-            self.log(f"待投递给 {SUPER_AGENT_NAME}（队列 {n} 条）：{reason}")
-            self.deliver_wait = (reason, now)
+            n = len(self.state.get("pending_deliveries") or []) if count is None else count
+            self.log(f"待投递给 {eff}（队列 {n} 条）：{reason}")
+            self.deliver_wait_by_target[eff] = (reason, now)
+            if eff == SUPER_AGENT_NAME:
+                self.deliver_wait = (reason, now)
+
+    def _clear_deliver_wait(self, target):
+        self.deliver_wait_by_target.pop(target, None)
+        if target == SUPER_AGENT_NAME:
+            self.deliver_wait = (None, 0.0)
 
     def _delivery_context(self, tid, name=""):
         bp = self._board_path()
@@ -2027,39 +2207,23 @@ class Syncer(PanelWriter):
         except (OSError, ValueError):
             return name, ""
 
-    def _tick_deliveries(self, now):
-        queue = self.state.setdefault("pending_deliveries", [])
-        # Retire pre-upgrade AGY progress already waiting for Super to go idle.
-        keep = [item for item in queue if not (item.get("kind") == "partial"
-                and str(item.get("key", "")).startswith("w:agy-headless|"))]
-        if len(keep) != len(queue):
-            queue[:] = keep
-            self.dirty = True
-        if not queue:
-            self.deliver_wait = (None, 0.0)
-            return 0
-        # 清理超龄积压消息
-        while queue and now - float(queue[0].get("created_at") or now) > MAX_AGE_SEC:
-            old = queue.pop(0)
-            self.log(f"warning: {old.get('tid')} 待投递汇报已超过 {MAX_AGE_SEC // 3600} 小时，放弃")
-            self.dirty = True
-        if not queue:
-            self.deliver_wait = (None, 0.0)
-            return 0
-        item = queue[0]
+    def _deliver_one(self, item, target_super, target_count, now, cfg):
+        """Attempt non-blocking delivery of one head item to `target_super`.
+
+        Returns `"sent"`, `"drop"`, or `"keep"`.
+        """
         tid = item["tid"]
         message = f"{tid}/{item['msg_id']}" if item.get("msg_id") else tid
         kind = item.get("kind") or "auto"
         tag_kind = WORKER_KIND_TAGS.get(kind, "汇报")
         if self.dry_run:
-            self.log(f"[dry-run] 会通知 {SUPER_AGENT_NAME}：【{tid}·{tag_kind}】（{len(item.get('body_short') or '')} 字）")
-            queue.pop(0)
-            return 1
-        st = self._super_status()
+            self.log(f"[dry-run] 会通知 {target_super}：【{tid}·{tag_kind}】（{len(item.get('body_short') or '')} 字）")
+            return "sent"
+        st = self._super_status(target_super)
         if st not in ("idle", "done"):
-            self._log_deliver_wait(f"{SUPER_AGENT_NAME} 当前为 {st or 'offline'}", now)
-            return 0
-        lock_path = self._prompt_lock_path()
+            self._log_deliver_wait(f"{target_super} 当前为 {st or 'offline'}", now, target=target_super, count=target_count)
+            return "keep"
+        lock_path = self._prompt_lock_path(target_super)
         os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         acquired = False
@@ -2068,12 +2232,12 @@ class Syncer(PanelWriter):
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 acquired = True
             except BlockingIOError:
-                self._log_deliver_wait("super-prompt.lock 被占用", now)
-                return 0
-            st2 = self._super_status()
+                self._log_deliver_wait("super-prompt.lock 被占用", now, target=target_super, count=target_count)
+                return "keep"
+            st2 = self._super_status(target_super)
             if st2 not in ("idle", "done"):
-                self._log_deliver_wait(f"{SUPER_AGENT_NAME} 当前为 {st2 or 'offline'}", now)
-                return 0
+                self._log_deliver_wait(f"{target_super} 当前为 {st2 or 'offline'}", now, target=target_super, count=target_count)
+                return "keep"
             name = item.get("worker_name") or ""
             name, ctx_tag = self._delivery_context(tid, name)
             source = f"{tid}·{name}" if name else tid
@@ -2088,7 +2252,10 @@ class Syncer(PanelWriter):
             try:
                 if switched_env:
                     os.environ["SUPER_THREADS_FILE"] = bp
-                p.write_active_thread(tid, "auto-report")
+                try:
+                    p.write_active_thread(tid, "auto-report", super_name=target_super, cfg=cfg)
+                except TypeError:
+                    p.write_active_thread(tid, "auto-report")
             except OSError as e:
                 self.log(f"warning: 切换 active-thread 到 {tid} 失败（{e}）")
             finally:
@@ -2100,35 +2267,28 @@ class Syncer(PanelWriter):
             t = self.team()
             herdr_error = getattr(t, "HerdrError", RuntimeError)
             try:
-                t.herdr("agent", "prompt", SUPER_AGENT_NAME, payload,
+                t.herdr("agent", "prompt", target_super, payload,
                         "--wait", "--until", "working", "--timeout", str(DELIVER_CONFIRM_MS))
             except (herdr_error, OSError, ValueError, RuntimeError) as e:
                 code = getattr(e, "code", "")
                 if code == "agent_blocked":
-                    self._log_deliver_wait(f"{SUPER_AGENT_NAME} 当前为 blocked", now)
-                    return 0
+                    self._log_deliver_wait(f"{target_super} 当前为 blocked", now, target=target_super, count=target_count)
+                    return "keep"
                 if code in ("agent_prompt_stalled", "timeout"):
                     # The PTY may already have received the input. Leave the report
                     # on the board and avoid submitting it a second time.
-                    self.log(f"error: {message} 未确认 {SUPER_AGENT_NAME} 开始处理（{e}）；汇报留在看板，不自动重发")
-                    queue.pop(0)
-                    self.dirty = True
-                    self._save()
-                    return 0
+                    self.log(f"error: {message} 未确认 {target_super} 开始处理（{e}）；汇报留在看板，不自动重发")
+                    return "drop"
                 item["attempts"] = int(item.get("attempts") or 0) + 1
                 self.dirty = True
                 if item["attempts"] >= DELIVER_MAX_ATTEMPTS:
-                    queue.pop(0)
-                    self.log(f"error: 通知 {SUPER_AGENT_NAME}（{tid}·{tag_kind}）连续 {DELIVER_MAX_ATTEMPTS} 次失败（{e}），放弃")
-                else:
-                    self.log(f"error: 通知 {SUPER_AGENT_NAME}（{tid}·{tag_kind}）失败（第 {item['attempts']} 次：{e}），稍后重试")
-                return 0
-            queue.pop(0)
-            self.deliver_wait = (None, 0.0)
-            self.dirty = True
-            self._save()
-            self.log(f"已确认 {SUPER_AGENT_NAME} 开始处理：{message}（{tag_kind}，{len(payload)} 字）")
-            return 1
+                    self.log(f"error: 通知 {target_super}（{tid}·{tag_kind}）连续 {DELIVER_MAX_ATTEMPTS} 次失败（{e}），放弃")
+                    return "drop"
+                self.log(f"error: 通知 {target_super}（{tid}·{tag_kind}）失败（第 {item['attempts']} 次：{e}），稍后重试")
+                return "keep"
+            self._clear_deliver_wait(target_super)
+            self.log(f"已确认 {target_super} 开始处理：{message}（{tag_kind}，{len(payload)} 字）")
+            return "sent"
         finally:
             if acquired:
                 try:
@@ -2136,6 +2296,62 @@ class Syncer(PanelWriter):
                 except OSError:
                     pass
             os.close(fd)
+
+    def _tick_deliveries(self, now):
+        queue = self.state.setdefault("pending_deliveries", [])
+        # Retire pre-upgrade AGY progress already waiting for Super to go idle.
+        keep = [item for item in queue if not (item.get("kind") == "partial"
+                and str(item.get("key", "")).startswith("w:agy-headless|"))]
+        if len(keep) != len(queue):
+            queue[:] = keep
+            self.dirty = True
+        if not queue:
+            self.deliver_wait = (None, 0.0)
+            self.deliver_wait_by_target.clear()
+            return 0
+        # 清理超龄积压消息（全队列扫描，避免单目标阻塞导致过期项滞留）
+        fresh_queue = []
+        for item in queue:
+            if now - float(item.get("created_at") or now) > MAX_AGE_SEC:
+                self.log(f"warning: {item.get('tid')} 待投递汇报已超过 {MAX_AGE_SEC // 3600} 小时，放弃")
+                self.dirty = True
+            else:
+                fresh_queue.append(item)
+        if len(fresh_queue) != len(queue):
+            queue[:] = fresh_queue
+        if not queue:
+            self.deliver_wait = (None, 0.0)
+            self.deliver_wait_by_target.clear()
+            return 0
+
+        cfg = self._load_cfg()
+        # Per-target FIFO heads: one busy Super never blocks another Super's queue.
+        head_by_target = {}
+        count_by_target = {}
+        for idx, item in enumerate(queue):
+            target = self._target_super_for_thread(item["tid"])
+            count_by_target[target] = count_by_target.get(target, 0) + 1
+            if target not in head_by_target:
+                head_by_target[target] = idx
+
+        # Clear stale wait states for Supers with empty queues.
+        for stale_target in [t for t in self.deliver_wait_by_target if t not in head_by_target]:
+            self._clear_deliver_wait(stale_target)
+
+        delivered = 0
+        remove_indices = set()
+        for target, idx in head_by_target.items():
+            verdict = self._deliver_one(queue[idx], target, count_by_target[target], now, cfg)
+            if verdict == "sent":
+                remove_indices.add(idx)
+                delivered += 1
+            elif verdict == "drop":
+                remove_indices.add(idx)
+        if remove_indices:
+            queue[:] = [item for i, item in enumerate(queue) if i not in remove_indices]
+            self.dirty = True
+            self._save()
+        return delivered
 
     # ---- 去重与持久化
 

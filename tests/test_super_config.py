@@ -845,6 +845,55 @@ class TestSuperConfig(unittest.TestCase):
         self.assertEqual(res["super"]["model"], "provider/fast-model")
         self.assertEqual(res["super"]["effort"], "low")
 
+    def test_multi_super_config_routing_paths_and_mutators(self):
+        ws = os.path.join(self.tmp.name, "ws-multi")
+        os.makedirs(ws, exist_ok=True)
+        super_config.save_super_runtime_config("claude", "opus", "", super_home=ws)
+        super_config.save_super_runtime_config("codex", "gpt-6.3-astra", "medium", super_home=ws, super_name="super2")
+        cfg = super_config.save_default_super("super2", super_home=ws)
+
+        self.assertTrue(super_config.is_multi_super(cfg))
+        self.assertEqual(super_config.primary_super_name(cfg), "super")
+        self.assertEqual(super_config.default_super_name(cfg), "super2")
+        self.assertEqual(super_config.all_super_names(cfg), ("super", "super2"))
+        self.assertEqual(super_config.super_profile_config(cfg, "super")["kind"], "claude")
+        self.assertEqual(super_config.super_profile_config(cfg, "super2")["kind"], "codex")
+        self.assertEqual(super_config.super_profile_config(cfg, "super2")["model"], "gpt-6.3-astra")
+
+        # Precedence: thread meta.super > super_routes > default_super
+        cfg["super_routes"] = {"t002": "super"}
+        self.assertEqual(super_config.resolve_thread_super_with_source({"id": "t001", "meta": {"super": "super"}}, cfg=cfg), ("super", "thread"))
+        self.assertEqual(super_config.resolve_thread_super_with_source({"id": "t002", "meta": {}}, cfg=cfg), ("super", "route"))
+        self.assertEqual(super_config.resolve_thread_super_with_source({"id": "t003", "meta": {}}, cfg=cfg), ("super2", "default"))
+        # Invalid meta.super falls back to route/default instead of breaking
+        self.assertEqual(super_config.resolve_thread_super_with_source({"id": "t003", "meta": {"super": "../bad"}}, cfg=cfg), ("super2", "default"))
+
+        # Primary keeps legacy paths; secondary Supers are isolated per-name.
+        self.assertEqual(super_config.super_session_file(ws, super_name="super", cfg=cfg), os.path.join(ws, "state", "super-session.json"))
+        self.assertEqual(super_config.super_session_file(ws, super_name="super2", cfg=cfg), os.path.join(ws, "state", "super-sessions", "super2.json"))
+        self.assertEqual(super_config.active_thread_file(ws, super_name="super", cfg=cfg), os.path.join(ws, "state", "active-thread.json"))
+        self.assertEqual(super_config.active_thread_file(ws, super_name="super2", cfg=cfg), os.path.join(ws, "state", "active-thread-super2.json"))
+        self.assertEqual(super_config.prompt_lock_file(ws, super_name="super", cfg=cfg), os.path.join(ws, "jobs", "super-prompt.lock"))
+        self.assertEqual(super_config.prompt_lock_file(ws, super_name="super2", cfg=cfg), os.path.join(ws, "jobs", "super-prompt-super2.lock"))
+        self.assertEqual(super_config.deliver_lock_file(ws, super_name="super", cfg=cfg), os.path.join(ws, "state", "panel-deliver.lock"))
+        self.assertEqual(super_config.deliver_lock_file(ws, super_name="super2", cfg=cfg), os.path.join(ws, "state", "panel-deliver-super2.lock"))
+
+        hooks2 = super_config.prepare_claude_super_hooks(super_home=ws, engine_dir=REPO_ROOT, python_exe="/usr/bin/python3", super_name="super2")
+        self.assertEqual(hooks2, os.path.join(ws, "jobs", "claude-super-hooks-super2.json"))
+        with open(hooks2, encoding="utf-8") as fh:
+            cmd = json.load(fh)["hooks"]["Stop"][0]["hooks"][0]["command"]
+        self.assertIn("SUPER_AGENT_NAME=super2", cmd)
+
+        # Refuses removing current default_super; succeeds after switching default back to primary.
+        with self.assertRaises(ValueError):
+            super_config.remove_super_config("super2", super_home=ws)
+        super_config.save_default_super("super", super_home=ws)
+        after = super_config.remove_super_config("super2", super_home=ws)
+        self.assertEqual(super_config.default_super_name(after), "super")
+        self.assertFalse(super_config.is_multi_super(after))
+        with self.assertRaises(ValueError):
+            super_config.remove_super_config("super", super_home=ws)
+
 
 if __name__ == "__main__":
     unittest.main()

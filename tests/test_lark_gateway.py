@@ -1967,6 +1967,41 @@ class TestLarkGatewayE2E(unittest.TestCase):
         self.assertEqual(hist_tail[1]["scope"], "topic")
         self.assertEqual(hist_tail[1]["quote_id"], "")
 
+    def test_multi_super_default_and_thread_owner_routing(self) -> None:
+        ws_cfg = self.ws / "super.json"
+        ws_cfg.write_text(
+            json.dumps(
+                {
+                    "super_agent_name": "super",
+                    "default_super": "super2",
+                    "super": {"kind": "claude", "model": "opus", "effort": ""},
+                    "supers": {"super2": {"kind": "codex", "model": "gpt-6.3-astra", "effort": "medium"}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg = load_config({"super_dir": str(self.ws)}, environ={"SUPER_LARK_NO_DOTENV": "1"})
+        self.assertEqual(cfg["agent_name"], "super2")
+        self.assertIs(cfg["_agent_name_explicit"], False)
+
+        # Pin t001 explicitly to primary `super`.
+        threads_path = self.ws / "state" / "threads.json"
+        data = json.loads(threads_path.read_text(encoding="utf-8"))
+        for th in data["threads"]:
+            if th["id"] == "t001":
+                th.setdefault("meta", {})["super"] = "super"
+        threads_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        from lark_gateway.super_bridge import SuperDeliveryBridge
+        st = GatewayStorage(self.root / "multi_super.db")
+        try:
+            bridge = SuperDeliveryBridge(cfg, st, BridgeClient(self.server.url, "tok"))
+            self.assertEqual(bridge.agent_name, "super2")
+            self.assertEqual(bridge._resolve_thread_agent("t001"), "super")
+            self.assertEqual(bridge._resolve_thread_agent("t002"), "super2")
+        finally:
+            st.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1196,7 +1196,12 @@ class LarkGatewayRouter:
         who = ev.get("sender_name") or ev.get("from_id") or ""
         batch_count = int(ev.get("batch_count") or 1)
         suffix = f"（{batch_count} 条合并）" if batch_count > 1 else ""
-        target = str(self.cfg.get("agent_name") or self.cfg.get("lark_super_agent_name") or "super").strip() or "super"
+        target = (
+            str(ev.get("_delivered_agent") or "").strip()
+            or (self.super_bridge.agent_name if self.super_bridge is not None else "")
+            or str(self.cfg.get("agent_name") or self.cfg.get("lark_super_agent_name") or "super").strip()
+            or "super"
+        )
         self._log(f"已递交飞书消息给 {target} [{where}] {who}{suffix}")
 
     async def _notify_draft(self, draft_id: int, ev: dict[str, Any], summary: str, draft_reply: str) -> dict[str, bool]:

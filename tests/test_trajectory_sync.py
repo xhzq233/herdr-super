@@ -165,6 +165,8 @@ class FakeTeam:
     def _agent_status(self, name):
         if name == "super" and self.super:
             return self.super.get("agent_status", "idle")
+        if name in self.agents:
+            return self.agents[name].get("agent_status", "idle")
         return None
 
     def herdr(self, *args):
@@ -2925,6 +2927,133 @@ class TestNonBlockingDeliveryAndBugFixes(SyncTestBase):
         s.tick()
         self.assertEqual(self.texts("t001"), [])
         self.assertEqual(os.listdir(s._super_spool_dir()), [])
+
+    def test_claude_mid_turn_auto_compaction_preserves_thread_binding(self):
+        """Auto-compaction mid-turn injects isCompactSummary=True user record; binding must survive."""
+        tpath = os.path.join(self.tmp.name, "claude-compact.jsonl")
+        records = [
+            {
+                "type": "user",
+                "uuid": "u1",
+                "message": {"role": "user", "content": "【t001·layers·汇报】第一阶段已完成，请验收"},
+            },
+            {
+                "type": "assistant",
+                "uuid": "a1",
+                "message": {
+                    "id": "msg_01",
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "tu_1", "name": "Read", "input": {"file_path": "/tmp/a"}}],
+                },
+            },
+            {
+                "type": "system",
+                "subtype": "compact_boundary",
+                "uuid": "sys1",
+                "compactMetadata": {"trigger": "auto", "preTokens": 168000},
+            },
+            {
+                "type": "user",
+                "uuid": "u_summary",
+                "isCompactSummary": True,
+                "isVisibleInTranscriptOnly": True,
+                "message": {"role": "user", "content": "This session is being continued from a previous conversation..."},
+            },
+            {
+                "type": "assistant",
+                "uuid": "a2",
+                "message": {
+                    "id": "msg_02",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "压缩后继续验收完成，可以推进下一步。"}],
+                },
+            },
+        ]
+        with open(tpath, "w", encoding="utf-8") as fh:
+            for rec in records:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+        parsed = self.mod.parse_claude_super_turn(tpath, "", anchor="a2")
+        self.assertEqual(parsed["tid"], "t001")
+        self.assertEqual(parsed["binding"], "本轮由 t001 触发")
+        self.assertEqual(parsed["turn"]["worker_name"], "layers")
+        self.assertEqual(parsed["text"], "压缩后继续验收完成，可以推进下一步。")
+
+        # Manual /compact resets the turn so subsequent chat is NOT posted to t001.
+        with open(tpath, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "type": "system",
+                "subtype": "compact_boundary",
+                "uuid": "sys2",
+                "compactMetadata": {"trigger": "manual", "preTokens": 120000},
+            }) + "\n")
+            fh.write(json.dumps({
+                "type": "user",
+                "uuid": "u_summary2",
+                "isCompactSummary": True,
+                "isVisibleInTranscriptOnly": True,
+                "message": {"role": "user", "content": "This session is being continued..."},
+            }) + "\n")
+            fh.write(json.dumps({
+                "type": "assistant",
+                "uuid": "a3",
+                "message": {"id": "msg_03", "role": "assistant", "content": [{"type": "text", "text": "手动压缩后的终端闲聊"}]},
+            }) + "\n")
+        parsed_manual = self.mod.parse_claude_super_turn(tpath, "", anchor="a3")
+        self.assertIsNone(parsed_manual["tid"])
+
+    def test_multi_super_delivery_queue_no_head_of_line_blocking_and_secondary_codex_stop(self):
+        # Configure two Supers: primary `super` (busy) owns t001, default `super2` (idle) owns t002.
+        with open(os.path.join(self.tmp.name, "super.json"), "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "super_agent_name": "super",
+                    "default_super": "super2",
+                    "super": {"kind": "claude", "model": "opus", "effort": ""},
+                    "supers": {"super2": {"kind": "codex", "model": "gpt-6.3-astra", "effort": "medium"}},
+                },
+                fh,
+            )
+        # Bind t001 to primary `super`, leave t002 on default `super2`.
+        with open(self.board, encoding="utf-8") as fh:
+            board = json.load(fh)
+        for th in board["threads"]:
+            if th["id"] == "t001":
+                th.setdefault("meta", {})["super"] = "super"
+        with open(self.board, "w", encoding="utf-8") as fh:
+            json.dump(board, fh, ensure_ascii=False, indent=2)
+
+        self.team.super = {"agent": "claude", "pane_id": "w1:p1", "agent_status": "working"}
+        self.team.agents["super2"] = {"agent": "codex", "pane_id": "w2:p2", "agent_status": "idle"}
+
+        s = self.syncer()
+        # Queue t001 FIRST (target=super, busy), then t002 (target=super2, idle).
+        s._enqueue_delivery(key="k1", tid="t001", kind="report", body_short="给主 Super", msg_id="m-101", now=self.now[0])
+        s._enqueue_delivery(key="k2", tid="t002", kind="report", body_short="给副 Super", msg_id="m-201", now=self.now[0])
+        s._tick_deliveries(self.now[0])
+
+        # t002 must deliver immediately to super2 even though t001 is ahead of it and super is busy!
+        self.assertEqual(len(self.team.prompted), 1)
+        self.assertEqual(self.team.prompted[0][0], "super2")
+        self.assertIn("给副 Super", self.team.prompted[0][1])
+        self.assertEqual([it["tid"] for it in s.state["pending_deliveries"]], ["t001"])
+
+        # Once super becomes idle, t001 delivers to super.
+        self.team.super["agent_status"] = "idle"
+        s._tick_deliveries(self.now[0] + 1)
+        self.assertEqual([p[0] for p in self.team.prompted], ["super2", "super"])
+        self.assertIn("给主 Super", self.team.prompted[1][1])
+        self.assertEqual(s.state["pending_deliveries"], [])
+
+        # codex-super-stop.py recognizes secondary Super session file state/super-sessions/super2.json.
+        import runpy
+        from pathlib import Path
+        hook = runpy.run_path(os.path.join(ENGINE, "scripts", "codex-super-stop.py"))
+        sec_dir = Path(self.tmp.name) / "state" / "super-sessions"
+        sec_dir.mkdir(parents=True, exist_ok=True)
+        (sec_dir / "super2.json").write_text(json.dumps({"kind": "codex", "session_id": CID_B, "pane_id": "w2:p2"}))
+        self.assertTrue(hook["active"](CID_B))
+        self.assertFalse(hook["active"](CID_W1))
 
 
 if __name__ == "__main__":

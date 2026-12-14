@@ -82,7 +82,7 @@ var (
 	superThreadNumPattern       = regexp.MustCompile(`^(?:th-|t)(\d+)$`)
 	superLegacyThreadDirPattern = regexp.MustCompile(`/threads/th-(\d+)\.d(/|$)`)
 	superMsgIDPattern           = regexp.MustCompile(`^m-(\d+)$`)
-	superThreadActions          = map[string]bool{"reply": true, "pin": true, "read": true, "done": true, "retry": true}
+	superThreadActions          = map[string]bool{"reply": true, "pin": true, "read": true, "done": true, "retry": true, "super": true}
 
 	// Markdown residue stripped when a first line becomes a default title.
 	superTitleBlockRE    = regexp.MustCompile(`^(?:(?:#{1,6}|[-*+]|\d{1,9}[.)])\s+|>\s*)+(?:\[[ xX]\]\s+)?`)
@@ -187,20 +187,22 @@ type superThread struct {
 // boundary fail-closed: a new stored field stays private until it is added
 // here on purpose.
 type superThreadView struct {
-	ID        string         `json:"id"`
-	Title     string         `json:"title"`
-	Working   bool           `json:"working"`
-	Done      bool           `json:"done"`
-	Source    string         `json:"source"`
-	Summary   string         `json:"summary"`
-	Draft     string         `json:"draft"`
-	Reports   []string       `json:"reports"`
-	Messages  []superMessage `json:"messages"`
-	CreatedAt string         `json:"created_at"`
-	UpdatedAt string         `json:"updated_at"`
-	Pinned    bool           `json:"pinned,omitempty"`
-	ReadMsgID string         `json:"read_msg_id,omitempty"`
-	Runtime   *superRuntime  `json:"runtime,omitempty"`
+	ID            string         `json:"id"`
+	Title         string         `json:"title"`
+	Working       bool           `json:"working"`
+	Done          bool           `json:"done"`
+	Source        string         `json:"source"`
+	Summary       string         `json:"summary"`
+	Draft         string         `json:"draft"`
+	Reports       []string       `json:"reports"`
+	Messages      []superMessage `json:"messages"`
+	CreatedAt     string         `json:"created_at"`
+	UpdatedAt     string         `json:"updated_at"`
+	Pinned        bool           `json:"pinned,omitempty"`
+	ReadMsgID     string         `json:"read_msg_id,omitempty"`
+	Super         string         `json:"super,omitempty"`
+	SuperExplicit bool           `json:"super_explicit,omitempty"`
+	Runtime       *superRuntime  `json:"runtime,omitempty"`
 }
 
 // superRuntime is the read-only part of Meta the board may show.
@@ -250,6 +252,11 @@ type superCreateRequest struct {
 	Text   string   `json:"text"`
 	Title  string   `json:"title"`
 	Images []string `json:"images"`
+	Super  string   `json:"super,omitempty"`
+}
+
+type superAssignRequest struct {
+	Super *string `json:"super"`
 }
 
 type superPinRequest struct {
@@ -532,6 +539,7 @@ func (s *lenientMetaString) UnmarshalJSON(b []byte) error {
 }
 
 type superRuntimeMetaFields struct {
+	Super      lenientMetaString `json:"super"`
 	Progress   lenientMetaString `json:"agy_progress"`
 	ProgressAt lenientMetaString `json:"agy_progress_at"`
 	CWD        lenientMetaString `json:"cwd"`
@@ -549,6 +557,23 @@ type superRuntimeMetaFields struct {
 func cleanSuperRuntimeStr(raw lenientMetaString, maxBytes int) string {
 	s := strings.TrimSpace(string(raw))
 	if len(s) > maxBytes || strings.ContainsFunc(s, unicode.IsControl) {
+		return ""
+	}
+	return s
+}
+
+func superThreadSuperFromMeta(meta json.RawMessage) string {
+	if len(meta) == 0 {
+		return ""
+	}
+	var fields struct {
+		Super lenientMetaString `json:"super"`
+	}
+	if err := json.Unmarshal(meta, &fields); err != nil {
+		return ""
+	}
+	s := strings.TrimSpace(string(fields.Super))
+	if !isValidSuperName(s) {
 		return ""
 	}
 	return s
@@ -966,8 +991,26 @@ func superProfileStatKeys(cfg Config) (string, string) {
 	if home == "" {
 		return "missing", "missing"
 	}
-	return statFileKeyString(filepath.Join(home, "super.json")),
-		statFileKeyString(filepath.Join(home, "state", "super-session.json"))
+	superJSONKey := statFileKeyString(filepath.Join(home, "super.json"))
+	primarySessKey := statFileKeyString(filepath.Join(home, "state", "super-session.json"))
+	sessDir := filepath.Join(home, "state", "super-sessions")
+	entries, err := os.ReadDir(sessDir)
+	if err != nil || len(entries) == 0 {
+		return superJSONKey, primarySessKey
+	}
+	parts := []string{"primary=" + primarySessKey}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		parts = append(parts, name+"="+statFileKeyString(filepath.Join(sessDir, name)))
+	}
+	return superJSONKey, strings.Join(parts, "|")
 }
 
 func serveSuperQuota(w http.ResponseWriter, r *http.Request, cfg Config) {
@@ -978,19 +1021,52 @@ func serveSuperQuota(w http.ResponseWriter, r *http.Request, cfg Config) {
 		return
 	}
 	superJSONKey, superSessionKey := superProfileStatKeys(cfg)
-	session, activeSource := activeSuperStatusSource(cfg)
-	terminalStatus := readCodexTerminalStatus(r.Context(), cfg, session)
+	routing := readSuperRoutingState(cfg)
+	defaultName, primary, session, activeSource := activeSuperStatusSourceNamed(cfg)
+	terminalStatus := readCodexTerminalStatusFor(r.Context(), cfg, session, defaultName, primary)
+	var defaultActive *activeSuperStatus
+	if session.Kind == "codex" {
+		defaultActive = terminalStatus
+	} else {
+		defaultActive = readActiveSuperStatus(session, activeSource)
+	}
+	var multiStatuses map[string]*activeSuperStatus
+	if routing.MultiSuper {
+		multiStatuses = make(map[string]*activeSuperStatus, len(routing.Profiles))
+		for _, prof := range routing.Profiles {
+			if prof.Name == defaultName {
+				if defaultActive != nil {
+					multiStatuses[prof.Name] = defaultActive
+				}
+				continue
+			}
+			sess, src := superStatusSourceFor(cfg, prof.Name, primary)
+			var st *activeSuperStatus
+			if sess.Kind == "codex" {
+				st = readCodexTerminalStatusFor(r.Context(), cfg, sess, prof.Name, primary)
+			} else {
+				st = readActiveSuperStatus(sess, src)
+			}
+			if st != nil {
+				multiStatuses[prof.Name] = st
+			}
+		}
+	}
 	terminalRevision, _ := json.Marshal(terminalStatus)
-	fastETag := hashSuperETag(
+	multiStatusesRevision, _ := json.Marshal(multiStatuses)
+	etagParts := []string{
 		"quota",
 		statFileKeyString(cfg.StatuslineFile),
 		statFileKeyString(cfg.ClaudeStatuslineFile),
 		statFileKeyString(cfg.QuotaCacheFile),
 		statFileKeyString(activeSource),
 		string(terminalRevision),
+		string(multiStatusesRevision),
 		superJSONKey,
 		superSessionKey,
-	)
+	}
+	etagParts = append(etagParts, allSuperStatusSourceKeys(cfg)...)
+	fastETag := hashSuperETag(etagParts...)
 	writeSuperJSONWithFastETag(w, r, fastETag, func() (any, error) {
 		resp := map[string]any{}
 		if sl := readSuperStatusline(cfg.StatuslineFile); sl != nil {
@@ -1005,10 +1081,20 @@ func serveSuperQuota(w http.ResponseWriter, r *http.Request, cfg Config) {
 		if sp := readSuperProfileSummary(cfg); sp != nil {
 			resp["super_profile"] = sp
 		}
+		if routing.MultiSuper {
+			resp["super_profiles"] = routing.Profiles
+			resp["default_super"] = routing.DefaultSuper
+			if len(routing.Routes) > 0 {
+				resp["super_routes"] = routing.Routes
+			}
+			if len(multiStatuses) > 0 {
+				resp["super_statuses"] = multiStatuses
+			}
+		}
 		if session.Kind == "codex" {
 			resp["active_status"] = terminalStatus
 		} else if session.Exists || len(resp) > 0 {
-			resp["active_status"] = readActiveSuperStatus(session, activeSource)
+			resp["active_status"] = defaultActive
 		}
 		return resp, nil
 	})
@@ -1204,11 +1290,12 @@ func serveSuperThreads(w http.ResponseWriter, r *http.Request, cfg Config) {
 				}
 			}
 
+			routing := readSuperRoutingState(cfg)
 			resp := map[string]any{
 				"counts":         entry.counts,
 				"updated_at":     entry.updatedAt,
 				"image_roots":    imgRoots,
-				"threads":        publicSuperThreadSummariesWithRuntimes(selected, entry.runtimes, now),
+				"threads":        publicSuperThreadSummariesWithRouting(selected, entry.runtimes, entry.threadSupers, routing, now),
 				"summary":        true,
 				"done_total":     doneTotal,
 				"done_offset":    doneStart,
@@ -1231,6 +1318,13 @@ func serveSuperThreads(w http.ResponseWriter, r *http.Request, cfg Config) {
 			if sp := readSuperProfileSummary(cfg); sp != nil {
 				resp["super_profile"] = sp
 			}
+			if routing.MultiSuper {
+				resp["super_profiles"] = routing.Profiles
+				resp["default_super"] = routing.DefaultSuper
+				if len(routing.Routes) > 0 {
+					resp["super_routes"] = routing.Routes
+				}
+			}
 			return resp, nil
 		})
 		return
@@ -1244,6 +1338,7 @@ func serveSuperThreads(w http.ResponseWriter, r *http.Request, cfg Config) {
 	}
 	ordered := entry.sortedThreads
 	now := time.Now()
+	routing := readSuperRoutingState(cfg)
 	views := make([]superThreadView, len(ordered))
 	for i, th := range ordered {
 		msgPath := superThreadMessagesPath(cfg.ThreadsFile, th.ID)
@@ -1253,7 +1348,9 @@ func serveSuperThreads(w http.ResponseWriter, r *http.Request, cfg Config) {
 			http.Error(w, "无法读取看板消息", http.StatusInternalServerError)
 			return
 		}
-		views[i] = publicSuperThreadWithMessagesAndRuntime(th, msgEntry.visible, entry.runtimes[th.ID], now)
+		v := publicSuperThreadWithMessagesAndRuntime(th, msgEntry.visible, entry.runtimes[th.ID], now)
+		applySuperOwnershipView(&v, routing, th.ID, entry.threadSupers[th.ID])
+		views[i] = v
 	}
 	resp := map[string]any{
 		"counts":      entry.counts,
@@ -1274,6 +1371,13 @@ func serveSuperThreads(w http.ResponseWriter, r *http.Request, cfg Config) {
 	}
 	if sp := readSuperProfileSummary(cfg); sp != nil {
 		resp["super_profile"] = sp
+	}
+	if routing.MultiSuper {
+		resp["super_profiles"] = routing.Profiles
+		resp["default_super"] = routing.DefaultSuper
+		if len(routing.Routes) > 0 {
+			resp["super_routes"] = routing.Routes
+		}
 	}
 	writeSuperJSON(w, r, resp)
 }
@@ -2461,6 +2565,9 @@ func serveSuperThreadAction(w http.ResponseWriter, r *http.Request, cfg Config, 
 	case "retry":
 		serveSuperRetryThread(w, r, cfg, threadID)
 		return
+	case "super":
+		serveSuperAssignThread(w, r, cfg, threadID)
+		return
 	}
 	var req superReplyRequest
 	if !decodeSuperWriteRequest(w, r, &req, "回复内容") {
@@ -2538,13 +2645,105 @@ func serveSuperThreadAction(w http.ResponseWriter, r *http.Request, cfg Config, 
 	launchSuperDeliver(cfg, updatedThread.ID, createdMsg.ID)
 
 	now := time.Now()
+	routing := readSuperRoutingState(cfg)
 	writeSuperActionJSON(w, r, http.StatusOK, map[string]any{
 		"ok":        true,
 		"thread_id": updatedThread.ID,
 		"message":   publicSingleSuperMessage(createdMsg, now),
 		"msg_total": updatedThread.MsgCount,
-		"thread":    publicSuperThreadSummary(updatedThread, now),
+		"thread":    publicSuperThreadSummaryWithRouting(updatedThread, routing, now),
 		"counts":    counts,
+	})
+}
+
+func serveSuperAssignThread(w http.ResponseWriter, r *http.Request, cfg Config, threadID string) {
+	var req superAssignRequest
+	if !decodeSuperWriteRequest(w, r, &req, "请求") {
+		return
+	}
+	if req.Super == nil {
+		http.Error(w, "缺少 super 参数", http.StatusBadRequest)
+		return
+	}
+	target := strings.TrimSpace(*req.Super)
+	routing := readSuperRoutingState(cfg)
+	clearBinding := target == "" || strings.EqualFold(target, "default")
+	if !clearBinding {
+		if !isValidSuperName(target) {
+			http.Error(w, "Super 名称不合法", http.StatusBadRequest)
+			return
+		}
+		if _, ok := routing.ProfileByKey[target]; !ok {
+			http.Error(w, "未配置 Super："+target, http.StatusBadRequest)
+			return
+		}
+	}
+
+	var (
+		updated superThread
+		counts  superCounts
+		found   bool
+	)
+	err := withSuperStoreLock(cfg.ThreadsFile, true, func() error {
+		store, readErr := readSuperStoreUnlocked(cfg.ThreadsFile)
+		if readErr != nil {
+			return readErr
+		}
+		idx := findSuperThreadIndex(store.Threads, threadID)
+		if idx < 0 {
+			return nil
+		}
+		found = true
+		th := &store.Threads[idx]
+		metaMap := map[string]any{}
+		if len(bytes.TrimSpace(th.Meta)) > 0 {
+			_ = json.Unmarshal(th.Meta, &metaMap)
+			if metaMap == nil {
+				metaMap = map[string]any{}
+			}
+		}
+		prev, _ := metaMap["super"].(string)
+		changed := false
+		if clearBinding {
+			if _, exists := metaMap["super"]; exists {
+				delete(metaMap, "super")
+				changed = true
+			}
+		} else if prev != target {
+			metaMap["super"] = target
+			changed = true
+		}
+		if changed {
+			rawMeta, mErr := json.Marshal(metaMap)
+			if mErr != nil {
+				return mErr
+			}
+			th.Meta = rawMeta
+		}
+		updated = *th
+		counts = computeSuperCounts(store.Threads)
+		if !changed {
+			return nil
+		}
+		return writeSuperStoreAtomicUnlocked(cfg.ThreadsFile, store)
+	})
+	if err != nil {
+		http.Error(w, "保存 Super 分配失败", http.StatusInternalServerError)
+		return
+	}
+	if !found {
+		http.Error(w, "未找到对应的 Thread", http.StatusNotFound)
+		return
+	}
+
+	resolved, explicit := resolveThreadSuperFromState(routing, updated.ID, superThreadSuperFromMeta(updated.Meta))
+	writeSuperActionJSON(w, r, http.StatusOK, map[string]any{
+		"ok":             true,
+		"thread_id":      updated.ID,
+		"super":          resolved,
+		"super_explicit": explicit,
+		"thread":         publicSuperThreadSummaryWithRouting(updated, routing, time.Now()),
+		"counts":         counts,
 	})
 }
 
@@ -2596,7 +2795,7 @@ func serveSuperPinThread(w http.ResponseWriter, r *http.Request, cfg Config, thr
 		"ok":        true,
 		"thread_id": updated.ID,
 		"pinned":    pinned,
-		"thread":    publicSuperThreadSummary(updated, time.Now()),
+		"thread":    publicSuperThreadSummaryWithRouting(updated, readSuperRoutingState(cfg), time.Now()),
 		"counts":    counts,
 	})
 }
@@ -2679,7 +2878,7 @@ func serveSuperReadThread(w http.ResponseWriter, r *http.Request, cfg Config, th
 		"ok":          true,
 		"thread_id":   updated.ID,
 		"read_msg_id": updated.ReadMsgID,
-		"thread":      publicSuperThreadSummary(updated, time.Now()),
+		"thread":      publicSuperThreadSummaryWithRouting(updated, readSuperRoutingState(cfg), time.Now()),
 		"counts":      counts,
 	})
 }
@@ -2758,7 +2957,7 @@ func serveSuperDoneThread(w http.ResponseWriter, r *http.Request, cfg Config, th
 		"ok":        true,
 		"thread_id": updated.ID,
 		"done":      done,
-		"thread":    publicSuperThreadSummary(updated, time.Now()),
+		"thread":    publicSuperThreadSummaryWithRouting(updated, readSuperRoutingState(cfg), time.Now()),
 		"counts":    counts,
 	})
 }
@@ -2887,7 +3086,7 @@ func serveSuperRetryThread(w http.ResponseWriter, r *http.Request, cfg Config, t
 		"retried":   retried,
 		"message":   publicSingleSuperMessage(msg, now),
 		"msg_total": msgTotal,
-		"thread":    publicSuperThreadSummary(updated, now),
+		"thread":    publicSuperThreadSummaryWithRouting(updated, readSuperRoutingState(cfg), now),
 		"counts":    counts,
 	})
 }
@@ -2909,6 +3108,18 @@ func serveSuperCreateThread(w http.ResponseWriter, r *http.Request, cfg Config) 
 	}
 	if title == "" {
 		title = deriveSuperTitle(text)
+	}
+	routing := readSuperRoutingState(cfg)
+	assignSuper := strings.TrimSpace(req.Super)
+	if assignSuper != "" {
+		if !isValidSuperName(assignSuper) {
+			http.Error(w, "Super 名称不合法", http.StatusBadRequest)
+			return
+		}
+		if _, ok := routing.ProfileByKey[assignSuper]; !ok {
+			http.Error(w, "未配置 Super："+assignSuper, http.StatusBadRequest)
+			return
+		}
 	}
 
 	var (
@@ -2943,6 +3154,12 @@ func serveSuperCreateThread(w http.ResponseWriter, r *http.Request, cfg Config) 
 		}); msgErr != nil {
 			return msgErr
 		}
+		metaBytes := json.RawMessage(`{}`)
+		if assignSuper != "" {
+			if rawMeta, mErr := json.Marshal(map[string]string{"super": assignSuper}); mErr == nil {
+				metaBytes = rawMeta
+			}
+		}
 		created = superThread{
 			ID:        tid,
 			Title:     title,
@@ -2952,7 +3169,7 @@ func serveSuperCreateThread(w http.ResponseWriter, r *http.Request, cfg Config) 
 			CreatedAt: now,
 			UpdatedAt: now,
 			ReadMsgID: "m-001",
-			Meta:      json.RawMessage(`{}`),
+			Meta:      metaBytes,
 		}
 		refreshSuperThreadIndex(&created, doc.Messages)
 		store.Threads = append(store.Threads, created)
@@ -2967,11 +3184,13 @@ func serveSuperCreateThread(w http.ResponseWriter, r *http.Request, cfg Config) 
 	launchSuperDeliver(cfg, created.ID, createdMsg.ID)
 
 	now := time.Now()
+	view := publicSuperThreadWithMessages(created, []superMessage{createdMsg}, now)
+	applySuperOwnershipView(&view, routing, created.ID, assignSuper)
 	writeSuperActionJSON(w, r, http.StatusCreated, map[string]any{
 		"ok":        true,
 		"thread_id": created.ID,
 		"message":   publicSingleSuperMessage(createdMsg, now),
-		"thread":    publicSuperThreadWithMessages(created, []superMessage{createdMsg}, now),
+		"thread":    view,
 		"counts":    counts,
 	})
 }

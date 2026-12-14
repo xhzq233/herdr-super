@@ -78,6 +78,8 @@
     workerRows: $("worker-rows"),
     detailWorkers: $("detail-workers"),
     detailId: $("detail-id"),
+    detailSuperWrap: $("detail-super-wrap"),
+    detailSuperSelect: $("detail-super-select"),
     detailFilesBtn: $("detail-files-btn"),
     filesPane: $("files-pane"),
     filesBackdrop: $("files-backdrop"),
@@ -281,7 +283,12 @@
   let sseThreadsPending = false;
   let sseQuotaPending = false;
   let latestSuperProfile = null;
+  let latestSuperProfiles = [];
+  let latestDefaultSuper = "";
+  let latestSuperRoutes = {};
+  let latestSuperStatuses = null;
   let currentSuperStatus = null;
+  const superAssignPending = new Map();
   const detailControllers = new Map();
   const detailGenById = new Map();
   let feedbackTimer = 0;
@@ -579,11 +586,47 @@
   }
 
   function applyServerSuperProfile(data) {
-    if (data?.super_profile && typeof data.super_profile === "object") {
+    if (!data || typeof data !== "object") return false;
+    if (data.super_profile && typeof data.super_profile === "object") {
       latestSuperProfile = data.super_profile;
-    } else if (data && "super_profile" in data) {
+    } else if ("super_profile" in data) {
       latestSuperProfile = null;
     }
+    let dirTouched = false;
+    if (Array.isArray(data.super_profiles)) {
+      latestSuperProfiles = data.super_profiles;
+      dirTouched = true;
+    } else if ("super_profile" in data && !("super_profiles" in data)) {
+      latestSuperProfiles = [];
+      dirTouched = true;
+    }
+    if (typeof data.default_super === "string") {
+      latestDefaultSuper = data.default_super.trim();
+      dirTouched = true;
+    } else if ("super_profile" in data && !("default_super" in data)) {
+      latestDefaultSuper = "";
+      dirTouched = true;
+    }
+    if (data.super_routes && typeof data.super_routes === "object") {
+      latestSuperRoutes = data.super_routes;
+      dirTouched = true;
+    } else if ("super_profile" in data && !("super_routes" in data)) {
+      latestSuperRoutes = {};
+      dirTouched = true;
+    }
+    if (data.super_statuses && typeof data.super_statuses === "object") {
+      latestSuperStatuses = data.super_statuses;
+    } else if ("active_status" in data && !("super_statuses" in data)) {
+      latestSuperStatuses = null;
+    }
+    if (dirTouched && typeof core.setSuperDirectory === "function") {
+      return core.setSuperDirectory({
+        profiles: latestSuperProfiles,
+        defaultSuper: latestDefaultSuper,
+        routes: latestSuperRoutes,
+      });
+    }
+    return false;
   }
 
   async function fetchQuota(force = false, { respectCooldown = false } = {}) {
@@ -640,12 +683,12 @@
           claude: data.claude_statusline && typeof data.claude_statusline === "object" ? data.claude_statusline : null,
           cache: data.quota_cache && typeof data.quota_cache === "object" ? data.quota_cache : null,
         };
-        if (data.super_profile && typeof data.super_profile === "object") {
-          applyServerSuperProfile(data);
-        } else if (latestSuperProfile !== null) {
-          latestSuperProfile = null;
-        }
+        const superDirChanged = applyServerSuperProfile(data);
         renderStatusline();
+        if (superDirChanged) {
+          renderList();
+          renderDetail();
+        }
       }
     } catch {
       // Transient quota fetch error or timeout: keep last known snapshot.
@@ -669,6 +712,9 @@
     return {
       ...latestQuota,
       superProfile: latestSuperProfile,
+      superProfiles: latestSuperProfiles,
+      defaultSuper: latestDefaultSuper,
+      superStatuses: latestSuperStatuses,
       currentSuperStatus,
       agyAccounts: latestAGYAccounts,
     };
@@ -1728,6 +1774,8 @@
     "title",
     "runtime",
     "summary",
+    "super",
+    "super_explicit",
     "unread_count",
     "first_unread_id",
     "latest_msg_id",
@@ -1783,6 +1831,8 @@
       }
       if (!th.pinned) delete nextThread.pinned;
       if ("read_msg_id" in th && !th.read_msg_id) delete nextThread.read_msg_id;
+      if (!th.super) delete nextThread.super;
+      if (!th.super_explicit) delete nextThread.super_explicit;
     } else {
       if (typeof data?.read_msg_id === "string" && data.read_msg_id) nextThread.read_msg_id = data.read_msg_id;
       if (typeof data?.pinned === "boolean") {
@@ -1872,6 +1922,8 @@
       updated_at: listTh.updated_at,
       pinned: listTh.pinned,
       read_msg_id: listTh.read_msg_id,
+      super: listTh.super,
+      super_explicit: listTh.super_explicit,
       runtime: listTh.runtime,
       unread_count: listTh.unread_count,
       has_more_messages: Boolean(cached.hasMore),
@@ -1883,6 +1935,8 @@
     };
     if (!merged.pinned) delete merged.pinned;
     if (!merged.read_msg_id) delete merged.read_msg_id;
+    if (!merged.super) delete merged.super;
+    if (!merged.super_explicit) delete merged.super_explicit;
     if (retryPending.size) {
       merged = core.overlayRetries([merged], retryPending.values())[0];
     }
@@ -1895,7 +1949,18 @@
   // Server data with what this page has sent but not heard back about.
   function withPending(list) {
     const placed = core.overlayDone(core.overlayPins(list, pinPending), donePending);
-    return core.overlayRetries(core.overlayReads(placed, readPending), retryPending.values());
+    const out = core.overlayRetries(core.overlayReads(placed, readPending), retryPending.values());
+    if (!superAssignPending.size) return out;
+    return out.map((t) => {
+      const pend = superAssignPending.get(t.id);
+      if (!pend) return t;
+      const next = { ...t };
+      if (pend.super) next.super = pend.super;
+      else delete next.super;
+      if (pend.explicit) next.super_explicit = true;
+      else delete next.super_explicit;
+      return next;
+    });
   }
 
   // The server's counts, adjusted for in-flight Done toggles so paginated lists
@@ -2280,9 +2345,145 @@
       core.isWorking(th) ? 1 : 0,
       core.isDone(th) ? 1 : 0,
       th.source || "",
+      th.super || "",
+      th.super_explicit ? 1 : 0,
+      superAssignPending.has(th.id) ? 1 : 0,
+      typeof core.superDirectorySignature === "function" ? core.superDirectorySignature() : "",
       th.runtime ? JSON.stringify(th.runtime) : "",
     ].join("|");
   }
+
+  function renderDetailSuper(th) {
+    const wrap = els.detailSuperWrap;
+    const sel = els.detailSuperSelect;
+    if (!wrap || !sel) return;
+    const dir = typeof core.getSuperDirectory === "function" ? core.getSuperDirectory() : { profiles: [], defaultSuper: "", multi: false };
+    const info = typeof core.resolveThreadSuperInfo === "function" ? core.resolveThreadSuperInfo(th) : null;
+    if (!dir.multi && !info) {
+      wrap.hidden = true;
+      sel.textContent = "";
+      return;
+    }
+    wrap.hidden = false;
+    wrap.dataset.kind = info?.kind || "";
+    if (info?.isolated) wrap.dataset.isolated = "true";
+    else delete wrap.dataset.isolated;
+    if (info?.explicit) wrap.dataset.explicit = "true";
+    else delete wrap.dataset.explicit;
+
+    const kindShort = (k) => ({ agy: "AGY", claude: "Claude", codex: "Codex" }[k] || k || "");
+    const opts = [];
+    if (dir.multi) {
+      const defProf = dir.profiles.find((p) => p.name === dir.defaultSuper);
+      const defLabel = defProf && defProf.kind
+        ? `默认 (${defProf.name} · ${kindShort(defProf.kind)})`
+        : `默认 (${dir.defaultSuper || "super"})`;
+      opts.push({ value: "", label: defLabel });
+      for (const p of dir.profiles) {
+        const kl = kindShort(p.kind);
+        opts.push({
+          value: p.name,
+          label: `${p.name}${kl ? ` · ${kl}` : ""}`,
+        });
+      }
+      if (info?.name && !dir.profiles.some((p) => p.name === info.name)) {
+        opts.push({ value: info.name, label: info.name });
+      }
+      sel.disabled = superAssignPending.has(th.id);
+    } else {
+      opts.push({ value: info?.name || "", label: info?.label || "" });
+      sel.disabled = true;
+    }
+
+    const wantedValue = info?.explicit ? info.name : "";
+    const optSig = opts.map((o) => `${o.value}=${o.label}`).join("\n");
+    if (sel.dataset.optsSig !== optSig) {
+      sel.dataset.optsSig = optSig;
+      sel.textContent = "";
+      for (const o of opts) {
+        const opt = document.createElement("option");
+        opt.value = o.value;
+        opt.textContent = o.label;
+        sel.appendChild(opt);
+      }
+    }
+    if (sel.value !== wantedValue) sel.value = wantedValue;
+    sel.dataset.threadId = th.id;
+    sel.title = info?.title || "切换归属 Super";
+  }
+
+  async function assignSuperById(targetId, rawSuper) {
+    const th = threads.find((t) => t.id === targetId);
+    if (!th || superAssignPending.has(th.id)) return;
+    const id = th.id;
+    const target = String(rawSuper ?? "").trim();
+    const prevSuper = th.super || "";
+    const prevExplicit = Boolean(th.super_explicit);
+    const dir = typeof core.getSuperDirectory === "function" ? core.getSuperDirectory() : { defaultSuper: "" };
+    const optimisticSuper = target || dir.defaultSuper || prevSuper;
+    const optimisticExplicit = Boolean(target);
+
+    superAssignPending.set(id, { super: optimisticSuper, explicit: optimisticExplicit });
+    mutationSeq += 1;
+    threads = threads.map((t) => (t.id === id ? { ...t, super: optimisticSuper, super_explicit: optimisticExplicit } : t));
+    renderList();
+    renderDetail(true);
+
+    let failure = "";
+    try {
+      const resp = await fetch(`${THREADS_API}/${encodeURIComponent(id)}/super`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ super: target }),
+      });
+      if (resp.status === 401) {
+        superAssignPending.delete(id);
+        loginRedirect();
+        return;
+      }
+      if (!resp.ok) {
+        failure = (await resp.text().catch(() => "")).trim() || `服务器返回 ${resp.status}`;
+        throw new Error(failure);
+      }
+      const data = await resp.json();
+      superAssignPending.delete(id);
+      mutationSeq += 1;
+      invalidateListCache();
+      const updated = data?.thread && typeof data.thread === "object" ? data.thread : null;
+      threads = threads.map((t) => {
+        if (t.id !== id) return t;
+        const next = updated ? { ...t, ...updated } : { ...t, super: data?.super || "", super_explicit: Boolean(data?.super_explicit) };
+        if (!next.super) delete next.super;
+        if (!next.super_explicit) delete next.super_explicit;
+        return next;
+      });
+      if (summaryMode) patchDetailFromMutation(data, id);
+      const label = data?.super ? (data.super_explicit ? `已固定交给 ${data.super}` : `已恢复默认 (${data.super})`) : "已更新 Super 归属";
+      setFeedback(label, "ok", 2200);
+    } catch {
+      superAssignPending.delete(id);
+      mutationSeq += 1;
+      threads = threads.map((t) => {
+        if (t.id !== id) return t;
+        const next = { ...t };
+        if (prevSuper) next.super = prevSuper;
+        else delete next.super;
+        if (prevExplicit) next.super_explicit = true;
+        else delete next.super_explicit;
+        return next;
+      });
+      setFeedback(`切换 Super 失败：${failure || "网络异常"}，已恢复`, "error", 3200);
+    }
+    renderList();
+    renderDetail(true);
+  }
+
+  els.detailSuperSelect?.addEventListener("change", () => {
+    const id = els.detailSuperSelect.dataset.threadId || selectedId;
+    if (!id) return;
+    void assignSuperById(id, els.detailSuperSelect.value);
+  });
 
   function detailStreamSignature(th, lineAt, loadingMore, dayKeyStr) {
     if (!th) return "";
@@ -2412,6 +2613,7 @@
       els.detailStatus.hidden = !state;
       els.detailStatus.querySelector(".sv-status-label").textContent = state ? core.FILTER_LABELS[state] : "";
       core.renderRuntimeTags(els.detailRuntime, th.runtime);
+      renderDetailSuper(th);
       renderWorkerMenu(th);
       if (els.detailId.dataset.id !== th.id) {
         els.detailId.dataset.id = th.id;
@@ -2717,6 +2919,9 @@
       }
       const fresh = data?.thread;
       if (!fresh || fresh.id !== id) return;
+      if (Array.isArray(data?.super_profiles)) {
+        applyServerSuperProfile(data);
+      }
       const freshMsgs = Array.isArray(fresh.messages) ? fresh.messages : [];
       const etag = resp.headers?.get?.("etag") || "";
 

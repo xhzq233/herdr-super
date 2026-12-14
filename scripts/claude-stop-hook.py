@@ -170,7 +170,7 @@ def build_event(payload, env=None, now=None):
         kind = "error"
     else:
         kind = "auto" if text.strip() else "empty"
-    return {
+    event = {
         "version": 1,
         "source": "claude",
         "role": role,
@@ -188,6 +188,11 @@ def build_event(payload, env=None, now=None):
         "error_details": str(payload.get("error_details") or "").strip() if event_name == "StopFailure" else "",
         "ts": time.time() if now is None else float(now),
     }
+    if role == "super":
+        super_name = str(env.get("SUPER_AGENT_NAME") or "").strip()
+        if super_name:
+            event["super_name"] = super_name
+    return event
 
 
 def write_spool_event(event, events_dir=None, env=None):

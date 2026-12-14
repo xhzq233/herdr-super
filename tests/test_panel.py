@@ -1802,6 +1802,82 @@ sys.exit(1)
             self.assertIn("panel-deliver: skipped", proc_guard.stderr)
             self.assertFalse(os.path.exists(canary_marker))
 
+    def test_multi_super_panel_assign_and_nonblocking_parallel_deliver(self):
+        cfg_path = os.path.join(self.tmpdir.name, "super.json")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "super_agent_name": "super",
+                    "default_super": "super2",
+                    "super": {"kind": "claude", "model": "opus", "effort": ""},
+                    "supers": {
+                        "super2": {"kind": "codex", "model": "gpt-6.3-astra", "effort": "medium"}
+                    },
+                },
+                fh,
+            )
+        self._write_v2_threads(
+            [
+                {
+                    "id": "t001", "title": "隔离卡", "working": True, "done": False, "source": "看板",
+                    "summary": "", "draft": "", "reports": [], "meta": {"super": "super"},
+                    "messages": [{"id": "m-001", "role": "user", "text": "发给 Claude", "ts": "2026-12-03T19:37:00-08:00", "delivered": False}],
+                    "created_at": "2026-12-03T19:37:00-08:00", "updated_at": "2026-12-03T19:37:00-08:00",
+                },
+                {
+                    "id": "t002", "title": "默认卡", "working": True, "done": False, "source": "看板",
+                    "summary": "", "draft": "", "reports": [], "meta": {},
+                    "messages": [{"id": "m-001", "role": "user", "text": "发给 Codex", "ts": "2026-12-03T19:37:01-08:00", "delivered": False}],
+                    "created_at": "2026-12-03T19:37:01-08:00", "updated_at": "2026-12-03T19:37:01-08:00",
+                },
+            ],
+            next_id=3,
+        )
+        self._set_herdr(statuses=["idle"])
+
+        # Holding primary super's prompt lock must NOT block delivery to super2.
+        import fcntl
+        os.makedirs(os.path.join(self.tmpdir.name, "jobs"), exist_ok=True)
+        lock1 = open(os.path.join(self.tmpdir.name, "jobs", "super-prompt.lock"), "a+", encoding="utf-8")
+        try:
+            fcntl.flock(lock1.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            p2 = subprocess.run([sys.executable, DELIVER_BIN, "t002", "m-001"], env=self.env, capture_output=True, text=True)
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+        finally:
+            fcntl.flock(lock1.fileno(), fcntl.LOCK_UN)
+            lock1.close()
+
+        p1 = subprocess.run([sys.executable, DELIVER_BIN, "t001", "m-001"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+
+        prompts = [c for c in self._read_calls() if c[:2] == ["agent", "prompt"]]
+        self.assertEqual([c[2] for c in prompts], ["super2", "super"])
+        self.assertIn("发给 Codex", prompts[0][3])
+        self.assertIn("发给 Claude", prompts[1][3])
+
+        # Each Super writes its own active-thread file without clobbering the other.
+        with open(os.path.join(self.tmpdir.name, "state", "active-thread.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["thread_id"], "t001")
+        with open(os.path.join(self.tmpdir.name, "state", "active-thread-super2.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["thread_id"], "t002")
+
+        # panel assign switches ownership cleanly without bumping updated_at.
+        env_panel = self.env.copy()
+        res_ls = subprocess.run([sys.executable, PANEL_BIN, "ls"], env=env_panel, capture_output=True, text=True, check=True)
+        self.assertIn("[super:super]", res_ls.stdout)
+        self.assertIn("[super:super2]", res_ls.stdout)
+
+        res_assign = subprocess.run([sys.executable, PANEL_BIN, "assign", "t002", "super", "--json"], env=env_panel, capture_output=True, text=True, check=True)
+        out_a = json.loads(res_assign.stdout)
+        self.assertEqual(out_a["meta"]["super"], "super")
+
+        res_def = subprocess.run([sys.executable, PANEL_BIN, "assign", "t002", "--default", "--json"], env=env_panel, capture_output=True, text=True, check=True)
+        out_d = json.loads(res_def.stdout)
+        self.assertNotIn("super", out_d.get("meta") or {})
+        with open(self.threads_file, encoding="utf-8") as fh:
+            by_id = {th["id"]: th for th in json.load(fh)["threads"]}
+        self.assertEqual(by_id["t002"]["updated_at"], "2026-12-03T19:37:01-08:00")
+
 
 class TestChannelInboxAndIngest(unittest.TestCase):
     def setUp(self):

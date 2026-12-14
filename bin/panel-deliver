@@ -81,12 +81,12 @@ def threads_file_path():
     return super_config.threads_file()
 
 
-def deliver_lock_path():
-    return super_config.deliver_lock_file(threads_path=threads_file_path())
+def deliver_lock_path(super_name=None, cfg=None):
+    return super_config.deliver_lock_file(threads_path=threads_file_path(), super_name=super_name, cfg=cfg)
 
 
-def prompt_lock_path():
-    return super_config.prompt_lock_file(threads_path=threads_file_path())
+def prompt_lock_path(super_name=None, cfg=None):
+    return super_config.prompt_lock_file(threads_path=threads_file_path(), super_name=super_name, cfg=cfg)
 
 
 def herdr_bin():
@@ -243,11 +243,14 @@ def mark_failed(data_path, thread_id, msg_id, text):
     return mark_batch_failed(data_path, thread_id, [msg_id], text)
 
 
-def describe_failure(reason, waited_sec):
+def describe_failure(reason, waited_sec, *, target=None, cfg=None):
     """看板上那句「未送达」的原因，如「Super 一直在忙，等了 5 分钟没投出去」。"""
     timeout = reason.startswith("timeout_")
     code = reason[len("timeout_"):] if timeout else reason
     text = FAIL_TEXT.get(code) or (code[len("error: "):] if code.startswith("error: ") else f"投递出错（{code}）")
+    if target and (super_config.is_multi_super(cfg) or target != super_config.primary_super_name(cfg)):
+        if text.startswith("Super "):
+            text = f"Super ({target}) " + text[len("Super "):]
     if timeout:
         mins = waited_sec / 60
         text += f"，等了 {mins:.0f} 分钟没投出去" if mins >= 1 else f"，等了 {max(1, round(waited_sec))} 秒没投出去"
@@ -324,9 +327,9 @@ def current_payload(data_path, thread_id, msg_id):
     return current_batch_payload(data_path, thread_id, msg_id)
 
 
-def set_active_thread(thread_id):
+def set_active_thread(thread_id, super_name=None, cfg=None):
     try:
-        panel_mod().write_active_thread(thread_id, "panel-deliver")
+        panel_mod().write_active_thread(thread_id, "panel-deliver", super_name=super_name, cfg=cfg)
     except OSError as e:
         sys.stderr.write(f"panel-deliver: 当前工作 Thread 没切成：{e}\n")
 
@@ -449,7 +452,8 @@ def deliver(thread_id, msg_id, *, target=None, max_wait=None, poll_sec=None, set
         sys.stderr.write(f"panel-deliver: skipped ({skip_reason})\n")
         return 0
 
-    target = target or os.environ.get("PANEL_DELIVER_TARGET") or cfg.get("super_agent_name") or DEFAULT_TARGET
+    explicit_target = target or os.environ.get("PANEL_DELIVER_TARGET")
+    resolved_target = explicit_target or super_config.default_super_name(cfg) or DEFAULT_TARGET
     max_wait = float(os.environ.get("PANEL_DELIVER_MAX_WAIT", "300")) if max_wait is None else float(max_wait)
     poll_sec = float(os.environ.get("PANEL_DELIVER_POLL", "1.5")) if poll_sec is None else float(poll_sec)
     settle_sec = float(os.environ.get("PANEL_DELIVER_SETTLE", "0.5")) if settle_sec is None else float(settle_sec)
@@ -460,13 +464,13 @@ def deliver(thread_id, msg_id, *, target=None, max_wait=None, poll_sec=None, set
     actual_tid = thread_id
 
     def fail(reason, target_ids=None):
-        text = describe_failure(reason, time.monotonic() - started)
+        text = describe_failure(reason, time.monotonic() - started, target=resolved_target, cfg=cfg)
         ids = target_ids if target_ids else [msg_id]
         try:
             mark_batch_failed(data_path, actual_tid, ids, text)
         except (OSError, ValueError) as e:
             sys.stderr.write(f"panel-deliver: 失败原因没写回看板：{e}\n")
-        sys.stderr.write(f"panel-deliver: failed to deliver {actual_tid}/{','.join(ids)}: {reason}\n")
+        sys.stderr.write(f"panel-deliver: failed to deliver {actual_tid}/{','.join(ids)} -> {resolved_target}: {reason}\n")
         return 1
 
     lock = None
@@ -482,29 +486,42 @@ def deliver(thread_id, msg_id, *, target=None, max_wait=None, poll_sec=None, set
         if msg.get("delivered") is True:
             return 0
         initial_error = msg.get("delivery_error")
-        lock = acquire_until(deliver_lock_path(), deadline, poll_sec)
-        if lock is None:
-            return fail("timeout_queue")
-        # 排队期间可能已经被前一个进程（同 Thread batch 或重试）投出去了。
-        th, msg = load_target(data_path, actual_tid, msg_id)
-        if th is None or msg is None:
-            sys.stderr.write(f"panel-deliver: message not found: {thread_id}/{msg_id}\n")
-            return 2
-        actual_tid = th.get("id") or actual_tid
-        if msg.get("delivered") is True:
-            return 0
-        if not initial_error and msg.get("delivery_error"):
-            sys.stderr.write(f"panel-deliver: skipped {thread_id}/{msg_id}, batch already failed in queue\n")
-            return 1
+        if not explicit_target:
+            resolved_target = super_config.resolve_thread_super(th, thread_id=actual_tid, cfg=cfg) or DEFAULT_TARGET
+
+        for _attempt in range(2):
+            lock = acquire_until(deliver_lock_path(super_name=resolved_target, cfg=cfg), deadline, poll_sec)
+            if lock is None:
+                return fail("timeout_queue")
+            # 排队期间可能已经被前一个进程（同 Thread batch 或重试）投出去了。
+            th, msg = load_target(data_path, actual_tid, msg_id)
+            if th is None or msg is None:
+                sys.stderr.write(f"panel-deliver: message not found: {thread_id}/{msg_id}\n")
+                return 2
+            actual_tid = th.get("id") or actual_tid
+            if msg.get("delivered") is True:
+                return 0
+            if not initial_error and msg.get("delivery_error"):
+                sys.stderr.write(f"panel-deliver: skipped {thread_id}/{msg_id}, batch already failed in queue\n")
+                return 1
+            if not explicit_target:
+                cfg = super_config.load_config()
+                recheck_target = super_config.resolve_thread_super(th, thread_id=actual_tid, cfg=cfg) or DEFAULT_TARGET
+                if recheck_target != resolved_target and _attempt == 0:
+                    release(lock)
+                    lock = None
+                    resolved_target = recheck_target
+                    continue
+            break
         try:
             ok, reason = safe_prompt_target(
-                target,
+                resolved_target,
                 lambda: current_batch_payload(data_path, actual_tid, msg_id, attempted_ids),
                 deadline=deadline,
                 poll_sec=poll_sec,
                 settle_sec=settle_sec,
-                p_lock_path=prompt_lock_path(),
-                on_send=lambda: set_active_thread(actual_tid),
+                p_lock_path=prompt_lock_path(super_name=resolved_target, cfg=cfg),
+                on_send=lambda: set_active_thread(actual_tid, super_name=resolved_target, cfg=cfg),
                 sent=sent,
             )
         except HerdrError as e:

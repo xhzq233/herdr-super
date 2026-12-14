@@ -25,8 +25,8 @@ var (
 	statusSessionID      = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 )
 
-func activeSuperStatusSource(cfg Config) (superSessionSnapshot, string) {
-	sess := readSuperSessionSnapshot(cfg.SuperHome)
+func superStatusSourceFor(cfg Config, superName, primary string) (superSessionSnapshot, string) {
+	sess := readSuperSessionSnapshotFor(cfg.SuperHome, superName, primary)
 	if !statusSessionID.MatchString(sess.SessionID) {
 		return sess, ""
 	}
@@ -36,6 +36,29 @@ func activeSuperStatusSource(cfg Config) (superSessionSnapshot, string) {
 	default:
 		return sess, ""
 	}
+}
+
+func activeSuperStatusSourceNamed(cfg Config) (string, string, superSessionSnapshot, string) {
+	state := readSuperRoutingState(cfg)
+	sess, source := superStatusSourceFor(cfg, state.DefaultSuper, state.Primary)
+	return state.DefaultSuper, state.Primary, sess, source
+}
+
+func activeSuperStatusSource(cfg Config) (superSessionSnapshot, string) {
+	_, _, sess, source := activeSuperStatusSourceNamed(cfg)
+	return sess, source
+}
+
+func allSuperStatusSourceKeys(cfg Config) []string {
+	state := readSuperRoutingState(cfg)
+	out := make([]string, 0, len(state.Profiles))
+	for _, prof := range state.Profiles {
+		_, source := superStatusSourceFor(cfg, prof.Name, state.Primary)
+		if source != "" {
+			out = append(out, prof.Name+"="+statFileKeyString(source))
+		}
+	}
+	return out
 }
 
 func readActiveSuperStatus(sess superSessionSnapshot, source string) *activeSuperStatus {

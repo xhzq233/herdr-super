@@ -34,3 +34,5 @@
 <!-- runtime-kinds -->
 
 Super 的 CLI 由配置或 `team up --kind / team switch` 指定。同 CLI 默认续回上次会话，跨 CLI 或 `--fresh` 新开。Super 重启后先查 `panel ls` 和 `team ls`。
+
+多 Super 并行时，可用 `team up --super <名> --kind <CLI> [--default]` 起第二个 Super，`team switch --super <名>` 切换 CLI，`team down <名>` 停掉，`team super ls / default / rm / owner` 管理列表与默认 Super；用 `panel assign <tid> <名>|--default`（或在看板详情页顶部下拉框）指定某张卡归哪个 Super，未显式绑定的卡与外部新消息均由默认 Super 承接。

@@ -11781,3 +11781,63 @@ test("local video, audio, and arbitrary file links render native players & downl
   assert.equal(ev.defaultPrevented, false, "clicking local file download chip must not open external-link dialog");
   assert.equal(core.isLinkDialogOpen(), false);
 });
+
+test("multi-Super UI: card badges, search filtering, multi-Super popover, and detail Super selector", async () => {
+  const { core, document } = loadCoreWithParsingDOM();
+  const profiles = [
+    { name: "super", kind: "claude", model: "opus", effort: "", default: false },
+    { name: "super2", kind: "codex", model: "gpt-6.3-astra", effort: "medium", default: true },
+  ];
+  core.setSuperDirectory({ profiles, defaultSuper: "super2", routes: {} });
+
+  const t1 = {
+    id: "t001", title: "独立线程", working: true, done: false, source: "看板",
+    updated_at: "2026-12-06T00:00:00Z", super: "super", super_explicit: true,
+  };
+  const t2 = {
+    id: "t002", title: "默认线程", working: false, done: false, source: "看板",
+    updated_at: "2026-12-06T00:01:00Z", super: "super2", super_explicit: false,
+  };
+
+  const c1 = core.createThreadCard(t1, false, Date.parse("2026-12-06T00:02:00Z"));
+  const b1 = c1.querySelector(".sv-card-super");
+  assert.ok(b1, "isolated thread card renders .sv-card-super badge");
+  assert.equal(b1.textContent, "super · claude");
+  assert.equal(b1.dataset.kind, "claude");
+  assert.equal(b1.dataset.isolated, "true");
+
+  const c2 = core.createThreadCard(t2, false, Date.parse("2026-12-06T00:02:00Z"));
+  const b2 = c2.querySelector(".sv-card-super");
+  assert.ok(b2, "default thread card renders .sv-card-super badge");
+  assert.equal(b2.textContent, "super2 · codex");
+  assert.equal(b2.dataset.kind, "codex");
+  assert.equal(b2.dataset.isolated, undefined);
+
+  // Search filters by Super name and CLI kind.
+  assert.deepEqual(core.filterThreadsByQuery([t1, t2], "claude").map((t) => t.id), ["t001"]);
+  assert.deepEqual(core.filterThreadsByQuery([t1, t2], "super2").map((t) => t.id), ["t002"]);
+
+  // Topbar statusline & popover show multi-Super summary cleanly.
+  const view = core.quotaBarView({
+    currentSuperStatus: {
+      profile: profiles[1],
+      snapshot: { kind: "codex", source: "terminal", ctx_pct: 25, ctx_window: "258K", quota_5h_pct: 90, quota_week_pct: 95 },
+    },
+    superProfiles: profiles,
+    defaultSuper: "super2",
+    superStatuses: { super: { kind: "claude", ctx_pct: 61 } },
+  });
+  const barHtml = core.quotaBarHTML(view);
+  assert.match(barHtml, /Codex<span class="sv-agy-slot">\(super2\)<\/span>/);
+  assert.match(barHtml, /\+1/);
+  const popHtml = core.quotaPopoverHTML(view);
+  assert.match(popHtml, /data-section="multi-super"/);
+  assert.match(popHtml, /data-super-name="super"/);
+  assert.match(popHtml, /data-super-name="super2"/);
+  assert.match(popHtml, /ctx 61%/);
+
+  // Single-Super mode hides card badges when there is no explicit thread binding.
+  core.setSuperDirectory({ profiles: [], defaultSuper: "", routes: {} });
+  const cSingle = core.createThreadCard({ id: "t003", title: "单Super", updated_at: "2026-12-06T00:00:00Z" }, false);
+  assert.equal(cSingle.querySelector(".sv-card-super"), null);
+});

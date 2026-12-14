@@ -20,8 +20,20 @@ var (
 )
 
 func readCodexTerminalStatus(ctx context.Context, cfg Config, sess superSessionSnapshot) *activeSuperStatus {
+	return readCodexTerminalStatusFor(ctx, cfg, sess, "super", "super")
+}
+
+func readCodexTerminalStatusFor(ctx context.Context, cfg Config, sess superSessionSnapshot, agentName, primary string) *activeSuperStatus {
 	if sess.Kind != "codex" || !statusSessionID.MatchString(sess.SessionID) || sess.PaneID == "" || cfg.Herdr == "" {
 		return nil
+	}
+	agentName = strings.TrimSpace(agentName)
+	if agentName == "" {
+		agentName = "super"
+	}
+	primary = strings.TrimSpace(primary)
+	if primary == "" {
+		primary = "super"
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
@@ -44,7 +56,7 @@ func readCodexTerminalStatus(ctx context.Context, cfg Config, sess superSessionS
 			} `json:"agent"`
 		} `json:"result"`
 	}
-	output, err := read("agent", "get", "super")
+	output, err := read("agent", "get", agentName)
 	if err != nil || json.Unmarshal(output, &live) != nil || live.Result.Agent.Kind != "codex" || live.Result.Agent.PaneID != sess.PaneID {
 		return nil
 	}
@@ -52,7 +64,7 @@ func readCodexTerminalStatus(ctx context.Context, cfg Config, sess superSessionS
 	if err != nil {
 		return nil
 	}
-	current := readSuperSessionSnapshot(cfg.SuperHome)
+	current := readSuperSessionSnapshotFor(cfg.SuperHome, agentName, primary)
 	if current.Kind != sess.Kind || current.SessionID != sess.SessionID || current.PaneID != sess.PaneID {
 		return nil
 	}
